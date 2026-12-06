@@ -1544,10 +1544,8 @@ fn append_launchpad_smoke(
         [0.85 * proximity, 0.38 * proximity, 0.12 * proximity, 1.0],
     );
 
-    // 40 deterministic animated billowing smoke/steam puffs:
-    // - 32 primary trench plumes erupting forcefully outward along +X and -X flame trench exits
-    // - 8 secondary pad apron steam curls spilling along ±Z around the launch table
-    const TOTAL_PUFFS: usize = 40;
+    // 22 deterministic animated billowing smoke/steam puffs (rounded 8x4 ellipsoids -> smooth soft steam clouds!)
+    const TOTAL_PUFFS: usize = 22;
     for i in 0..TOTAL_PUFFS {
         let seed = (i as u32) * 37 + 11;
         let r0 = hash_f32(seed);
@@ -1559,7 +1557,7 @@ fn append_launchpad_smoke(
         let speed = 0.36 + 0.22 * r0;
         let u = (anim_time_s * speed + (i as f32) / (TOTAL_PUFFS as f32) + r1 * 0.17).fract();
 
-        let (px, py, pz) = if i < 32 {
+        let (px, py, pz) = if i < 16 {
             // Primary flame trench jet: side = -1.0 (-X) or +1.0 (+X)
             let side = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
             let dist = (2.6 + u.powf(0.82) * (34.0 + 14.0 * r2)) * scale_env;
@@ -1584,28 +1582,16 @@ fn append_launchpad_smoke(
             continue;
         }
 
-        // Near nozzles: warm orange-lit bright steam (emissive ~ 0.65); further out: sunlit gray-white billowing smoke!
+        // Near nozzles: warm orange-lit bright steam; further out: soft sunlit white billowing clouds!
         let hot = (1.0 - (u / 0.34)).clamp(0.0, 1.0) * proximity;
-        let emissive = 0.08 + hot * 0.57; // 0.65 right under nozzles -> 0.08 sunlit clouds
-        let smoke_shade = 0.84 - u * 0.14 + r0 * 0.06;
+        let emissive = 0.42 + hot * 0.42; // high soft self-scatter so steam reads as white smoke, not gray metal!
+        let smoke_shade = 0.90 - u * 0.10 + r0 * 0.05;
 
-        let top_col = [
-            (smoke_shade + hot * 0.20).min(1.0),
-            (smoke_shade * 0.99 + hot * 0.04).min(1.0),
-            (smoke_shade * 1.01 - hot * 0.36).clamp(0.0, 1.0),
+        let puff_col = [
+            (smoke_shade + hot * 0.15).min(1.0),
+            (smoke_shade * 0.98 + hot * 0.02).min(1.0),
+            (smoke_shade * 0.99 - hot * 0.28).clamp(0.0, 1.0),
             emissive,
-        ];
-        let mid_col = [
-            (smoke_shade * 0.88 + hot * 0.24).min(1.0),
-            (smoke_shade * 0.88 - hot * 0.02).clamp(0.0, 1.0),
-            (smoke_shade * 0.91 - hot * 0.44).clamp(0.0, 1.0),
-            emissive * 0.92,
-        ];
-        let bot_col = [
-            (smoke_shade * 0.68 + hot * 0.26).min(1.0),
-            (smoke_shade * 0.70 - hot * 0.12).clamp(0.0, 1.0),
-            (smoke_shade * 0.76 - hot * 0.45).clamp(0.0, 1.0),
-            emissive * 0.85,
         ];
 
         let spin = anim_time_s * (0.45 + 0.55 * r1) * if i % 2 == 0 { 1.0 } else { -1.0 } + r3 * TAU;
@@ -1614,13 +1600,11 @@ fn append_launchpad_smoke(
             * Mat4::from_rotation_y(spin)
             * Mat4::from_rotation_z(spin * 0.35);
 
-        push_shaded_octa_puff(
+        push_ellipsoid_puff(
             solid,
             puff_mat,
-            Vec3::new(base_r * 1.25, base_r * 0.88, base_r * 1.12),
-            top_col,
-            mid_col,
-            bot_col,
+            Vec3::new(base_r * 1.32, base_r * 0.90, base_r * 1.18),
+            puff_col,
         );
     }
 }
