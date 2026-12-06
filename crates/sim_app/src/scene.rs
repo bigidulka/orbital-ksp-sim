@@ -397,9 +397,12 @@ pub fn build_hangar_scene_v2_into(
     let Some(vessel) = vessel_opt else {
         return;
     };
-    let floor_y = (vessel.mass_props.bottom_extent_m as f32) - 0.15;
-    let top_y = (vessel.mass_props.top_extent_m as f32).max(floor_y + 12.0);
-    let bay_height = (top_y - floor_y + 16.0).clamp(28.0, 56.0);
+    // Fixed VAB concrete floor height (KSP 1-style stationary assembly bay!):
+    // Never jump the floor up to the pod when detaching lower stages; only sink lower if a
+    // super-heavy tall rocket extends below the default -14 m deck!
+    let floor_y = ((vessel.mass_props.bottom_extent_m as f32) - 0.15).min(-14.0);
+    let top_y = (vessel.mass_props.top_extent_m as f32).max(16.0);
+    let bay_height = (top_y - floor_y + 16.0).clamp(34.0, 64.0);
 
     // 1. Industrial VAB interior (concrete deck, yellow assembly circle, walkways, perimeter trusses & catwalks)
     append_vab_interior(&mut geo.solid_vertices, &mut geo.line_vertices, floor_y, bay_height);
