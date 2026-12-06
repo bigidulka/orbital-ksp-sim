@@ -6,6 +6,7 @@ pub use planet_gfx::{PlanetGfx, PlanetRenderParams};
 use crate::scene::{LineVertex, MeshVertex, SceneGeometry};
 use glam::Vec3;
 use glow::HasContext;
+use std::cell::Cell;
 use std::mem::size_of;
 
 const SOLID_VERT_SRC: &str = r#"#version 330 core
@@ -180,8 +181,10 @@ pub struct GlSceneRenderer {
     line_uniforms: LineUniforms,
     solid_vao: glow::VertexArray,
     solid_vbo: glow::Buffer,
+    solid_vbo_cap: Cell<usize>,
     line_vao: glow::VertexArray,
     line_vbo: glow::Buffer,
+    line_vbo_cap: Cell<usize>,
 }
 
 impl GlSceneRenderer {
@@ -235,8 +238,10 @@ impl GlSceneRenderer {
                 line_uniforms,
                 solid_vao,
                 solid_vbo,
+                solid_vbo_cap: Cell::new(0),
                 line_vao,
                 line_vbo,
+                line_vbo_cap: Cell::new(0),
             })
         }
     }
@@ -361,11 +366,11 @@ impl GlSceneRenderer {
                 }
 
                 gl.bind_vertex_array(Some(self.solid_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.solid_vbo));
-                gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
+                upload_stream_vbo(
+                    gl,
+                    self.solid_vbo,
+                    &self.solid_vbo_cap,
                     bytemuck::cast_slice(&scene.solid_vertices),
-                    glow::STREAM_DRAW,
                 );
                 gl.draw_arrays(glow::TRIANGLES, 0, scene.solid_vertices.len() as i32);
             }
@@ -401,11 +406,11 @@ impl GlSceneRenderer {
                     gl.uniform_1_f32(Some(loc), 1.0);
                 }
                 gl.bind_vertex_array(Some(self.solid_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.solid_vbo));
-                gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
+                upload_stream_vbo(
+                    gl,
+                    self.solid_vbo,
+                    &self.solid_vbo_cap,
                     bytemuck::cast_slice(&scene.additive_vertices),
-                    glow::STREAM_DRAW,
                 );
                 gl.draw_arrays(glow::TRIANGLES, 0, scene.additive_vertices.len() as i32);
                 gl.depth_mask(true);
@@ -424,11 +429,11 @@ impl GlSceneRenderer {
                     gl.uniform_matrix_4_f32_slice(Some(loc), false, &vp);
                 }
                 gl.bind_vertex_array(Some(self.line_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.line_vbo));
-                gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
+                upload_stream_vbo(
+                    gl,
+                    self.line_vbo,
+                    &self.line_vbo_cap,
                     bytemuck::cast_slice(&scene.line_vertices),
-                    glow::STREAM_DRAW,
                 );
                 gl.draw_arrays(glow::LINES, 0, scene.line_vertices.len() as i32);
             }
@@ -458,6 +463,27 @@ impl GlSceneRenderer {
             gl.delete_vertex_array(self.line_vao);
             gl.delete_buffer(self.line_vbo);
         }
+    }
+}
+
+/// Re-upload streaming vertex bytes without reallocating GPU storage whenever the data fits in `cap`.
+#[inline]
+unsafe fn upload_stream_vbo(
+    gl: &glow::Context,
+    vbo: glow::Buffer,
+    cap: &Cell<usize>,
+    bytes: &[u8],
+) {
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+    let len = bytes.len();
+    if len == 0 {
+        return;
+    }
+    if len <= cap.get() {
+        gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+    } else {
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+        cap.set(len);
     }
 }
 

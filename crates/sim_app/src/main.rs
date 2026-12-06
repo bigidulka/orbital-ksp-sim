@@ -1,16 +1,17 @@
 mod app;
 mod ascent_hud;
 mod hangar;
+mod ksp_ui;
 mod navball;
 mod renderer;
 mod scene;
 
-use crate::app::OrbitalSimApp;
+use crate::app::{OrbitalSimApp, StartupScene};
 use crate::ascent_hud::compute_ascent_guidance;
 use crate::hangar::HangarState;
 use crate::scene::{
-    build_flight_planet_params, build_flight_scene, build_hangar_scene, build_map_planet_params,
-    build_map_scene, OrbitCamera,
+    build_flight_planet_params, build_flight_scene, build_hangar_scene, build_hangar_scene_v2,
+    build_map_planet_params, build_map_scene, OrbitCamera, VabGhostPreview,
 };
 use sim_audio::{AudioTelemetry, RocketSynth, SoundEvent};
 use sim_core::{analyze_staging, AscentPhase, SimWorld};
@@ -31,15 +32,49 @@ fn locate_data_dir() -> PathBuf {
     manifest_data
 }
 
-/// Headless end-to-end verification exercising TOML load, hot-reload, Hangar VAB + 3D mesh buffers,
-/// Launchpad-to-Orbit flight simulation, and Orbital Map vertex generation without needing a display.
+fn parse_start_scene(args: &[String]) -> Result<StartupScene, String> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        let val = if arg == "--start-scene" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| "Missing value for --start-scene (expected hangar|pad|ascent|orbit|map)".to_string())?;
+            i += 1;
+            Some(next.as_str())
+        } else if let Some(rest) = arg.strip_prefix("--start-scene=") {
+            Some(rest)
+        } else {
+            None
+        };
+
+        if let Some(v) = val {
+            return match v.to_ascii_lowercase().as_str() {
+                "hangar" | "vab" => Ok(StartupScene::Hangar),
+                "pad" | "launchpad" => Ok(StartupScene::Pad),
+                "ascent" | "flight" => Ok(StartupScene::Ascent),
+                "orbit" => Ok(StartupScene::Orbit),
+                "map" => Ok(StartupScene::Map),
+                other => Err(format!(
+                    "Unknown --start-scene '{other}' (expected hangar|pad|ascent|orbit|map)"
+                )),
+            };
+        }
+        i += 1;
+    }
+    Ok(StartupScene::Hangar)
+}
+
+/// Headless end-to-end verification exercising TOML load, hot-reload, Hangar VAB + 3D magnetic
+/// snapping + `build_hangar_scene_v2`, Launchpad-to-Orbit flight simulation, GPU planet params,
+/// procedural DSP audio, and Orbital Map vertex generation without needing a display.
 fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
     let t_start = Instant::now();
     let catalog = GameCatalog::load_from_dir(&data_dir).map_err(|e| e.to_string())?;
     let reloaded = catalog.reload().map_err(|e| e.to_string())?;
     let body = reloaded.home_body().ok_or("No home body")?;
 
-    // 1. Exercise Hangar/VAB state, engineering checks, auto-stage & 3D vertex buffer construction
+    // 1. Exercise Hangar/VAB state, open_stack_nodes, magnetic snapping, engineering checks & V2 scene
     let mut hangar = HangarState::new(&reloaded);
     let checks = hangar.run_engineering_checks(&reloaded);
     if checks.is_empty() {
@@ -47,7 +82,19 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
     }
     hangar.auto_stage(&reloaded);
     let dv = analyze_staging(&hangar.blueprint, &reloaded, body.surface_gravity_m_s2());
-    let hangar_geo = build_hangar_scene(
+    let open_nodes = hangar.open_stack_nodes(&reloaded);
+    if open_nodes.is_empty() {
+        return Err("open_stack_nodes produced empty node list".into());
+    }
+    let ghost = open_nodes.first().map(|&(parent_uid, attach_mode, _)| VabGhostPreview {
+        part_id: "tank_methalox_small".into(),
+        parent_uid,
+        attach_mode,
+        local_offset: [0.0, -1.5, 0.0],
+        symmetry_count: 1,
+        valid: true,
+    });
+    let hangar_compat_geo = build_hangar_scene(
         &hangar.blueprint,
         &reloaded,
         hangar.selected_uid,
@@ -55,8 +102,25 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
         &OrbitCamera::hangar_default(),
         16.0 / 9.0,
     );
-    if hangar_geo.solid_vertices.is_empty() || hangar_geo.line_vertices.is_empty() {
-        return Err("Hangar 3D scene produced empty vertex buffers".into());
+    if hangar_compat_geo.solid_vertices.is_empty() {
+        return Err("Hangar compat 3D scene produced empty vertex buffers".into());
+    }
+    let hangar_geo = build_hangar_scene_v2(
+        &hangar.blueprint,
+        &reloaded,
+        hangar.selected_uid,
+        hangar.blueprint.parts.first().map(|p| p.uid),
+        ghost.as_ref(),
+        &open_nodes,
+        true,
+        &OrbitCamera::hangar_default(),
+        16.0 / 9.0,
+    );
+    if hangar_geo.solid_vertices.is_empty()
+        || hangar_geo.line_vertices.is_empty()
+        || hangar_geo.additive_vertices.is_empty()
+    {
+        return Err("Hangar V2 3D scene produced empty vertex buffers".into());
     }
 
     // 2. Launch default orbital_starter and fly full automated ascent to stable orbit
@@ -89,12 +153,19 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
     }
     let flight_planet = build_flight_planet_params(&world, 1.0);
     let map_planet = build_map_planet_params(&world, 1.0);
-    if !flight_planet.enabled || !map_planet.enabled || flight_planet.radius <= 0.0 || map_planet.radius <= 0.0 {
+    if !flight_planet.enabled
+        || !map_planet.enabled
+        || flight_planet.radius <= 0.0
+        || map_planet.radius <= 0.0
+    {
         return Err("GPU PlanetRenderParams validation failed".into());
     }
     let flight_geo = build_flight_scene(&world, &OrbitCamera::flight_default(), 16.0 / 9.0, 1.0);
     let map_geo = build_map_scene(&world, &OrbitCamera::map_default(body.radius_m), 16.0 / 9.0);
-    if flight_geo.solid_vertices.is_empty() || map_geo.solid_vertices.is_empty() || map_geo.line_vertices.is_empty() {
+    if flight_geo.solid_vertices.is_empty()
+        || map_geo.solid_vertices.is_empty()
+        || map_geo.line_vertices.is_empty()
+    {
         return Err("Flight or Orbital Map 3D scene produced empty vertex buffers".into());
     }
 
@@ -153,11 +224,12 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
         reloaded.vessels.len()
     );
     println!(
-        "VAB Blueprint '{}': {:.0} m/s vac dV | {:.2} t wet | {} stages",
+        "VAB Blueprint '{}': {:.0} m/s vac dV | {:.2} t wet | {} stages | {} open nodes",
         hangar.blueprint.name,
         dv.total_dv_vac_m_s,
         dv.total_wet_mass_kg / 1000.0,
-        dv.stages.len()
+        dv.stages.len(),
+        open_nodes.len(),
     );
     println!(
         "Orbit Achieved at T+{:.1}s ({} ticks, {:.2} us/tick): Ap={:.2} km | Pe={:.2} km | Ecc={:.5} | MaxQ={:.2} kPa | Rem dV={:.1} m/s | Debris={}",
@@ -172,8 +244,9 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
         telem.debris_count,
     );
     println!(
-        "3D Geometry Buffers: Hangar={} tris | Flight={} tris + {} additive | Map={} tris + {} lines",
+        "3D Geometry Buffers: HangarV2={} tris + {} add | Flight={} tris + {} add | Map={} tris + {} lines",
         hangar_geo.solid_vertices.len() / 3,
+        hangar_geo.additive_vertices.len() / 3,
         flight_geo.solid_vertices.len() / 3,
         flight_geo.additive_vertices.len() / 3,
         map_geo.solid_vertices.len() / 3,
@@ -186,7 +259,10 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
         orbit_guidance.phase_label,
         (audio_energy / 512.0).sqrt(),
     );
-    println!("Total smoke-test wall time: {:.3}s", t_start.elapsed().as_secs_f64());
+    println!(
+        "Total smoke-test wall time: {:.3}s",
+        t_start.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -198,6 +274,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_smoke_test(data_dir).map_err(|e| format!("Smoke test failed: {e}"))?;
         return Ok(());
     }
+
+    let start_scene = parse_start_scene(&args)?;
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -215,7 +293,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(
-                OrbitalSimApp::new(cc, data_dir.clone()).expect("Failed to initialize orbital-ksp-sim"),
+                OrbitalSimApp::new_with_startup(cc, data_dir.clone(), start_scene)
+                    .expect("Failed to initialize orbital-ksp-sim"),
             ))
         }),
     )?;

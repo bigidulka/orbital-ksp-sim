@@ -1,9 +1,13 @@
+#[path = "part_meshes.rs"]
+pub mod part_meshes;
+
+use self::part_meshes::{get_or_build_part_mesh, stamp_cached_mesh, MeshTint};
 use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use sim_core::{DebrisBody, OrbitPoint, RuntimePart, SimWorld, Vessel};
-use sim_data::{GameCatalog, PartDef, PartModule, PartShape, ShapeKind, VesselBlueprint};
-use std::f32::consts::TAU;
+use sim_data::{AttachMode, GameCatalog, PartDef, PartModule, VesselBlueprint};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 /// Interleaved 3D lit vertex for solid meshes (rocket parts, planet, launchpad, markers).
 #[repr(C)]
@@ -32,6 +36,17 @@ pub struct SceneGeometry {
     pub sun_dir: Vec3,
     pub view_proj: Mat4,
     pub camera_pos: Vec3,
+}
+
+/// Live 3D placement ghost preview descriptor for interactive KSP 1-style VAB snapping.
+#[derive(Debug, Clone)]
+pub struct VabGhostPreview {
+    pub part_id: String,
+    pub parent_uid: u64,
+    pub attach_mode: AttachMode,
+    pub local_offset: [f64; 3],
+    pub symmetry_count: u8,
+    pub valid: bool,
 }
 
 /// Interactive orbital camera shared across Hangar, Flight, and Map views.
@@ -129,7 +144,7 @@ impl OrbitCamera {
     }
 }
 
-/// Build the 3D Hangar / VAB scene geometry (floor grid, lit blueprint rocket, CoM/CoP markers, selection ring).
+/// Build the 3D Hangar / VAB scene geometry (backwards-compatible entry point delegating to `build_hangar_scene_v2`).
 pub fn build_hangar_scene(
     blueprint: &VesselBlueprint,
     catalog: &GameCatalog,
@@ -138,88 +153,175 @@ pub fn build_hangar_scene(
     camera: &OrbitCamera,
     aspect: f32,
 ) -> SceneGeometry {
+    build_hangar_scene_v2(
+        blueprint,
+        catalog,
+        selected_uid,
+        None,
+        None,
+        &[],
+        show_markers,
+        camera,
+        aspect,
+    )
+}
+
+/// Build the upgraded KSP-grade 3D Hangar / VAB scene with:
+/// - Bright industrial KSP-style VAB concrete floor, yellow assembly circle & walkways, hangar columns & steel catwalks
+/// - Detailed cached aerospace part meshes with selection & hover highlighting
+/// - Glowing green attach-node spheres (`open_nodes`)
+/// - Translucent green/red 3D placement ghost preview (`ghost`) including all radial symmetry copies
+/// - CoM (gold) & CoP (cyan) markers
+#[allow(clippy::too_many_arguments)]
+pub fn build_hangar_scene_v2(
+    blueprint: &VesselBlueprint,
+    catalog: &GameCatalog,
+    selected_uid: Option<u64>,
+    hovered_uid: Option<u64>,
+    ghost: Option<&VabGhostPreview>,
+    open_nodes: &[(u64, AttachMode, Vec3)],
+    show_com_cop: bool,
+    camera: &OrbitCamera,
+    aspect: f32,
+) -> SceneGeometry {
+    // Bright industrial VAB daylight-bay atmosphere for crisp silhouette contrast behind rockets
     let mut geo = SceneGeometry {
-        clear_color: [0.09, 0.11, 0.15, 1.0],
-        sun_dir: Vec3::new(0.55, 0.72, 0.42).normalize(),
+        clear_color: [0.22, 0.25, 0.30, 1.0],
+        sun_dir: Vec3::new(0.58, 0.78, 0.44).normalize(),
         ..Default::default()
     };
     let (vp, eye) = camera.view_proj(aspect, 0.1, 400.0);
     geo.view_proj = vp;
     geo.camera_pos = eye;
 
-    // Determine lowest part Y so the hangar floor sits right underneath the rocket
     let Ok(vessel) = Vessel::from_blueprint(blueprint, catalog) else {
         return geo;
     };
     let floor_y = (vessel.mass_props.bottom_extent_m as f32) - 0.15;
+    let top_y = (vessel.mass_props.top_extent_m as f32).max(floor_y + 12.0);
+    let bay_height = (top_y - floor_y + 16.0).clamp(28.0, 56.0);
 
-    // Hangar floor grid
-    let half = 16;
-    for i in -half..=half {
-        let f = i as f32;
-        let is_major = i % 4 == 0;
-        let col = if i == 0 {
-            [0.32, 0.48, 0.68, 0.9]
-        } else if is_major {
-            [0.24, 0.28, 0.35, 0.75]
-        } else {
-            [0.16, 0.19, 0.24, 0.55]
-        };
-        push_line(&mut geo.line_vertices, Vec3::new(f, floor_y, -half as f32), Vec3::new(f, floor_y, half as f32), col);
-        push_line(&mut geo.line_vertices, Vec3::new(-half as f32, floor_y, f), Vec3::new(half as f32, floor_y, f), col);
-    }
+    // 1. Industrial VAB interior (concrete deck, yellow assembly circle, walkways, perimeter trusses & catwalks)
+    append_vab_interior(&mut geo.solid_vertices, &mut geo.line_vertices, floor_y, bay_height);
 
-    // Launchpad gantry ring + VAB floor reference markers
-    push_circle_xz(
-        &mut geo.line_vertices,
-        Vec3::new(0.0, floor_y + 0.02, 0.0),
-        3.2,
-        48,
-        [0.88, 0.68, 0.22, 0.90],
-    );
-    push_circle_xz(
-        &mut geo.line_vertices,
-        Vec3::new(0.0, floor_y + 0.02, 0.0),
-        5.8,
-        64,
-        [0.34, 0.56, 0.78, 0.55],
-    );
-    // Cardinal orientation ticks (N/E/S/W) around the VAB floor bay
-    for &(dx, dz, col) in &[
-        (1.0_f32, 0.0_f32, [0.92, 0.42, 0.28, 0.85]),
-        (-1.0, 0.0, [0.46, 0.58, 0.74, 0.75]),
-        (0.0, 1.0, [0.46, 0.58, 0.74, 0.75]),
-        (0.0, -1.0, [0.36, 0.82, 0.52, 0.85]),
-    ] {
-        let a = Vec3::new(dx * 3.2, floor_y + 0.03, dz * 3.2);
-        let b = Vec3::new(dx * 6.4, floor_y + 0.03, dz * 6.4);
-        push_line(&mut geo.line_vertices, a, b, col);
-    }
-
-    // Render all parts of the blueprint
+    // 2. Render all placed parts using cached KSP-grade aerospace meshes
+    let rev = catalog.revision;
     for p in &vessel.parts {
         let Some(def) = catalog.part(&p.part_id) else {
             continue;
         };
-        let is_sel = selected_uid == Some(p.uid);
+        let tint = if selected_uid == Some(p.uid) {
+            MeshTint::Selected
+        } else if hovered_uid == Some(p.uid) {
+            MeshTint::Hovered
+        } else {
+            MeshTint::None
+        };
         append_runtime_part_meshes(
             &mut geo.solid_vertices,
             None,
             p,
             def,
+            rev,
             Mat4::IDENTITY,
-            is_sel,
-            0.0,
+            tint,
             0.0,
             0.0,
         );
     }
 
-    // CoM (gold sphere) & CoP (cyan sphere) engineering markers
-    if show_markers {
+    // 3. Glowing green attach-node spheres (KSP 1 VAB stack/radial attachment nodes)
+    for &(_parent_uid, mode, pos) in open_nodes {
+        let (r, col) = match mode {
+            AttachMode::Radial => (0.17, [0.22, 0.92, 0.72, 0.95]),
+            _ => (0.24, [0.22, 0.98, 0.34, 0.95]),
+        };
+        push_uv_sphere(&mut geo.solid_vertices, pos, r, 10, 7, col);
+        // Subtle outer halo in additive pass for clear visibility against bright white tanks
+        push_uv_sphere(
+            &mut geo.additive_vertices,
+            pos,
+            r * 1.45,
+            8,
+            6,
+            [col[0] * 0.45, col[1] * 0.55, col[2] * 0.35, 1.0],
+        );
+    }
+
+    // 4. Live 3D ghost preview of part being placed (including all radial symmetry copies!)
+    if let Some(g) = ghost {
+        if let Some(def) = catalog.part(&g.part_id) {
+            let parent_pos = vessel
+                .parts
+                .iter()
+                .find(|p| p.uid == g.parent_uid)
+                .map(|p| p.vessel_pos.as_vec3())
+                .unwrap_or(Vec3::ZERO);
+            let base_pos = parent_pos + Vec3::new(g.local_offset[0] as f32, g.local_offset[1] as f32, g.local_offset[2] as f32);
+            let sym = g.symmetry_count.max(1) as usize;
+            let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
+            let base_angle = base_pos.z.atan2(base_pos.x);
+            let cached = get_or_build_part_mesh(def, rev);
+            let ghost_tint = MeshTint::Ghost { valid: g.valid };
+            let ghost_add_col = if g.valid {
+                [0.14, 0.65, 0.28, 1.0]
+            } else {
+                [0.72, 0.14, 0.12, 1.0]
+            };
+
+            for k in 0..sym {
+                let angle = if sym > 1 {
+                    base_angle + TAU * (k as f32) / (sym as f32)
+                } else {
+                    0.0
+                };
+                let pos = if sym > 1 && radial_r > 1e-3 {
+                    Vec3::new(radial_r * angle.cos(), base_pos.y, radial_r * angle.sin())
+                } else {
+                    base_pos
+                };
+                let part_mat = Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
+                // Stamp into additive pass for glowing translucent hologram feel + crisp tinted solid core
+                stamp_cached_mesh(&mut geo.solid_vertices, &cached, part_mat, ghost_tint);
+                for v in &cached.vertices {
+                    let wp = part_mat.transform_point3(Vec3::from_array(v.pos));
+                    let wn = (glam::Mat3::from_mat4(part_mat) * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
+                    geo.additive_vertices.push(MeshVertex {
+                        pos: wp.to_array(),
+                        normal: wn.to_array(),
+                        color: ghost_add_col,
+                    });
+                }
+            }
+
+            // Highlight snap point marker when ghost is active (radial vs stack orientation)
+            let snap_col = if g.valid {
+                [0.24, 1.0, 0.42, 1.0]
+            } else {
+                [1.0, 0.24, 0.22, 1.0]
+            };
+            let snap_r = (def.dimensions.max_radius() as f32).max(0.4) * 1.15;
+            match g.attach_mode {
+                AttachMode::Radial => {
+                    push_uv_sphere(&mut geo.solid_vertices, base_pos, 0.14, 8, 6, snap_col);
+                    push_line(
+                        &mut geo.line_vertices,
+                        Vec3::new(parent_pos.x, base_pos.y, parent_pos.z),
+                        base_pos,
+                        snap_col,
+                    );
+                }
+                AttachMode::Top | AttachMode::Bottom | AttachMode::Root => {
+                    push_circle_xz(&mut geo.line_vertices, base_pos, snap_r, 24, snap_col);
+                }
+            }
+        }
+    }
+
+    // 5. CoM (gold sphere) & CoP (cyan sphere) engineering markers
+    if show_com_cop {
         let com = vessel.mass_props.com_body.as_vec3();
         let cop = vessel.mass_props.cop_body.as_vec3();
-        // Offset markers slightly along +X so they are visible cleanly outside/inside the fuselage
         push_uv_sphere(&mut geo.solid_vertices, com, 0.34, 12, 8, [1.0, 0.82, 0.12, 0.85]);
         push_line(&mut geo.line_vertices, com - Vec3::X * 2.4, com + Vec3::X * 2.4, [1.0, 0.82, 0.12, 1.0]);
         push_line(&mut geo.line_vertices, com - Vec3::Z * 2.4, com + Vec3::Z * 2.4, [1.0, 0.82, 0.12, 1.0]);
@@ -233,9 +335,6 @@ pub fn build_hangar_scene(
 }
 
 /// Build matching GPU `PlanetRenderParams` for the floating-origin Flight view.
-/// Coordinates, scale factor, sun direction, and altitude normalization match `build_flight_scene`
-/// exactly so the photorealistic GLSL Earth, Rayleigh/Mie atmosphere, and starfield align seamlessly
-/// with the Launchpad and spacecraft meshes.
 pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
     let body = world.body();
     let r_body = body.radius_m;
@@ -328,10 +427,6 @@ pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderPar
 }
 
 /// Build the 3D Launchpad & Flight scene using floating-origin vessel-centered rendering!
-/// Because `sim_core` holds planet-centered `f64` coordinates and we subtract `vessel.pos` in `f64`
-/// before converting to `f32`, there is ZERO floating-point jitter at any altitude (0m to 100,000 km).
-/// Note: The planet globe, Rayleigh/Mie atmosphere, and starfield are rendered on GPU via
-/// `PlanetGfx` (`build_flight_planet_params`) to eliminate CPU z-fighting and achieve photorealistic Earth visuals.
 pub fn build_flight_scene(
     world: &SimWorld,
     camera: &OrbitCamera,
@@ -343,7 +438,6 @@ pub fn build_flight_scene(
     let alt = (world.vessel.pos.length() - r_body).max(0.0);
     let atmo_max = body.atmosphere.as_ref().map(|a| a.max_altitude_m).unwrap_or(1.0);
 
-    // Fallback clear color (overdrawn by GPU sky dome in `GlSceneRenderer::paint_with_planet`)
     let sky_t = (1.0 - (alt / (atmo_max * 0.92)).clamp(0.0, 1.0)).powf(1.85) as f32;
     let ac = body.atmo_color;
     let clear_color = [
@@ -353,11 +447,9 @@ pub fn build_flight_scene(
         1.0,
     ];
 
-    // Local tangent frame aligned with Up = local vertical so camera orbit feels natural like KSP!
     let up_d = world.vessel.pos.normalize_or(glam::DVec3::X);
     let east_d = glam::DVec3::Y.cross(up_d).normalize_or(glam::DVec3::NEG_Z);
     let north_d = up_d.cross(east_d).normalize_or(glam::DVec3::Y);
-    // World-to-local-render rotation: columns of local-to-world are (east, up, -north)
     let local_to_world = glam::DMat3::from_cols(east_d, up_d, -north_d);
     let world_to_local = local_to_world.transpose();
 
@@ -374,7 +466,7 @@ pub fn build_flight_scene(
     geo.view_proj = vp;
     geo.camera_pos = eye;
 
-    // 1. Launchpad deck, flame trench, blast deflector & umbilical tower (when within 40 km of pad)
+    // 1. Space Center Launchpad Complex (concrete deck, flame trench, 4 clamp towers, crawlerway & VAB silhouette)
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
     let pad_rel_w = pad_pos_w - world.vessel.pos;
     if pad_rel_w.length() < 40_000.0 {
@@ -383,12 +475,13 @@ pub fn build_flight_scene(
         append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
     }
 
-    // 4. Active spacecraft centered at floating origin (0, 0, 0)
+    // 2. Active spacecraft centered at floating origin (0, 0, 0)
     let vessel_rot_local = (glam::DQuat::from_mat3(&world_to_local) * world.vessel.rot).as_quat();
     let com_shift = -world.vessel.mass_props.com_body.as_vec3();
     let vessel_mat = Mat4::from_quat(vessel_rot_local) * Mat4::from_translation(com_shift);
     let heat_glow = ((world.aero_state.max_part_temp_k - 550.0) / 1400.0).clamp(0.0, 1.0) as f32;
     let p_ratio = world.last_atmo.pressure_ratio as f32;
+    let rev = world.catalog.revision;
 
     for p in &world.vessel.parts {
         let Some(def) = world.catalog.part(&p.part_id) else {
@@ -399,15 +492,15 @@ pub fn build_flight_scene(
             Some(&mut geo.additive_vertices),
             p,
             def,
+            rev,
             vessel_mat,
-            false,
+            MeshTint::Heat(heat_glow),
             p_ratio,
-            heat_glow,
             anim_time_s,
         );
     }
 
-    // Reentry / Max-Q aerodynamic plasma bow shock glow around nose
+    // 3. Reentry / Max-Q aerodynamic plasma bow shock glow around nose
     if world.aero_state.heat_flux_w_m2 > 18_000.0 {
         let intensity = ((world.aero_state.heat_flux_w_m2 / 250_000.0).clamp(0.0, 1.0)) as f32;
         let nose_pos = vessel_mat.transform_point3(Vec3::new(0.0, world.vessel.mass_props.top_extent_m as f32 + 0.3, 0.0));
@@ -421,7 +514,7 @@ pub fn build_flight_scene(
         );
     }
 
-    // 5. Detached spent stage debris flying away physically!
+    // 4. Detached spent stage debris flying away physically!
     for debris in &world.debris {
         append_debris_body(
             &mut geo.solid_vertices,
@@ -436,7 +529,6 @@ pub fn build_flight_scene(
 }
 
 /// Build the planet-scale 3D Orbital Map scene (1 render unit = 1 km!).
-/// Displays full planet + atmosphere shell + Moon + live Keplerian orbit curve + Ap/Pe/Vessel markers.
 pub fn build_map_scene(
     world: &SimWorld,
     camera: &OrbitCamera,
@@ -450,7 +542,6 @@ pub fn build_map_scene(
         ..Default::default()
     };
 
-    // Dynamic near plane scaled by camera distance to preserve 24-bit depth precision at far zoom
     let r_km = (body.radius_m / KM) as f32;
     let near = (camera.distance * 0.02).clamp(10.0, (camera.distance - r_km * 1.15).max(10.0));
     let far = (camera.distance * 12.0).max(500_000.0);
@@ -458,7 +549,7 @@ pub fn build_map_scene(
     geo.view_proj = vp;
     geo.camera_pos = eye;
 
-    // Equatorial reference grid ring (planet globe, atmosphere & stars rendered by GPU PlanetGfx)
+    // Equatorial reference grid ring
     push_circle_xz(
         &mut geo.line_vertices,
         Vec3::ZERO,
@@ -472,14 +563,13 @@ pub fn build_map_scene(
         let mp = (mpos / KM).as_vec3();
         let mr = ((mrad / KM) as f32).max(25.0);
         push_uv_sphere(&mut geo.solid_vertices, mp, mr, 20, 14, [mcol[0], mcol[1], mcol[2], 0.0]);
-        // Draw lunar orbit circle
         push_circle_xz(&mut geo.line_vertices, Vec3::ZERO, mp.length(), 128, [0.42, 0.45, 0.52, 0.45]);
     }
 
     // Exact analytical Keplerian trajectory line
     append_orbit_curve(&mut geo.line_vertices, &world.orbit_points, KM, [0.22, 0.82, 1.0, 1.0]);
 
-    // Vessel marker (bright lime diamond/sphere)
+    // Vessel marker (bright lime sphere)
     let v_pos_km = (world.vessel.pos / KM).as_vec3();
     let marker_r = (camera.distance * 0.013).clamp(12.0, 220.0);
     push_uv_sphere(&mut geo.solid_vertices, v_pos_km, marker_r, 12, 8, [0.30, 1.0, 0.48, 0.95]);
@@ -538,16 +628,16 @@ fn append_debris_body(
     }
     let rel_l = (world_to_local * rel_w).as_vec3();
     let rot_l = (glam::DQuat::from_mat3(&world_to_local) * debris.rot).as_quat();
-    // Compute average part y so debris renders centered on its CoM
     let mean_y = if debris.parts.is_empty() {
         0.0
     } else {
         debris.parts.iter().map(|p| p.vessel_pos.y as f32).sum::<f32>() / (debris.parts.len() as f32)
     };
     let mat = Mat4::from_translation(rel_l) * Mat4::from_quat(rot_l) * Mat4::from_translation(Vec3::new(0.0, -mean_y, 0.0));
+    let rev = catalog.revision;
     for p in &debris.parts {
         if let Some(def) = catalog.part(&p.part_id) {
-            append_runtime_part_meshes(solid, None, p, def, mat, false, 0.0, 0.0, 0.0);
+            append_runtime_part_meshes(solid, None, p, def, rev, mat, MeshTint::None, 0.0, 0.0);
         }
     }
 }
@@ -558,10 +648,10 @@ fn append_runtime_part_meshes(
     mut additive: Option<&mut Vec<MeshVertex>>,
     part: &RuntimePart,
     def: &PartDef,
+    catalog_rev: u64,
     vessel_mat: Mat4,
-    selected: bool,
+    tint: MeshTint,
     pressure_ratio: f32,
-    heat_glow: f32,
     anim_time_s: f32,
 ) {
     let sym = part.symmetry_count.max(1) as usize;
@@ -569,21 +659,7 @@ fn append_runtime_part_meshes(
     let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
     let base_angle = base_pos.z.atan2(base_pos.x);
 
-    let mut primary_col = def.color_rgb;
-    let accent_col = def.accent_rgb;
-    if selected {
-        primary_col = [
-            (primary_col[0] * 0.55 + 0.45).min(1.0),
-            (primary_col[1] * 0.65 + 0.35).min(1.0),
-            (primary_col[2] * 0.45 + 0.15).min(1.0),
-        ];
-    } else if heat_glow > 0.02 {
-        primary_col = [
-            (primary_col[0] + heat_glow * 0.75).min(1.0),
-            (primary_col[1] * (1.0 - heat_glow * 0.4) + heat_glow * 0.25).min(1.0),
-            (primary_col[2] * (1.0 - heat_glow * 0.7)).min(1.0),
-        ];
-    }
+    let cached = get_or_build_part_mesh(def, catalog_rev);
 
     for k in 0..sym {
         let angle = if sym > 1 {
@@ -600,7 +676,7 @@ fn append_runtime_part_meshes(
             * Mat4::from_translation(pos)
             * Mat4::from_rotation_y(-angle);
 
-        append_part_shape(solid, &def.dimensions, part_mat, primary_col, accent_col);
+        stamp_cached_mesh(solid, &cached, part_mat, tint);
 
         // Deployed parachute canopy rendering
         if part.parachute_deployed {
@@ -625,11 +701,13 @@ fn append_runtime_part_meshes(
                     let vac_expand = 1.0 + (1.0 - pressure_ratio.clamp(0.0, 1.0)) * 2.2;
                     let flicker = 0.92 + 0.08 * (anim_time_s * 42.0 + k as f32 * 1.7).sin();
                     let r_nozzle = (def.dimensions.radius_bottom as f32).max(0.28);
-                    let plume_len = (2.6 + r_nozzle * 5.8) * (0.35 + 0.65 * thr) * flicker * (1.0 + 0.35 * (1.0 - pressure_ratio.clamp(0.0, 1.0)));
+                    let plume_len = (2.6 + r_nozzle * 5.8)
+                        * (0.35 + 0.65 * thr)
+                        * flicker
+                        * (1.0 + 0.35 * (1.0 - pressure_ratio.clamp(0.0, 1.0)));
                     let plume_tip_r = r_nozzle * (0.45 + 0.95 * vac_expand);
                     let y_nozzle = -(def.dimensions.height as f32) * 0.5;
 
-                    // Outer luminous plume bell
                     let outer_mat = part_mat * Mat4::from_translation(Vec3::new(0.0, y_nozzle - plume_len * 0.5, 0.0));
                     push_frustum(
                         add_verts,
@@ -642,7 +720,6 @@ fn append_runtime_part_meshes(
                         [plume_col[0] * thr * 0.15, plume_col[1] * thr * 0.15, plume_col[2] * thr * 0.15, 1.0],
                     );
 
-                    // White-hot Mach diamond inner core
                     let core_len = plume_len * 0.48;
                     let core_mat = part_mat * Mat4::from_translation(Vec3::new(0.0, y_nozzle - core_len * 0.5, 0.0));
                     push_frustum(
@@ -675,125 +752,317 @@ fn extract_plume_colors(def: &PartDef) -> Option<([f32; 3], [f32; 3])> {
     None
 }
 
-fn append_part_shape(
-    verts: &mut Vec<MeshVertex>,
-    shape: &PartShape,
-    mat: Mat4,
-    primary: [f32; 3],
-    accent: [f32; 3],
+// ============================================================================
+// Upgraded KSP-style VAB Hangar Interior
+// ============================================================================
+
+fn append_vab_interior(
+    solid: &mut Vec<MeshVertex>,
+    lines: &mut Vec<LineVertex>,
+    floor_y: f32,
+    bay_height: f32,
 ) {
-    let rt = shape.radius_top as f32;
-    let rb = shape.radius_bottom as f32;
-    let h = shape.height as f32;
-    let p_col = [primary[0], primary[1], primary[2], 0.0];
-    let a_col = [accent[0], accent[1], accent[2], 0.0];
+    let bay_half = 26.0_f32;
+    let concrete_main = [0.46, 0.48, 0.51, 0.0];
+    let concrete_pad = [0.54, 0.56, 0.59, 0.0];
+    let safety_yellow = [0.88, 0.68, 0.14, 0.0];
+    let walkway_gray = [0.36, 0.39, 0.43, 0.0];
+    let steel_col = [0.32, 0.36, 0.42, 0.0];
+    let catwalk_steel = [0.42, 0.46, 0.52, 0.0];
+    let wall_panel = [0.30, 0.34, 0.40, 0.0];
+    let door_yellow = [0.76, 0.56, 0.14, 0.0];
+    let skylight_glow = [0.84, 0.90, 0.96, 0.72];
 
-    match shape.kind {
-        ShapeKind::Cylinder => {
-            // Main body cylinder + crisp metallic accent stripe bands top & bottom
-            push_frustum(verts, mat, rt, rb, h, 20, p_col, p_col);
-            let band_h = (h * 0.10).clamp(0.08, 0.35);
-            let top_band = mat * Mat4::from_translation(Vec3::new(0.0, h * 0.5 - band_h * 0.6, 0.0));
-            push_frustum(verts, top_band, rt * 1.015, rt * 1.015, band_h, 20, a_col, a_col);
-            let bot_band = mat * Mat4::from_translation(Vec3::new(0.0, -h * 0.5 + band_h * 0.6, 0.0));
-            push_frustum(verts, bot_band, rb * 1.015, rb * 1.015, band_h, 20, a_col, a_col);
-        }
-        ShapeKind::Cone => {
-            push_frustum(verts, mat, rt.max(0.015), rb, h, 20, a_col, p_col);
-        }
-        ShapeKind::Frustum => {
-            push_frustum(verts, mat, rt, rb, h, 20, p_col, a_col);
-        }
-        ShapeKind::Fin => {
-            // Swept delta fin extending radially along +X
-            let thick = 0.06_f32;
-            let span_bot = rb.max(0.25);
-            let span_top = rt.max(0.08);
-            let hh = h * 0.5;
-            // 6 vertices of swept prism
-            let p0 = Vec3::new(0.0, hh, thick);
-            let p1 = Vec3::new(span_top, hh * 0.35, thick);
-            let p2 = Vec3::new(span_bot, -hh, thick);
-            let p3 = Vec3::new(0.0, -hh, thick);
+    // 1. Concrete VAB assembly bay floor slab
+    push_box(
+        solid,
+        Mat4::from_translation(Vec3::new(0.0, floor_y - 0.35, 0.0)),
+        Vec3::new(bay_half * 2.0, 0.70, bay_half * 2.0),
+        concrete_main,
+    );
 
-            let q0 = Vec3::new(0.0, hh, -thick);
-            let q1 = Vec3::new(span_top, hh * 0.35, -thick);
-            let q2 = Vec3::new(span_bot, -hh, -thick);
-            let q3 = Vec3::new(0.0, -hh, -thick);
+    // Central raised assembly turntable pad + yellow safety perimeter ring (iconic KSP VAB!)
+    push_frustum(
+        solid,
+        Mat4::from_translation(Vec3::new(0.0, floor_y + 0.02, 0.0)),
+        6.4,
+        6.7,
+        0.06,
+        32,
+        concrete_pad,
+        walkway_gray,
+    );
+    push_flat_ring_xz(solid, floor_y + 0.055, 6.05, 6.45, 32, safety_yellow);
+    push_flat_ring_xz(solid, floor_y + 0.058, 3.05, 3.30, 28, safety_yellow);
 
-            // Front (+Z) and back (-Z) faces
-            push_quad(verts, mat, p0, p3, p2, p1, p_col);
-            push_quad(verts, mat, q0, q1, q2, q3, p_col);
-            // Leading edge & trailing edge (accent color)
-            push_quad(verts, mat, p0, p1, q1, q0, a_col);
-            push_quad(verts, mat, p1, p2, q2, q1, a_col);
-            push_quad(verts, mat, p2, p3, q3, q2, a_col);
+    // Yellow crawlerway / crew walkway lanes running across the floor toward the blast doors
+    for &lane_x in &[-2.1_f32, 2.1] {
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(lane_x, floor_y + 0.025, 14.5)),
+            Vec3::new(0.85, 0.04, 16.0),
+            safety_yellow,
+        );
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(lane_x, floor_y + 0.025, -14.5)),
+            Vec3::new(0.85, 0.04, 16.0),
+            safety_yellow,
+        );
+    }
+    // Cross maintenance walkways (+X / -X)
+    for &sx in &[-1.0_f32, 1.0] {
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(sx * 15.0, floor_y + 0.025, 0.0)),
+            Vec3::new(17.0, 0.04, 2.2),
+            walkway_gray,
+        );
+    }
+
+    // Crisp concrete expansion joint grid lines on floor (subtle architectural scale)
+    let grid_half = 24;
+    for i in (-grid_half..=grid_half).step_by(3) {
+        let f = i as f32;
+        let col = if i == 0 {
+            [0.72, 0.76, 0.82, 0.65]
+        } else {
+            [0.34, 0.37, 0.42, 0.45]
+        };
+        push_line(lines, Vec3::new(f, floor_y + 0.062, -grid_half as f32), Vec3::new(f, floor_y + 0.062, grid_half as f32), col);
+        push_line(lines, Vec3::new(-grid_half as f32, floor_y + 0.062, f), Vec3::new(grid_half as f32, floor_y + 0.062, f), col);
+    }
+
+    // Cardinal orientation markers around the assembly circle
+    push_circle_xz(lines, Vec3::new(0.0, floor_y + 0.068, 0.0), 3.32, 48, [0.95, 0.76, 0.22, 0.90]);
+    push_circle_xz(lines, Vec3::new(0.0, floor_y + 0.068, 0.0), 6.50, 56, [0.85, 0.88, 0.92, 0.65]);
+
+    // 2. Perimeter architectural VAB structural steel columns & gantry catwalk galleries
+    let col_dist = 23.0_f32;
+    let col_positions: &[(f32, f32)] = &[
+        (-col_dist, -col_dist),
+        (0.0, -col_dist),
+        (col_dist, -col_dist),
+        (-col_dist, -8.0),
+        (col_dist, -8.0),
+        (-col_dist, 8.0),
+        (col_dist, 8.0),
+        (-col_dist, col_dist),
+        (0.0, col_dist),
+        (col_dist, col_dist),
+    ];
+    let col_mid_y = floor_y + bay_height * 0.5;
+    for &(cx, cz) in col_positions {
+        // Main heavy I-beam vertical column
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(cx, col_mid_y, cz)),
+            Vec3::new(1.15, bay_height, 1.15),
+            steel_col,
+        );
+        // Yellow industrial column base bumper
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(cx, floor_y + 1.1, cz)),
+            Vec3::new(1.38, 2.2, 1.38),
+            safety_yellow,
+        );
+    }
+
+    // Multi-level steel catwalk balconies + safety guardrails on left (-X), right (+X), and back (-Z) walls
+    let deck_levels = [6.5_f32, 15.0, 23.5];
+    for &dy in &deck_levels {
+        if dy > bay_height - 3.0 {
+            continue;
+        }
+        let y = floor_y + dy;
+        // Left & right catwalk decks
+        for &sx in &[-1.0_f32, 1.0] {
+            push_box(
+                solid,
+                Mat4::from_translation(Vec3::new(sx * (col_dist - 1.6), y, 0.0)),
+                Vec3::new(3.2, 0.38, col_dist * 2.0),
+                catwalk_steel,
+            );
+            // Yellow guardrail beam along inner catwalk edge
+            push_box(
+                solid,
+                Mat4::from_translation(Vec3::new(sx * (col_dist - 3.1), y + 0.95, 0.0)),
+                Vec3::new(0.14, 0.16, col_dist * 2.0),
+                safety_yellow,
+            );
+        }
+        // Back catwalk gallery (-Z)
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(0.0, y, -(col_dist - 1.6))),
+            Vec3::new(col_dist * 2.0, 0.38, 3.2),
+            catwalk_steel,
+        );
+        // High-bay industrial floodlight strips mounted beneath the catwalks (bright crisp highlights!)
+        for &sx in &[-1.0_f32, 1.0] {
+            for &lz in &[-12.0_f32, 0.0, 12.0] {
+                push_box(
+                    solid,
+                    Mat4::from_translation(Vec3::new(sx * (col_dist - 2.6), y - 0.35, lz)),
+                    Vec3::new(0.45, 0.22, 2.6),
+                    [0.95, 0.97, 1.0, 0.92],
+                );
+            }
         }
     }
+
+    // 3. Back industrial VAB wall (-Z): giant iconic yellow hangar blast doors + upper daylight skylight windows!
+    let back_z = -col_dist - 1.0;
+    let lower_wall_h = (bay_height * 0.52).min(18.0);
+    // Lower concrete/steel wall flanking the giant yellow blast doors
+    for &sx in &[-1.0_f32, 1.0] {
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(sx * 16.5, floor_y + lower_wall_h * 0.5, back_z)),
+            Vec3::new(15.0, lower_wall_h, 0.8),
+            wall_panel,
+        );
+    }
+    // Iconic twin KSP yellow vertical-assembly bay doors
+    for &sx in &[-1.0_f32, 1.0] {
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(sx * 4.4, floor_y + lower_wall_h * 0.46, back_z + 0.25)),
+            Vec3::new(8.2, lower_wall_h * 0.92, 0.55),
+            door_yellow,
+        );
+    }
+    // Bright backlit industrial window clerestory band across upper back wall
+    let win_y = floor_y + lower_wall_h + (bay_height - lower_wall_h) * 0.48;
+    let win_h = (bay_height - lower_wall_h - 1.5).max(6.0);
+    push_box(
+        solid,
+        Mat4::from_translation(Vec3::new(0.0, win_y, back_z)),
+        Vec3::new(col_dist * 2.0, win_h, 0.45),
+        skylight_glow,
+    );
+    // Steel cross-mullions framing the bright clerestory skylight
+    for &mx in &[-16.0_f32, -8.0, 0.0, 8.0, 16.0] {
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(mx, win_y, back_z + 0.32)),
+            Vec3::new(0.42, win_h, 0.35),
+            steel_col,
+        );
+    }
+    push_box(
+        solid,
+        Mat4::from_translation(Vec3::new(0.0, win_y, back_z + 0.32)),
+        Vec3::new(col_dist * 2.0, 0.42, 0.35),
+        steel_col,
+    );
+
+    // Overhead yellow bridge crane truss spanning the ceiling bay
+    let roof_y = floor_y + bay_height - 1.2;
+    for &rz in &[-14.0_f32, 0.0, 14.0] {
+        push_box(
+            solid,
+            Mat4::from_translation(Vec3::new(0.0, roof_y, rz)),
+            Vec3::new(col_dist * 2.0, 0.85, 0.75),
+            if rz == 0.0 { safety_yellow } else { steel_col },
+        );
+    }
 }
+
+// ============================================================================
+// Upgraded Space Center Launchpad Complex
+// ============================================================================
 
 fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, anim_time_s: f32) {
     let up = pad_up.normalize_or(Vec3::Y);
     let rot = glam::Quat::from_rotation_arc(Vec3::Y, up);
     let base_mat = Mat4::from_translation(pad_pos) * Mat4::from_quat(rot);
 
-    // Concrete octagonal pad apron with raised perimeter blast wall
-    let apron = base_mat * Mat4::from_translation(Vec3::new(0.0, -1.3, 0.0));
+    // 1. Concrete octagonal pad deck with sloped embankment apron
+    let apron = base_mat * Mat4::from_translation(Vec3::new(0.0, -1.35, 0.0));
     push_frustum(
         verts,
         apron,
-        15.5,
-        18.5,
-        2.6,
-        12,
-        [0.42, 0.44, 0.46, 0.0],
-        [0.32, 0.34, 0.37, 0.0],
+        16.5,
+        20.5,
+        2.7,
+        8,
+        [0.48, 0.50, 0.52, 0.0],
+        [0.34, 0.36, 0.39, 0.0],
     );
 
-    // Flame trench walls & sloped concrete exhaust blast deflector under the launch mount
-    let trench_col = [0.22, 0.24, 0.27, 0.0];
-    let deflector_col = [0.36, 0.34, 0.32, 0.0];
-    // Left & right flame trench cheek walls along +X / -X
-    for side in [-1.0_f32, 1.0] {
-        let wall_mat = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.55, side * 3.4));
-        push_box(verts, wall_mat, Vec3::new(13.0, 1.3, 1.1), trench_col);
-    }
-    // Dual-slope V-shaped blast deflector wedge beneath rocket nozzle
-    let left_ramp = base_mat
-        * Mat4::from_translation(Vec3::new(-2.4, -0.85, 0.0))
-        * Mat4::from_rotation_z(0.32);
-    push_box(verts, left_ramp, Vec3::new(5.4, 0.45, 5.2), deflector_col);
-    let right_ramp = base_mat
-        * Mat4::from_translation(Vec3::new(2.4, -0.85, 0.0))
-        * Mat4::from_rotation_z(-0.32);
-    push_box(verts, right_ramp, Vec3::new(5.4, 0.45, 5.2), deflector_col);
+    // Pad hazard border curb around launch mount
+    let curb_mat = base_mat * Mat4::from_translation(Vec3::new(0.0, 0.04, 0.0));
+    push_frustum(
+        verts,
+        curb_mat,
+        8.6,
+        8.9,
+        0.16,
+        8,
+        [0.82, 0.64, 0.16, 0.0],
+        [0.30, 0.32, 0.35, 0.0],
+    );
 
-    // Steel launch table + 4 hold-down clamp pedestals
-    let table = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.18, 0.0));
+    // 2. Flame trench walls & dual-slope concrete exhaust blast deflector under launch mount
+    let trench_col = [0.23, 0.25, 0.28, 0.0];
+    let deflector_col = [0.38, 0.35, 0.32, 0.0];
+    for side in [-1.0_f32, 1.0] {
+        let wall_mat = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.52, side * 3.5));
+        push_box(verts, wall_mat, Vec3::new(14.5, 1.35, 1.15), trench_col);
+    }
+    let left_ramp = base_mat
+        * Mat4::from_translation(Vec3::new(-2.4, -0.82, 0.0))
+        * Mat4::from_rotation_z(0.32);
+    push_box(verts, left_ramp, Vec3::new(5.5, 0.45, 5.4), deflector_col);
+    let right_ramp = base_mat
+        * Mat4::from_translation(Vec3::new(2.4, -0.82, 0.0))
+        * Mat4::from_rotation_z(-0.32);
+    push_box(verts, right_ramp, Vec3::new(5.5, 0.45, 5.4), deflector_col);
+
+    // 3. Steel launch table + 4 detailed launch clamp towers holding down the booster!
+    let table = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.16, 0.0));
     push_frustum(
         verts,
         table,
-        4.9,
-        5.5,
+        5.0,
+        5.6,
         0.55,
         8,
-        [0.28, 0.30, 0.34, 0.0],
-        [0.21, 0.23, 0.27, 0.0],
+        [0.28, 0.30, 0.35, 0.0],
+        [0.20, 0.22, 0.26, 0.0],
     );
     for k in 0..4 {
-        let a = (k as f32) * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
-        let clamp_mat = base_mat
-            * Mat4::from_translation(Vec3::new(a.cos() * 3.4, 0.55, a.sin() * 3.4))
+        let a = (k as f32) * FRAC_PI_2 + FRAC_PI_4;
+        let cx = a.cos() * 4.3;
+        let cz = a.sin() * 4.3;
+        let tower_base = base_mat
+            * Mat4::from_translation(Vec3::new(cx, 0.0, cz))
             * Mat4::from_rotation_y(-a);
+        // Vertical lattice-style clamp pylon tower
         push_box(
             verts,
-            clamp_mat,
-            Vec3::new(0.85, 1.15, 0.65),
-            [0.72, 0.54, 0.14, 0.0],
+            tower_base * Mat4::from_translation(Vec3::new(0.0, 2.6, 0.0)),
+            Vec3::new(0.65, 5.2, 0.65),
+            [0.34, 0.37, 0.42, 0.0],
+        );
+        // Red hydraulic clamp head + horizontal jaw arm reaching inward toward rocket base
+        push_box(
+            verts,
+            tower_base * Mat4::from_translation(Vec3::new(0.0, 5.3, 0.0)),
+            Vec3::new(0.88, 0.72, 0.88),
+            [0.78, 0.22, 0.16, 0.0],
+        );
+        push_box(
+            verts,
+            tower_base * Mat4::from_translation(Vec3::new(-1.1, 4.95, 0.0)),
+            Vec3::new(1.8, 0.34, 0.38),
+            [0.84, 0.66, 0.18, 0.0],
         );
     }
 
-    // Red-and-white segmented umbilical service tower standing beside the rocket
+    // 4. Red-and-white segmented umbilical service tower + swing arms
     let tower_levels = 5;
     let level_h = 4.6_f32;
     for lvl in 0..tower_levels {
@@ -803,15 +1072,13 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         } else {
             [0.86, 0.87, 0.90, 0.0]
         };
-        let t_mat = base_mat * Mat4::from_translation(Vec3::new(-7.8, y, 0.0));
+        let t_mat = base_mat * Mat4::from_translation(Vec3::new(-8.2, y, 0.0));
         push_frustum(verts, t_mat, 1.55, 1.65, level_h, 4, col, col);
     }
-
-    // Upper & lower umbilical swing arms reaching toward the launch vehicle
-    for &(arm_y, arm_len, arm_r) in &[(10.5_f32, 5.8_f32, 0.28_f32), (16.8, 5.4, 0.32)] {
+    for &(arm_y, arm_len, arm_r) in &[(10.5_f32, 6.2_f32, 0.28_f32), (16.8, 5.8, 0.32)] {
         let arm = base_mat
-            * Mat4::from_translation(Vec3::new(-7.8 + arm_len * 0.5 + 1.1, arm_y, 0.0))
-            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            * Mat4::from_translation(Vec3::new(-8.2 + arm_len * 0.5 + 1.1, arm_y, 0.0))
+            * Mat4::from_rotation_z(FRAC_PI_2);
         push_frustum(
             verts,
             arm,
@@ -824,8 +1091,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         );
     }
 
-    // Lightning arrestor mast + blinking aviation warning beacons (tower top & pad perimeter)
-    let mast = base_mat * Mat4::from_translation(Vec3::new(-7.8, 25.0, 0.0));
+    // Lightning arrestor mast + blinking aviation warning beacons
+    let mast = base_mat * Mat4::from_translation(Vec3::new(-8.2, 25.0, 0.0));
     push_frustum(
         verts,
         mast,
@@ -844,14 +1111,13 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
     let red_beacon = [1.0 * blink, 0.16 * blink, 0.10 * blink, 1.0];
     let amber_beacon = [1.0 * (1.22 - blink * 0.5), 0.68, 0.14, 1.0];
 
-    let tower_top_pos = base_mat.transform_point3(Vec3::new(-7.8, 27.2, 0.0));
+    let tower_top_pos = base_mat.transform_point3(Vec3::new(-8.2, 27.2, 0.0));
     push_uv_sphere(verts, tower_top_pos, 0.42, 8, 6, red_beacon);
 
-    // 4 perimeter lightning/warning pylons with glowing amber warning beacons
     for k in 0..4 {
-        let a = (k as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
-        let px = a.cos() * 14.2;
-        let pz = a.sin() * 14.2;
+        let a = (k as f32) * FRAC_PI_2 + 0.35;
+        let px = a.cos() * 15.2;
+        let pz = a.sin() * 15.2;
         let pylon = base_mat * Mat4::from_translation(Vec3::new(px, 3.6, pz));
         push_frustum(
             verts,
@@ -865,6 +1131,101 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         );
         let lamp_pos = base_mat.transform_point3(Vec3::new(px, 7.35, pz));
         push_uv_sphere(verts, lamp_pos, 0.32, 8, 6, amber_beacon);
+    }
+
+    // 5. Space Center Grounds: Crawlerway gravel track leading back (-Z) to the VAB Building silhouette!
+    let crawler_len = 135.0_f32;
+    let crawler_start = -18.5_f32;
+    let crawler_center_z = crawler_start - crawler_len * 0.5;
+    // Wide gravel crawlerway roadbed
+    push_box(
+        verts,
+        base_mat * Mat4::from_translation(Vec3::new(0.0, -2.55, crawler_center_z)),
+        Vec3::new(15.0, 0.45, crawler_len),
+        [0.44, 0.43, 0.40, 0.0],
+    );
+    // Twin dark concrete crawler-transporter treadways
+    for &tx in &[-4.4_f32, 4.4] {
+        push_box(
+            verts,
+            base_mat * Mat4::from_translation(Vec3::new(tx, -2.28, crawler_center_z)),
+            Vec3::new(3.2, 0.14, crawler_len),
+            [0.28, 0.30, 0.32, 0.0],
+        );
+    }
+
+    // Distant iconic KSP Space Center Vehicle Assembly Building (VAB) silhouette at end of crawlerway!
+    let vab_z = crawler_start - crawler_len - 22.0;
+    // Main colossal high-bay block
+    push_box(
+        verts,
+        base_mat * Mat4::from_translation(Vec3::new(0.0, 20.0, vab_z)),
+        Vec3::new(42.0, 45.0, 38.0),
+        [0.74, 0.76, 0.79, 0.0],
+    );
+    // Dark vertical high-bay blast door strip facing the launchpad
+    push_box(
+        verts,
+        base_mat * Mat4::from_translation(Vec3::new(0.0, 14.5, vab_z + 19.2)),
+        Vec3::new(12.5, 32.0, 0.8),
+        [0.22, 0.25, 0.30, 0.0],
+    );
+    // Iconic horizontal blue/orange Space Center roofline trim band
+    push_box(
+        verts,
+        base_mat * Mat4::from_translation(Vec3::new(0.0, 38.5, vab_z)),
+        Vec3::new(42.6, 3.6, 38.6),
+        [0.22, 0.36, 0.58, 0.0],
+    );
+    // Low-bay wing & water-tower sphere beside VAB
+    push_box(
+        verts,
+        base_mat * Mat4::from_translation(Vec3::new(29.0, 8.5, vab_z + 4.0)),
+        Vec3::new(18.0, 22.0, 26.0),
+        [0.64, 0.67, 0.72, 0.0],
+    );
+    let wt_pos = base_mat.transform_point3(Vec3::new(-32.0, 14.5, vab_z + 24.0));
+    push_frustum(
+        verts,
+        base_mat * Mat4::from_translation(Vec3::new(-32.0, 6.0, vab_z + 24.0)),
+        0.9,
+        1.4,
+        17.0,
+        8,
+        [0.68, 0.70, 0.74, 0.0],
+        [0.52, 0.54, 0.58, 0.0],
+    );
+    push_uv_sphere(verts, wt_pos, 4.2, 10, 7, [0.84, 0.86, 0.90, 0.0]);
+}
+
+// ============================================================================
+// Primitive Helpers
+// ============================================================================
+
+fn push_flat_ring_xz(
+    verts: &mut Vec<MeshVertex>,
+    y: f32,
+    r_inner: f32,
+    r_outer: f32,
+    segs: usize,
+    color: [f32; 4],
+) {
+    let n = [0.0, 1.0, 0.0];
+    for i in 0..segs {
+        let a0 = TAU * (i as f32) / (segs as f32);
+        let a1 = TAU * ((i + 1) as f32) / (segs as f32);
+        let i0 = [r_inner * a0.cos(), y, r_inner * a0.sin()];
+        let i1 = [r_inner * a1.cos(), y, r_inner * a1.sin()];
+        let o0 = [r_outer * a0.cos(), y, r_outer * a0.sin()];
+        let o1 = [r_outer * a1.cos(), y, r_outer * a1.sin()];
+
+        verts.push(MeshVertex { pos: i0, normal: n, color });
+        verts.push(MeshVertex { pos: o0, normal: n, color });
+        verts.push(MeshVertex { pos: o1, normal: n, color });
+
+        verts.push(MeshVertex { pos: i0, normal: n, color });
+        verts.push(MeshVertex { pos: o1, normal: n, color });
+        verts.push(MeshVertex { pos: i1, normal: n, color });
     }
 }
 
@@ -882,7 +1243,6 @@ fn push_box(verts: &mut Vec<MeshVertex>, mat: Mat4, size: Vec3, color: [f32; 4])
     let p111 = Vec3::new(hx, hy, hz);
     let p011 = Vec3::new(-hx, hy, hz);
 
-    // +Z, -Z, +X, -X, +Y, -Y faces
     push_quad(verts, mat, p001, p101, p111, p011, color);
     push_quad(verts, mat, p100, p000, p010, p110, color);
     push_quad(verts, mat, p101, p100, p110, p111, color);
@@ -926,7 +1286,6 @@ fn push_frustum(
         let n0 = (normal_mat * Vec3::new(c0, slope_y, s0)).normalize_or(Vec3::X);
         let n1 = (normal_mat * Vec3::new(c1, slope_y, s1)).normalize_or(Vec3::X);
 
-        // Side quad
         verts.push(MeshVertex { pos: t0.to_array(), normal: n0.to_array(), color: top_col });
         verts.push(MeshVertex { pos: b0.to_array(), normal: n0.to_array(), color: bot_col });
         verts.push(MeshVertex { pos: b1.to_array(), normal: n1.to_array(), color: bot_col });
@@ -935,7 +1294,6 @@ fn push_frustum(
         verts.push(MeshVertex { pos: b1.to_array(), normal: n1.to_array(), color: bot_col });
         verts.push(MeshVertex { pos: t1.to_array(), normal: n1.to_array(), color: top_col });
 
-        // Top & bottom caps
         if r_top > 0.02 {
             let tc = mat.transform_point3(Vec3::new(0.0, hh, 0.0));
             let nu = (normal_mat * Vec3::Y).normalize_or(Vec3::Y);
@@ -1028,5 +1386,104 @@ fn push_circle_xz(
         let p0 = center + Vec3::new(radius * a0.cos(), 0.0, radius * a0.sin());
         let p1 = center + Vec3::new(radius * a1.cos(), 0.0, radius * a1.sin());
         push_line(lines, p0, p1, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn test_catalog() -> std::sync::Arc<GameCatalog> {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data");
+        GameCatalog::load_from_dir(data_dir).expect("catalog load")
+    }
+
+    #[test]
+    fn all_parts_mesh_cached_and_balanced_triangle_budget() {
+        let catalog = test_catalog();
+        assert!(!catalog.parts.is_empty());
+
+        let mut min_tris = usize::MAX;
+        let mut max_tris = 0usize;
+        let mut sum_tris = 0usize;
+        let mut per_part: Vec<(String, usize)> = Vec::new();
+
+        for def in catalog.parts.values() {
+            let m1 = get_or_build_part_mesh(def, catalog.revision);
+            let m2 = get_or_build_part_mesh(def, catalog.revision);
+            assert!(
+                std::sync::Arc::ptr_eq(&m1, &m2),
+                "Mesh cache missed for {}",
+                def.id
+            );
+            assert_eq!(m1.vertices.len() % 3, 0, "Non-triangle vertex count for {}", def.id);
+            let tris = m1.vertices.len() / 3;
+            assert!(
+                tris >= 24 && tris <= 900,
+                "Part {} has out-of-range triangle count: {} tris",
+                def.id,
+                tris
+            );
+            for v in &m1.vertices {
+                assert!(v.pos.iter().all(|x| x.is_finite()), "Non-finite pos in {}", def.id);
+                assert!(v.normal.iter().all(|x| x.is_finite()), "Non-finite normal in {}", def.id);
+                assert!(v.color.iter().all(|x| x.is_finite()), "Non-finite color in {}", def.id);
+            }
+            min_tris = min_tris.min(tris);
+            max_tris = max_tris.max(tris);
+            sum_tris += tris;
+            per_part.push((def.id.clone(), tris));
+        }
+        let avg_tris = sum_tris / catalog.parts.len();
+        eprintln!("Part mesh triangle counts (avg={avg_tris}, min={min_tris}, max={max_tris}):");
+        for (id, t) in &per_part {
+            eprintln!("  {id:32} => {t:4} tris");
+        }
+        assert!(
+            avg_tris >= 250 && avg_tris <= 650,
+            "Average triangles per part ({avg_tris}) outside target ~250-650 range (min={min_tris}, max={max_tris})"
+        );
+    }
+
+    #[test]
+    fn hangar_scene_v2_renders_nodes_and_symmetry_ghost() {
+        let catalog = test_catalog();
+        let bp = catalog.vessels.get("orbital_starter").expect("orbital_starter");
+        let cam = OrbitCamera::hangar_default();
+
+        let base = build_hangar_scene(bp, &catalog, Some(1), true, &cam, 16.0 / 9.0);
+        let ghost = VabGhostPreview {
+            part_id: "fin_delta".into(),
+            parent_uid: 7,
+            attach_mode: AttachMode::Radial,
+            local_offset: [0.90, -1.5, 0.0],
+            symmetry_count: 4,
+            valid: true,
+        };
+        let nodes = vec![
+            (1, AttachMode::Top, Vec3::new(0.0, 1.2, 0.0)),
+            (8, AttachMode::Bottom, Vec3::new(0.0, -9.5, 0.0)),
+        ];
+        let v2 = build_hangar_scene_v2(
+            bp,
+            &catalog,
+            Some(1),
+            Some(4),
+            Some(&ghost),
+            &nodes,
+            true,
+            &cam,
+            16.0 / 9.0,
+        );
+
+        assert!(v2.solid_vertices.len() > base.solid_vertices.len());
+        assert!(v2.additive_vertices.len() > base.additive_vertices.len());
+        assert!(v2.line_vertices.len() > base.line_vertices.len());
     }
 }

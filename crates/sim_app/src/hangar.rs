@@ -13,6 +13,18 @@ use std::path::PathBuf;
 
 const MAX_UNDO_HISTORY: usize = 40;
 const ALLOWED_SYMMETRY: [u8; 6] = [1, 2, 3, 4, 6, 8];
+const STACK_SNAP_CAPTURE_RADIUS_M: f32 = 0.95;
+
+/// Resolved 3D magnetic placement target computed from a VAB cursor ray.
+#[derive(Debug, Clone)]
+pub struct SnapTarget {
+    pub parent_uid: u64,
+    pub attach_mode: AttachMode,
+    pub local_offset: [f64; 3],
+    pub symmetry_count: u8,
+    pub world_pos: Vec3,
+    pub is_stack_node: bool,
+}
 
 /// Severity level for an automated VAB engineering pre-flight check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1194,6 +1206,343 @@ impl HangarState {
 
         best_hit.map(|(uid, _)| uid)
     }
+
+    // -------------------------------------------------------------------------
+    // 3D Magnetic Attach-Node & Radial Surface Snapping
+    // -------------------------------------------------------------------------
+
+    /// Return every currently unoccupied `Top` and `Bottom` stack attach node in 3D VAB coordinates
+    /// as `(parent_uid, attach_mode, world_pos)`, so the renderer can draw glowing green attach
+    /// spheres on them and `compute_snap_target_from_ray` can snap parts magnetically.
+    pub fn open_stack_nodes(&self, catalog: &GameCatalog) -> Vec<(u64, AttachMode, Vec3)> {
+        let local_positions = compute_vessel_local_positions(&self.blueprint);
+
+        // Track which (parent_uid, is_top) stack nodes are already occupied by an existing child
+        // or by this part's own connection to its parent!
+        let mut occupied: HashSet<(u64, bool)> = HashSet::new();
+        for inst in &self.blueprint.parts {
+            if let Some(pid) = inst.parent_uid {
+                match inst.attach_mode {
+                    AttachMode::Top => {
+                        occupied.insert((pid, true));
+                        occupied.insert((inst.uid, false));
+                    }
+                    AttachMode::Bottom => {
+                        occupied.insert((pid, false));
+                        occupied.insert((inst.uid, true));
+                    }
+                    AttachMode::Radial | AttachMode::Root => {}
+                }
+            }
+        }
+
+        let mut open = Vec::new();
+        for inst in &self.blueprint.parts {
+            let Some(def) = catalog.part(&inst.part_id) else {
+                continue;
+            };
+            let base_pos = local_positions
+                .get(&inst.uid)
+                .copied()
+                .unwrap_or_default()
+                .as_vec3();
+
+            for (node_kind, is_top, mode) in [
+                (AttachNodeKind::Top, true, AttachMode::Top),
+                (AttachNodeKind::Bottom, false, AttachMode::Bottom),
+            ] {
+                if occupied.contains(&(inst.uid, is_top)) {
+                    continue;
+                }
+                if let Some(node) = def.node(node_kind) {
+                    let node_world = base_pos
+                        + Vec3::new(
+                            node.offset[0] as f32,
+                            node.offset[1] as f32,
+                            node.offset[2] as f32,
+                        );
+                    open.push((inst.uid, mode, node_world));
+                }
+            }
+        }
+
+        open
+    }
+
+    /// Compute a 3D magnetic snap target for placing `part_id` along a camera picking ray:
+    /// 1. First checks proximity of the ray to every open `Top`/`Bottom` stack node within
+    ///    `~0.95 m` capture radius (when `part_id` supports stack attachment).
+    /// 2. Otherwise intersects the ray with existing vessel parts and, if `part_id` permits
+    ///    radial surface attachment, computes the exact tank-wall radial offset + Y height
+    ///    (quantized to `0.25 m` steps when `angle_snap` is true) with `symmetry_count`.
+    pub fn compute_snap_target_from_ray(
+        &self,
+        catalog: &GameCatalog,
+        part_id: &str,
+        symmetry_count: u8,
+        angle_snap: bool,
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+    ) -> Option<SnapTarget> {
+        let dir_len = ray_dir.length();
+        if dir_len < 1e-6 || !ray_origin.is_finite() || !ray_dir.is_finite() {
+            return None;
+        }
+        let dir = ray_dir / dir_len;
+        let new_def = catalog.part(part_id)?;
+        let local_positions = compute_vessel_local_positions(&self.blueprint);
+        let by_uid: HashMap<u64, &PartInstance> =
+            self.blueprint.parts.iter().map(|p| (p.uid, p)).collect();
+
+        // 1. Magnetic stack-node capture
+        let supports_top_mount = new_def.node(AttachNodeKind::Bottom).is_some();
+        let supports_bottom_mount = new_def.node(AttachNodeKind::Top).is_some();
+
+        if supports_top_mount || supports_bottom_mount {
+            let mut best_stack: Option<(f32, f32, SnapTarget)> = None;
+            for (parent_uid, mode, node_world) in self.open_stack_nodes(catalog) {
+                let compatible = match mode {
+                    AttachMode::Top => supports_top_mount,
+                    AttachMode::Bottom => supports_bottom_mount,
+                    _ => false,
+                };
+                if !compatible {
+                    continue;
+                }
+                let Some(parent_inst) = by_uid.get(&parent_uid) else {
+                    continue;
+                };
+                let Some(parent_def) = catalog.part(&parent_inst.part_id) else {
+                    continue;
+                };
+
+                // Perpendicular distance from open stack node to ray (must lie in front of camera)
+                let to_node = node_world - ray_origin;
+                let t_along = to_node.dot(dir);
+                if t_along < 0.0 {
+                    continue;
+                }
+                let closest_on_ray = ray_origin + dir * t_along;
+                let perp_dist = (node_world - closest_on_ray).length();
+                if perp_dist <= STACK_SNAP_CAPTURE_RADIUS_M {
+                    let offset = compute_snap_offset(parent_def, new_def, mode);
+                    let parent_world = local_positions
+                        .get(&parent_uid)
+                        .copied()
+                        .unwrap_or_default()
+                        .as_vec3();
+                    let world_pos = parent_world
+                        + Vec3::new(offset[0] as f32, offset[1] as f32, offset[2] as f32);
+
+                    let better = match &best_stack {
+                        None => true,
+                        Some((best_perp, best_t, _)) => {
+                            perp_dist < best_perp - 0.05
+                                || ((perp_dist - best_perp).abs() <= 0.05 && t_along < *best_t)
+                        }
+                    };
+                    if better {
+                        best_stack = Some((
+                            perp_dist,
+                            t_along,
+                            SnapTarget {
+                                parent_uid,
+                                attach_mode: mode,
+                                local_offset: offset,
+                                symmetry_count: 1,
+                                world_pos,
+                                is_stack_node: true,
+                            },
+                        ));
+                    }
+                }
+            }
+            if let Some((_, _, snap)) = best_stack {
+                return Some(snap);
+            }
+        }
+
+        // 2. Radial surface snapping onto existing rocket part walls
+        if !part_allows_radial_attach(new_def) {
+            return None;
+        }
+
+        let sym = sanitize_symmetry(symmetry_count);
+        let mut best_surface: Option<(f32, SnapTarget)> = None;
+
+        for inst in &self.blueprint.parts {
+            let Some(parent_def) = catalog.part(&inst.part_id) else {
+                continue;
+            };
+            // Don't surface-attach radially onto thin fins
+            if parent_def.dimensions.kind == ShapeKind::Fin {
+                continue;
+            }
+            let base_pos = local_positions
+                .get(&inst.uid)
+                .copied()
+                .unwrap_or_default()
+                .as_vec3();
+            let half_h = (parent_def.dimensions.height as f32) * 0.5;
+            let p_sym = inst.symmetry_count.max(1) as usize;
+            let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
+            let base_angle = base_pos.z.atan2(base_pos.x);
+
+            for k in 0..p_sym {
+                let angle = if p_sym > 1 {
+                    base_angle + TAU * (k as f32) / (p_sym as f32)
+                } else {
+                    0.0
+                };
+                let pos = if p_sym > 1 && radial_r > 1e-3 {
+                    Vec3::new(radial_r * angle.cos(), base_pos.y, radial_r * angle.sin())
+                } else {
+                    base_pos
+                };
+                let part_mat = Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
+                let inv_mat = part_mat.inverse();
+
+                let local_o = inv_mat.transform_point3(ray_origin);
+                let local_d = inv_mat.transform_vector3(dir);
+
+                let hit_t = match parent_def.dimensions.kind {
+                    ShapeKind::Cylinder => {
+                        let radius = (parent_def.dimensions.max_radius() as f32).max(0.12);
+                        ray_intersect_capped_cylinder(local_o, local_d, radius, half_h)
+                    }
+                    ShapeKind::Cone | ShapeKind::Frustum => {
+                        let r_bot = (parent_def.dimensions.radius_bottom as f32).max(0.02);
+                        let r_top = if parent_def.dimensions.kind == ShapeKind::Cone {
+                            (parent_def.dimensions.radius_top as f32).max(0.01)
+                        } else {
+                            (parent_def.dimensions.radius_top as f32).max(0.02)
+                        };
+                        ray_intersect_capped_frustum(local_o, local_d, r_bot, r_top, half_h)
+                    }
+                    ShapeKind::Fin => None,
+                };
+
+                let Some(t) = hit_t else {
+                    continue;
+                };
+                if t < 0.0 || best_surface.as_ref().is_some_and(|(bt, _)| t >= *bt) {
+                    continue;
+                }
+
+                let local_hit = local_o + local_d * t;
+                let mut y_off = local_hit.y.clamp(-half_h, half_h);
+                if angle_snap {
+                    y_off = ((y_off * 4.0).round() * 0.25).clamp(-half_h, half_h);
+                }
+
+                // Exact surface radius of parent at height `y_off`
+                let parent_r = parent_radius_at_y(parent_def, y_off as f64);
+                let child_r = if new_def.dimensions.kind == ShapeKind::Fin {
+                    0.0
+                } else {
+                    new_def
+                        .node(AttachNodeKind::Radial)
+                        .map(|n| (n.offset[0] * n.offset[0] + n.offset[2] * n.offset[2]).sqrt())
+                        .filter(|&r| r > 1e-4)
+                        .unwrap_or_else(|| new_def.dimensions.max_radius())
+                };
+                let attach_r = parent_r + child_r;
+
+                // Azimuth around the parent cylinder; angle_snap locks to 15-deg cardinal increments
+                let mut hit_azimuth = local_hit.z.atan2(local_hit.x);
+                if !hit_azimuth.is_finite() {
+                    hit_azimuth = 0.0;
+                }
+                if angle_snap {
+                    let step = TAU / 24.0; // 15° steps
+                    hit_azimuth = (hit_azimuth / step).round() * step;
+                }
+
+                // Symmetry groups in sim_core/scene.rs lay copies around +X when sym > 1,
+                // while 1x radial parts honor exact azimuth around the tank wall!
+                let (ox, oz) = if sym > 1 {
+                    (attach_r, 0.0)
+                } else {
+                    (
+                        attach_r * (hit_azimuth as f64).cos(),
+                        attach_r * (hit_azimuth as f64).sin(),
+                    )
+                };
+                let local_offset = [ox, y_off as f64, oz];
+                let world_pos = base_pos + Vec3::new(ox as f32, y_off, oz as f32);
+
+                best_surface = Some((
+                    t,
+                    SnapTarget {
+                        parent_uid: inst.uid,
+                        attach_mode: AttachMode::Radial,
+                        local_offset,
+                        symmetry_count: sym,
+                        world_pos,
+                        is_stack_node: false,
+                    },
+                ));
+            }
+        }
+
+        best_surface.map(|(_, snap)| snap)
+    }
+
+    /// Commit a part placement at an exact 3D `SnapTarget`: pushes undo snapshot, creates the
+    /// `PartInstance` with exact parent/offset/mode/symmetry, selects it, and assigns a sensible
+    /// default stage index.
+    pub fn attach_at_snap(&mut self, part_id: &str, snap: &SnapTarget, catalog: &GameCatalog) {
+        let Some(new_def) = catalog.part(part_id) else {
+            return;
+        };
+        let Some(parent_inst) = self
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == snap.parent_uid)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(parent_def) = catalog.part(&parent_inst.part_id) else {
+            return;
+        };
+
+        let sym = if snap.attach_mode == AttachMode::Radial {
+            sanitize_symmetry(snap.symmetry_count)
+        } else {
+            1
+        };
+
+        // Smart default stage index matching KSP staging conventions
+        let stage_index = if new_def.is_parachute() {
+            0
+        } else if new_def.is_decoupler() {
+            parent_inst.stage_index.max(1)
+        } else if parent_def.is_decoupler() {
+            parent_inst.stage_index + 1
+        } else {
+            parent_inst.stage_index
+        };
+
+        self.push_undo();
+        let uid = self.blueprint.next_uid();
+        self.blueprint.parts.push(PartInstance {
+            uid,
+            part_id: part_id.to_string(),
+            parent_uid: Some(snap.parent_uid),
+            attach_mode: snap.attach_mode,
+            local_offset: snap.local_offset,
+            symmetry_count: sym,
+            stage_index,
+            fuel_fill_ratio: 1.0,
+        });
+        self.selected_uid = Some(uid);
+        self.status_message = format!(
+            "Snapped {} ({:?}, {}x) to #{}",
+            new_def.name, snap.attach_mode, sym, snap.parent_uid
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1228,6 +1577,32 @@ fn sanitize_symmetry(count: u8) -> u8 {
         .copied()
         .min_by_key(|&s| s.abs_diff(count))
         .unwrap_or(1)
+}
+
+/// True if a catalog part is allowed to attach radially onto a tank/core wall (fins, radial
+/// boosters, radial tanks, radial decouplers, landing legs, and compact orbital engines).
+fn part_allows_radial_attach(def: &PartDef) -> bool {
+    if def.node(AttachNodeKind::Radial).is_some() {
+        return true;
+    }
+    if def.dimensions.kind == ShapeKind::Fin {
+        return true;
+    }
+    // Small engines (<= 1.25m diameter) can also be clustered radially on booster skirts
+    def.is_engine() && def.dimensions.max_radius() <= 0.65
+}
+
+/// Evaluate the outer surface radius of a part at local height `y` in `[-h/2, +h/2]`.
+fn parent_radius_at_y(def: &PartDef, y: f64) -> f64 {
+    let h = def.dimensions.height.max(1e-4);
+    let t = ((y / h) + 0.5).clamp(0.0, 1.0);
+    match def.dimensions.kind {
+        ShapeKind::Cylinder => def.dimensions.max_radius(),
+        ShapeKind::Cone | ShapeKind::Frustum => {
+            def.dimensions.radius_bottom + (def.dimensions.radius_top - def.dimensions.radius_bottom) * t
+        }
+        ShapeKind::Fin => def.dimensions.max_radius(),
+    }
 }
 
 fn compute_snap_offset(parent_def: &PartDef, new_def: &PartDef, mode: AttachMode) -> [f64; 3] {
@@ -1778,5 +2153,130 @@ mod tests {
             "Expected >= 2 Raptor-family parts, got {}",
             matches.len()
         );
+    }
+
+    #[test]
+    fn open_stack_nodes_lists_only_unoccupied_endpoints() {
+        let catalog = test_catalog();
+        let mut hangar = HangarState::new(&catalog);
+        hangar.new_blank(&catalog);
+
+        // Blank pod_mk1 has both Top (+0.575) and Bottom (-0.575) nodes open
+        let nodes = hangar.open_stack_nodes(&catalog);
+        assert_eq!(nodes.len(), 2, "Single pod should expose 2 open stack nodes");
+        assert!(nodes.iter().any(|&(u, m, p)| u == 1 && m == AttachMode::Top && (p.y - 0.575).abs() < 1e-3));
+        assert!(nodes.iter().any(|&(u, m, p)| u == 1 && m == AttachMode::Bottom && (p.y + 0.575).abs() < 1e-3));
+
+        // Attach a tank below the pod -> pod's Bottom node is now occupied, tank's Top is occupied,
+        // so open nodes are pod's Top and tank's Bottom!
+        hangar.attach_mode = AttachMode::Bottom;
+        hangar.attach_part("tank_methalox_med", &catalog);
+        let tank_uid = hangar.selected_uid.unwrap();
+        let nodes_after = hangar.open_stack_nodes(&catalog);
+        assert_eq!(nodes_after.len(), 2, "Pod + Tank stack should still have 2 open ends");
+        assert!(nodes_after.iter().any(|&(u, m, _)| u == 1 && m == AttachMode::Top));
+        assert!(nodes_after.iter().any(|&(u, m, _)| u == tank_uid && m == AttachMode::Bottom));
+        assert!(!nodes_after.iter().any(|&(u, m, _)| u == 1 && m == AttachMode::Bottom));
+        assert!(!nodes_after.iter().any(|&(u, m, _)| u == tank_uid && m == AttachMode::Top));
+    }
+
+    #[test]
+    fn magnetic_stack_node_snap_and_attach_at_snap_work_end_to_end() {
+        let catalog = test_catalog();
+        let mut hangar = HangarState::new(&catalog);
+        hangar.new_blank(&catalog);
+
+        // Ray passes 0.40 m off-axis near pod #1's bottom node (0, -0.575, 0) -> within 0.95 m capture radius!
+        let snap = hangar
+            .compute_snap_target_from_ray(
+                &catalog,
+                "tank_methalox_med",
+                4,
+                true,
+                Vec3::new(10.0, -0.75, 0.40),
+                Vec3::NEG_X,
+            )
+            .expect("Expected magnetic snap to pod #1 bottom node");
+
+        assert!(snap.is_stack_node);
+        assert_eq!(snap.parent_uid, 1);
+        assert_eq!(snap.attach_mode, AttachMode::Bottom);
+        assert_eq!(snap.symmetry_count, 1, "Stack nodes always snap with 1x symmetry");
+        // Expected offset: pod bottom (-0.575) - tank top (1.70) = -2.275
+        assert!(
+            (snap.local_offset[1] - (-2.275)).abs() < 1e-4,
+            "Expected exact stack offset -2.275, got {}",
+            snap.local_offset[1]
+        );
+
+        let before_count = hangar.blueprint.parts.len();
+        hangar.attach_at_snap("tank_methalox_med", &snap, &catalog);
+        assert_eq!(hangar.blueprint.parts.len(), before_count + 1);
+        assert!(hangar.can_undo());
+        catalog.validate_vessel(&hangar.blueprint).unwrap();
+    }
+
+    #[test]
+    fn radial_wall_snap_quantizes_height_and_preserves_symmetry() {
+        let catalog = test_catalog();
+        let mut hangar = HangarState::new(&catalog);
+        hangar.new_blank(&catalog);
+        hangar.attach_mode = AttachMode::Bottom;
+        hangar.attach_part("tank_rp1_large", &catalog);
+        let tank_uid = hangar.selected_uid.unwrap();
+        let positions = compute_vessel_local_positions(&hangar.blueprint);
+        let tank_y = positions[&tank_uid].y as f32;
+
+        // Cast a ray at tank #2's mid-lower wall with a radial-only fin (cannot stack-snap)
+        // Target local_y ~ -1.13 -> angle_snap=true quantizes to -1.25 (nearest 0.25m step)!
+        let snap_fin = hangar
+            .compute_snap_target_from_ray(
+                &catalog,
+                "fin_delta",
+                4,
+                true,
+                Vec3::new(10.0, tank_y - 1.13, 0.0),
+                Vec3::NEG_X,
+            )
+            .expect("Expected radial wall snap for fin_delta on tank wall");
+
+        assert!(!snap_fin.is_stack_node);
+        assert_eq!(snap_fin.parent_uid, tank_uid);
+        assert_eq!(snap_fin.attach_mode, AttachMode::Radial);
+        assert_eq!(snap_fin.symmetry_count, 4);
+        assert!(
+            (snap_fin.local_offset[0] - 0.90).abs() < 1e-3,
+            "Fin root should sit flush on tank radius 0.90m, got {}",
+            snap_fin.local_offset[0]
+        );
+        assert!(
+            (snap_fin.local_offset[1] - (-1.25)).abs() < 1e-4,
+            "Angle-snap should quantize -1.13 to -1.25, got {}",
+            snap_fin.local_offset[1]
+        );
+
+        // With angle_snap=false, Y offset should track the exact ray hit (~ -1.13)
+        let snap_free = hangar
+            .compute_snap_target_from_ray(
+                &catalog,
+                "fin_delta",
+                4,
+                false,
+                Vec3::new(10.0, tank_y - 1.13, 0.0),
+                Vec3::NEG_X,
+            )
+            .expect("Expected free radial wall snap");
+        assert!(
+            (snap_free.local_offset[1] - (-1.13)).abs() < 0.02,
+            "Free snap should preserve exact Y ~ -1.13, got {}",
+            snap_free.local_offset[1]
+        );
+
+        // Commit radial fin via attach_at_snap and validate blueprint
+        hangar.attach_at_snap("fin_delta", &snap_fin, &catalog);
+        let placed = hangar.blueprint.parts.last().unwrap();
+        assert_eq!(placed.symmetry_count, 4);
+        assert_eq!(placed.attach_mode, AttachMode::Radial);
+        catalog.validate_vessel(&hangar.blueprint).unwrap();
     }
 }

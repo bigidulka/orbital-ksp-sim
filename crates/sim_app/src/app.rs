@@ -1,28 +1,73 @@
 use crate::ascent_hud::{compute_ascent_guidance, draw_ascent_helper_2d};
-use crate::hangar::{CheckSeverity, HangarState};
+use crate::hangar::{CheckSeverity, HangarState, SnapTarget};
+use crate::ksp_ui::{
+    draw_ksp_altimeter, draw_ksp_staging_column, draw_part_action_window, draw_part_thumbnail,
+    draw_vab_bottom_dock, PawAction, StagingAction,
+};
 use crate::navball::draw_navball_with_guidance;
 use crate::renderer::{GlSceneRenderer, PlanetRenderParams};
 use crate::scene::{
-    build_flight_planet_params, build_flight_scene, build_hangar_scene, build_map_planet_params,
-    build_map_scene, project_to_screen, OrbitCamera, SceneGeometry,
+    build_flight_planet_params, build_flight_scene, build_hangar_scene_v2, build_map_planet_params,
+    build_map_scene, project_to_screen, OrbitCamera, SceneGeometry, VabGhostPreview,
 };
 use eframe::egui;
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use glam::{DVec3, Vec3};
 use sim_audio::{AudioEngine, AudioTelemetry, SoundEvent};
-use sim_core::{analyze_staging, AscentPhase, SasMode, SimWorld, WarpMode};
-use sim_data::{AttachMode, GameCatalog, PartCategory, PartModule};
+use sim_core::{analyze_staging, AscentPhase, SasMode, SimWorld, StageDeltaV, WarpMode};
+use sim_data::{GameCatalog, PartCategory};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const ALLOWED_SYMMETRY: [u8; 6] = [1, 2, 3, 4, 6, 8];
+const SYMMETRY_CYCLE: [u8; 6] = [1, 2, 3, 4, 6, 8];
 const TARGET_ORBIT_PRESETS_KM: [f64; 4] = [120.0, 135.0, 200.0, 300.0];
+const WARP_CHEVRONS: [(usize, &str); 7] = [
+    (0, "1×"),
+    (1, "2×"),
+    (2, "4×"),
+    (3, "10×"),
+    (4, "50×"),
+    (5, "250×"),
+    (6, "1000×"),
+];
+
+const PANEL_BG: Color32 = Color32::from_rgba_premultiplied(18, 22, 28, 236);
+const TILE_BG: Color32 = Color32::from_rgb(30, 36, 46);
+const TILE_BG_HOVER: Color32 = Color32::from_rgb(42, 51, 64);
+const BEZEL_LIGHT: Color32 = Color32::from_rgb(92, 104, 122);
+const BEZEL_DARK: Color32 = Color32::from_rgb(48, 56, 68);
+const KSP_ORANGE: Color32 = Color32::from_rgb(226, 118, 28);
+const KSP_ORANGE_BRIGHT: Color32 = Color32::from_rgb(248, 146, 46);
+const KSP_GREEN: Color32 = Color32::from_rgb(108, 212, 82);
+const KSP_AMBER: Color32 = Color32::from_rgb(245, 190, 56);
+const KSP_RED: Color32 = Color32::from_rgb(232, 74, 68);
+const KSP_CYAN: Color32 = Color32::from_rgb(72, 206, 245);
+const TEXT_BRIGHT: Color32 = Color32::from_rgb(236, 241, 248);
+const TEXT_MUTED: Color32 = Color32::from_rgb(156, 168, 184);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScene {
     Hangar,
     Flight,
     Map,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupScene {
+    Hangar,
+    Pad,
+    Ascent,
+    Orbit,
+    Map,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineerTab {
+    Checklist,
+    Stages,
+    Tree,
 }
 
 pub struct OrbitalSimApp {
@@ -39,8 +84,22 @@ pub struct OrbitalSimApp {
     anim_time_s: f32,
     toast_message: String,
 
-    // 2D Ascent Helper overlay state
+    // KSP 1 VAB direct-manipulation & floating popover state
+    dragging_part_id: Option<String>,
+    current_snap: Option<SnapTarget>,
+    hovered_uid: Option<u64>,
+    angle_snap: bool,
+    show_com: bool,
+    show_cop: bool,
+    paw_anchor: Option<Pos2>,
+    engineer_open: bool,
+    engineer_tab: EngineerTab,
+
+    // Flight & Map KSP 1 HUD toggles
+    flight_paused: bool,
     show_ascent_helper: bool,
+    ascent_helper_user_toggled: bool,
+    show_telemetry_card: bool,
     target_orbit_alt_m: f64,
 
     // Real-time procedural DSP audio engine & edge-detection trackers
@@ -53,7 +112,16 @@ pub struct OrbitalSimApp {
 }
 
 impl OrbitalSimApp {
+    #[allow(dead_code)]
     pub fn new(cc: &eframe::CreationContext<'_>, data_dir: PathBuf) -> Result<Self, String> {
+        Self::new_with_startup(cc, data_dir, StartupScene::Hangar)
+    }
+
+    pub fn new_with_startup(
+        cc: &eframe::CreationContext<'_>,
+        data_dir: PathBuf,
+        startup: StartupScene,
+    ) -> Result<Self, String> {
         let catalog = GameCatalog::load_from_dir(&data_dir).map_err(|e| e.to_string())?;
         let gl_renderer = if let Some(gl) = cc.gl.as_ref() {
             let r = GlSceneRenderer::new(gl)?;
@@ -66,7 +134,7 @@ impl OrbitalSimApp {
         let hangar = HangarState::new(&catalog);
         let audio = AudioEngine::try_start();
 
-        Ok(Self {
+        let mut app = Self {
             catalog,
             scene: AppScene::Hangar,
             hangar,
@@ -78,8 +146,20 @@ impl OrbitalSimApp {
             last_frame_instant: Instant::now(),
             fps_smooth: 60.0,
             anim_time_s: 0.0,
-            toast_message: "Loaded declarative TOML catalog (rev 1)".into(),
+            toast_message: "VAB ready".into(),
+            dragging_part_id: None,
+            current_snap: None,
+            hovered_uid: None,
+            angle_snap: true,
+            show_com: false,
+            show_cop: false,
+            paw_anchor: None,
+            engineer_open: false,
+            engineer_tab: EngineerTab::Checklist,
+            flight_paused: false,
             show_ascent_helper: true,
+            ascent_helper_user_toggled: false,
+            show_telemetry_card: false,
             target_orbit_alt_m: 135_000.0,
             audio,
             audio_volume: 0.65,
@@ -87,7 +167,91 @@ impl OrbitalSimApp {
             prev_active_engines: 0,
             prev_orbit_achieved: false,
             prev_stage_count: 0,
-        })
+        };
+
+        app.apply_startup_scene(startup)?;
+        Ok(app)
+    }
+
+    fn apply_startup_scene(&mut self, startup: StartupScene) -> Result<(), String> {
+        if startup == StartupScene::Hangar {
+            return Ok(());
+        }
+
+        // Launch orbital_starter (or first available vessel) cleanly onto the pad
+        if self.catalog.vessels.contains_key("orbital_starter") {
+            self.hangar.load_preset("orbital_starter", &self.catalog);
+        }
+        let mut world = SimWorld::new_on_launchpad(self.catalog.clone(), &self.hangar.blueprint)?;
+        world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+        let body_r = world.body().radius_m;
+        self.map_cam = OrbitCamera::map_default(body_r);
+        self.flight_cam = OrbitCamera::flight_default();
+
+        let dt = 1.0 / 60.0;
+        match startup {
+            StartupScene::Hangar => {}
+            StartupScene::Pad => {
+                world.step_frame(dt);
+                self.scene = AppScene::Flight;
+                self.toast_message = "On Launchpad — press Space to stage or G for Auto-Orbit".into();
+            }
+            StartupScene::Ascent => {
+                world.autopilot.enabled = true;
+                let mut ticks = 0usize;
+                while ticks < 6_000 && world.mission_time_s < 55.0 {
+                    world.step_physics_tick(dt);
+                    ticks += 1;
+                }
+                world.step_frame(dt);
+                // Frame the pitching booster from a heroic side-aft chase angle over the coastline
+                self.flight_cam.yaw = 1.15;
+                self.flight_cam.pitch = 0.16;
+                self.flight_cam.distance = 22.0;
+                self.scene = AppScene::Flight;
+                self.toast_message = format!(
+                    "Ascent T+{:.0}s · Alt {:.1} km",
+                    world.mission_time_s,
+                    world.telemetry().altitude_m / 1000.0
+                );
+            }
+            StartupScene::Orbit | StartupScene::Map => {
+                world.autopilot.enabled = true;
+                let mut ticks = 0usize;
+                while ticks < 54_000 {
+                    world.step_physics_tick(dt);
+                    ticks += 1;
+                    if world.autopilot.phase == AscentPhase::OrbitAchieved {
+                        break;
+                    }
+                }
+                world.step_frame(dt);
+                self.flight_cam.yaw = 0.72;
+                self.flight_cam.pitch = 0.20;
+                self.flight_cam.distance = 13.5;
+                self.scene = if startup == StartupScene::Map {
+                    AppScene::Map
+                } else {
+                    AppScene::Flight
+                };
+                self.toast_message = format!(
+                    "Stable Orbit · Ap {:.0} km / Pe {:.0} km",
+                    world.orbit.apoapsis_alt_m / 1000.0,
+                    world.orbit.periapsis_alt_m / 1000.0
+                );
+            }
+        }
+
+        self.prev_active_engines = world
+            .vessel
+            .parts
+            .iter()
+            .filter(|p| p.engine_active && !p.engine_flameout && p.current_throttle > 0.01)
+            .count();
+        self.prev_stage_count = world.vessel.parts.len();
+        self.prev_orbit_achieved = world.autopilot.phase == AscentPhase::OrbitAchieved;
+        self.world = Some(world);
+        Ok(())
     }
 
     fn hot_reload(&mut self) {
@@ -101,9 +265,8 @@ impl OrbitalSimApp {
                     w.hot_reload_catalog(new_cat.clone());
                 }
                 self.catalog = new_cat;
-                self.toast_message = format!(
-                    "Hot-reloaded TOML (rev {rev}): {n_parts} parts, {n_bodies} bodies"
-                );
+                self.toast_message =
+                    format!("Reloaded TOML rev {rev} ({n_parts} parts, {n_bodies} bodies)");
                 self.hangar.status_message = self.toast_message.clone();
             }
             Err(e) => {
@@ -114,6 +277,10 @@ impl OrbitalSimApp {
     }
 
     fn launch_current_vessel(&mut self) {
+        self.dragging_part_id = None;
+        self.current_snap = None;
+        self.paw_anchor = None;
+
         if let Err(e) = self.catalog.validate_vessel(&self.hangar.blueprint) {
             self.hangar.status_message = format!("Cannot launch invalid vessel: {e}");
             self.audio.trigger(SoundEvent::WarningBeep);
@@ -125,6 +292,7 @@ impl OrbitalSimApp {
                 let body_r = world.body().radius_m;
                 self.map_cam = OrbitCamera::map_default(body_r);
                 self.flight_cam = OrbitCamera::flight_default();
+                self.flight_paused = false;
                 self.prev_active_engines = 0;
                 self.prev_orbit_achieved = false;
                 self.prev_stage_count = world.vessel.parts.len();
@@ -132,7 +300,7 @@ impl OrbitalSimApp {
                 self.scene = AppScene::Flight;
                 self.audio.trigger(SoundEvent::UiClick);
                 self.toast_message = format!(
-                    "On Launchpad: {} — press Space to ignite, Z for full throttle, or G for Autopilot",
+                    "On Launchpad: {} — Space to stage, Z full throttle, G Auto-Orbit",
                     self.hangar.blueprint.name
                 );
             }
@@ -140,6 +308,49 @@ impl OrbitalSimApp {
                 self.hangar.status_message = format!("Launch failed: {e}");
                 self.audio.trigger(SoundEvent::WarningBeep);
             }
+        }
+    }
+
+    fn cycle_symmetry(&mut self, forward: bool) {
+        let idx = SYMMETRY_CYCLE
+            .iter()
+            .position(|&s| s == self.hangar.symmetry_count)
+            .unwrap_or(0);
+        let len = SYMMETRY_CYCLE.len();
+        let next = if forward {
+            (idx + 1) % len
+        } else {
+            (idx + len - 1) % len
+        };
+        self.hangar.symmetry_count = SYMMETRY_CYCLE[next];
+        self.audio.trigger(SoundEvent::UiClick);
+    }
+
+    fn reorder_vab_stage(&mut self, stage_idx: u32, delta: i32) {
+        let uids: Vec<u64> = self
+            .hangar
+            .blueprint
+            .parts
+            .iter()
+            .filter(|p| p.stage_index == stage_idx)
+            .map(|p| p.uid)
+            .collect();
+        for uid in uids {
+            self.hangar.adjust_part_stage(uid, delta);
+        }
+        self.audio.trigger(SoundEvent::UiClick);
+    }
+
+    fn select_first_part_in_stage(&mut self, stage_idx: u32) {
+        if let Some(p) = self
+            .hangar
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.stage_index == stage_idx)
+        {
+            self.hangar.selected_uid = Some(p.uid);
+            self.audio.trigger(SoundEvent::UiClick);
         }
     }
 
@@ -190,7 +401,6 @@ impl OrbitalSimApp {
                 && world.orbit.periapsis_alt_m >= safe_orbit_alt
                 && world.orbit.apoapsis_alt_m >= safe_orbit_alt);
 
-        // Edge-triggered one-shot sound effects
         if active_engines > self.prev_active_engines {
             self.audio.trigger(SoundEvent::EngineIgnition);
         } else if active_engines < self.prev_active_engines && world.vessel.throttle > 0.05 {
@@ -207,7 +417,6 @@ impl OrbitalSimApp {
         self.prev_stage_count = part_count;
         self.prev_orbit_achieved = orbit_achieved;
 
-        // Compute normalized continuous physical telemetry for RocketSynth
         let max_active_thrust_n: f64 = world
             .vessel
             .parts
@@ -236,8 +445,8 @@ impl OrbitalSimApp {
         let atmo_density_norm = (world.last_atmo.density_kg_m3 / sl_density).clamp(0.0, 1.0) as f32;
         let dynamic_pressure_norm =
             (world.aero_state.dynamic_pressure_pa / 32_000.0).clamp(0.0, 1.0) as f32;
-        let heat_norm = ((world.aero_state.heat_flux_w_m2 - 12_000.0) / 180_000.0).clamp(0.0, 1.0)
-            as f32;
+        let heat_norm =
+            ((world.aero_state.heat_flux_w_m2 - 12_000.0) / 180_000.0).clamp(0.0, 1.0) as f32;
         let rcs_active = if world.manual_attitude_input.length_squared() > 0.01
             && atmo_density_norm < 0.08
             && !world.vessel.landed
@@ -255,7 +464,7 @@ impl OrbitalSimApp {
             mach: world.aero_state.mach as f32,
             heat_norm,
             rcs_active,
-            paused: false,
+            paused: self.flight_paused,
             in_hangar: false,
             master_volume: self.audio_volume,
             muted: self.audio_muted,
@@ -267,48 +476,95 @@ impl OrbitalSimApp {
             return;
         }
 
-        // Global hot-reload TOML key: R (without Ctrl/Cmd)
-        let (reload_pressed, undo_pressed, redo_pressed, del_pressed, toggle_helper) =
-            ctx.input(|i| {
-                let ctrl = i.modifiers.ctrl || i.modifiers.command;
-                let shift = i.modifiers.shift;
-                let reload = !ctrl && i.key_pressed(egui::Key::R);
-                let undo = ctrl && !shift && i.key_pressed(egui::Key::Z);
-                let redo = ctrl
-                    && (i.key_pressed(egui::Key::Y) || (shift && i.key_pressed(egui::Key::Z)));
-                let del = i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace);
-                let helper = !ctrl && i.key_pressed(egui::Key::H);
-                (reload, undo, redo, del, helper)
-            });
+        let (
+            reload_pressed,
+            undo_pressed,
+            redo_pressed,
+            del_pressed,
+            esc_pressed,
+            x_pressed,
+            c_pressed,
+            shift_held,
+            toggle_helper,
+            toggle_telem,
+            toggle_pause,
+        ) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            (
+                !ctrl && i.key_pressed(egui::Key::R),
+                ctrl && !shift && i.key_pressed(egui::Key::Z),
+                ctrl && (i.key_pressed(egui::Key::Y) || (shift && i.key_pressed(egui::Key::Z))),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::Escape),
+                !ctrl && i.key_pressed(egui::Key::X),
+                !ctrl && i.key_pressed(egui::Key::C),
+                shift,
+                !ctrl && i.key_pressed(egui::Key::H),
+                !ctrl && i.key_pressed(egui::Key::I),
+                !ctrl && i.key_pressed(egui::Key::P),
+            )
+        });
 
         if reload_pressed {
             self.hot_reload();
         }
 
         if self.scene == AppScene::Hangar {
+            if esc_pressed {
+                if self.dragging_part_id.is_some() {
+                    self.dragging_part_id = None;
+                    self.current_snap = None;
+                    self.audio.trigger(SoundEvent::UiClick);
+                } else if self.paw_anchor.is_some() {
+                    self.paw_anchor = None;
+                    self.audio.trigger(SoundEvent::UiClick);
+                } else if self.engineer_open {
+                    self.engineer_open = false;
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+            }
+            if x_pressed {
+                self.cycle_symmetry(!shift_held);
+            }
+            if c_pressed {
+                self.angle_snap = !self.angle_snap;
+                self.audio.trigger(SoundEvent::UiClick);
+            }
             if undo_pressed && self.hangar.can_undo() {
                 self.hangar.undo();
+                self.paw_anchor = None;
                 self.audio.trigger(SoundEvent::UiClick);
             } else if redo_pressed && self.hangar.can_redo() {
                 self.hangar.redo();
+                self.paw_anchor = None;
                 self.audio.trigger(SoundEvent::UiClick);
-            } else if del_pressed {
+            } else if del_pressed && self.dragging_part_id.is_none() {
                 let before = self.hangar.blueprint.parts.len();
                 self.hangar.delete_selected_part();
                 if self.hangar.blueprint.parts.len() < before {
+                    self.paw_anchor = None;
                     self.audio.trigger(SoundEvent::DetachPart);
                 }
             }
             return;
         }
 
+        // Flight & Map hotkeys
         if toggle_helper {
             self.show_ascent_helper = !self.show_ascent_helper;
+            self.ascent_helper_user_toggled = true;
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if toggle_telem {
+            self.show_telemetry_card = !self.show_telemetry_card;
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if toggle_pause {
+            self.flight_paused = !self.flight_paused;
             self.audio.trigger(SoundEvent::UiClick);
         }
 
-        // Flight & Map hotkeys
-        let mut back_to_hangar = false;
         if ctx.input(|i| i.key_pressed(egui::Key::M)) {
             self.scene = match self.scene {
                 AppScene::Flight => AppScene::Map,
@@ -317,15 +573,16 @@ impl OrbitalSimApp {
             };
             self.audio.trigger(SoundEvent::UiClick);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            back_to_hangar = true;
+        if esc_pressed {
+            self.scene = AppScene::Hangar;
+            self.audio.trigger(SoundEvent::UiClick);
+            return;
         }
 
         let mut staged_now = false;
         let mut ui_clicked = false;
         if let Some(world) = &mut self.world {
             ctx.input(|i| {
-                // Throttle controls: Shift / Ctrl / Z / X
                 if i.modifiers.shift {
                     world.vessel.throttle = (world.vessel.throttle + 0.65 * dt).clamp(0.0, 1.0);
                 }
@@ -341,7 +598,6 @@ impl OrbitalSimApp {
                     ui_clicked = true;
                 }
 
-                // Staging: Space
                 if i.key_pressed(egui::Key::Space) {
                     let prev_next = world.vessel.next_stage;
                     world.trigger_stage();
@@ -350,7 +606,6 @@ impl OrbitalSimApp {
                     }
                 }
 
-                // Attitude controls: W/S pitch, A/D yaw, Q/E roll
                 let mut att = DVec3::ZERO;
                 if i.key_down(egui::Key::W) {
                     att.x -= 1.0;
@@ -372,7 +627,6 @@ impl OrbitalSimApp {
                 }
                 world.manual_attitude_input = att;
 
-                // SAS toggle (T) & modes (1-5)
                 let nose_w = (world.vessel.rot * DVec3::Y).normalize();
                 if i.key_pressed(egui::Key::T) {
                     let next = if world.sas.mode == SasMode::Off {
@@ -404,7 +658,6 @@ impl OrbitalSimApp {
                     ui_clicked = true;
                 }
 
-                // Gravity-Turn Ascent Autopilot toggle: G
                 if i.key_pressed(egui::Key::G) {
                     world.autopilot.enabled = !world.autopilot.enabled;
                     world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
@@ -414,7 +667,6 @@ impl OrbitalSimApp {
                     ui_clicked = true;
                 }
 
-                // Time warp: , / .
                 if i.key_pressed(egui::Key::Period) {
                     world.increase_warp();
                     ui_clicked = true;
@@ -427,26 +679,30 @@ impl OrbitalSimApp {
         }
 
         if staged_now || ui_clicked {
-            // StageSeparate sound is triggered centrally in update_audio() when actual stage separation occurs
-            self.audio.trigger(SoundEvent::UiClick);
-        }
-
-        if back_to_hangar {
-            self.scene = AppScene::Hangar;
             self.audio.trigger(SoundEvent::UiClick);
         }
     }
 
+    // =========================================================================
+    // Compact KSP 1 Top Bar (~36 px)
+    // =========================================================================
+
     fn draw_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar")
-            .exact_height(38.0)
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgb(20, 24, 31))
+            .stroke(Stroke::new(1.0_f32, BEZEL_DARK))
+            .inner_margin(egui::Margin::symmetric(8, 3));
+
+        egui::TopBottomPanel::top("ksp_top_bar")
+            .exact_height(36.0)
+            .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.strong("ORBITAL-KSP-SIM");
-                    ui.separator();
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
 
+                    // Scene tabs: VAB | Flight | Map
                     if ui
-                        .selectable_label(self.scene == AppScene::Hangar, "🛠 Hangar / VAB")
+                        .selectable_label(self.scene == AppScene::Hangar, "VAB")
                         .clicked()
                     {
                         self.scene = AppScene::Hangar;
@@ -456,10 +712,7 @@ impl OrbitalSimApp {
                     if ui
                         .add_enabled(
                             has_world,
-                            egui::SelectableLabel::new(
-                                self.scene == AppScene::Flight,
-                                "🚀 Flight",
-                            ),
+                            egui::SelectableLabel::new(self.scene == AppScene::Flight, "Flight"),
                         )
                         .clicked()
                     {
@@ -469,10 +722,7 @@ impl OrbitalSimApp {
                     if ui
                         .add_enabled(
                             has_world,
-                            egui::SelectableLabel::new(
-                                self.scene == AppScene::Map,
-                                "🪐 Orbital Map [M]",
-                            ),
+                            egui::SelectableLabel::new(self.scene == AppScene::Map, "Map"),
                         )
                         .clicked()
                     {
@@ -481,79 +731,180 @@ impl OrbitalSimApp {
                     }
 
                     ui.separator();
-                    if ui.button("↻ Hot-Reload [R]").clicked() {
-                        self.hot_reload();
-                    }
 
+                    // Vessel name inline input + Presets dropdown + compact VAB toolbar
                     if self.scene == AppScene::Hangar {
-                        if ui
-                            .button(
-                                egui::RichText::new("▶ LAUNCH →")
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(100, 240, 130)),
-                            )
-                            .clicked()
-                        {
-                            self.launch_current_vessel();
-                        }
-                    } else {
-                        if ui
-                            .selectable_label(self.show_ascent_helper, "🧭 Ascent HUD [H]")
-                            .clicked()
-                        {
-                            self.show_ascent_helper = !self.show_ascent_helper;
-                            self.audio.trigger(SoundEvent::UiClick);
-                        }
-                        if ui.button("⟲ Revert to Pad").clicked() {
-                            self.launch_current_vessel();
-                        }
-                        if ui.button("← Hangar [Esc]").clicked() {
-                            self.scene = AppScene::Hangar;
-                            self.audio.trigger(SoundEvent::UiClick);
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let sim_us = self.world.as_ref().map(|w| w.last_step_us).unwrap_or(0.0);
-                        let warp_txt = self
-                            .world
-                            .as_ref()
-                            .map(|w| {
-                                let tag = match w.effective_warp_mode() {
-                                    WarpMode::Physics => "PHY",
-                                    WarpMode::OnRails => "RAIL",
-                                };
-                                format!("{}× {tag}", w.effective_warp_factor() as u32)
-                            })
-                            .unwrap_or_else(|| "VAB".into());
-
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "FPS {:4.0} | Sim {:4.1} µs | {warp_txt} | rev {}",
-                                self.fps_smooth, sim_us, self.catalog.revision
-                            ))
-                            .monospace()
-                            .small()
-                            .color(egui::Color32::from_rgb(175, 210, 245)),
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.hangar.blueprint.name)
+                                .desired_width(152.0)
+                                .hint_text("Vessel Name"),
                         );
 
-                        ui.separator();
+                        // Preset dropdown (all 5 presets)
+                        let current_preset_label = self
+                            .catalog
+                            .vessels
+                            .iter()
+                            .find(|(_, bp)| bp.name == self.hangar.blueprint.name)
+                            .map(|(k, _)| k.as_str())
+                            .unwrap_or("Presets");
+                        let mut preset_to_load: Option<String> = None;
+                        egui::ComboBox::from_id_salt("vab_presets_combo")
+                            .selected_text(current_preset_label)
+                            .width(142.0)
+                            .show_ui(ui, |ui| {
+                                for (key, bp) in &self.catalog.vessels {
+                                    let selected = self.hangar.blueprint.name == bp.name;
+                                    if ui
+                                        .selectable_label(selected, key)
+                                        .on_hover_text(&bp.description)
+                                        .clicked()
+                                    {
+                                        preset_to_load = Some(key.clone());
+                                    }
+                                }
+                            });
+                        if let Some(k) = preset_to_load {
+                            self.hangar.load_preset(&k, &self.catalog);
+                            self.hangar.save_slug = k;
+                            self.dragging_part_id = None;
+                            self.current_snap = None;
+                            self.paw_anchor = None;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        }
 
-                        // Compact procedural audio volume & mute controls
-                        ui.add(
-                            egui::Slider::new(&mut self.audio_volume, 0.0..=1.0)
-                                .show_value(false)
-                                .max_decimals(0),
-                        )
-                        .on_hover_text(format!(
-                            "Master Volume: {:.0}% ({})",
-                            self.audio_volume * 100.0,
-                            if self.audio.is_hardware_active() {
-                                "Live DSP"
-                            } else {
-                                "Silent Fallback"
+                        if ui.small_button("New").on_hover_text("Start blank rocket").clicked() {
+                            self.hangar.new_blank(&self.catalog);
+                            self.dragging_part_id = None;
+                            self.current_snap = None;
+                            self.paw_anchor = None;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        }
+                        if ui
+                            .small_button("Save")
+                            .on_hover_text("Save blueprint TOML to data/vessels/")
+                            .clicked()
+                        {
+                            let slug: String = self
+                                .hangar
+                                .blueprint
+                                .name
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() {
+                                        c.to_ascii_lowercase()
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            let slug = slug.trim_matches('_').to_string();
+                            if !slug.is_empty() {
+                                self.hangar.save_slug = slug;
                             }
-                        ));
+                            if self.hangar.save_current(&self.catalog).is_ok() {
+                                self.hot_reload();
+                            } else {
+                                self.audio.trigger(SoundEvent::WarningBeep);
+                            }
+                        }
+                        if ui
+                            .add_enabled(self.hangar.can_undo(), egui::Button::new("↶").small())
+                            .on_hover_text("Undo (Ctrl+Z)")
+                            .clicked()
+                        {
+                            self.hangar.undo();
+                            self.paw_anchor = None;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        }
+                        if ui
+                            .add_enabled(self.hangar.can_redo(), egui::Button::new("↷").small())
+                            .on_hover_text("Redo (Ctrl+Y)")
+                            .clicked()
+                        {
+                            self.hangar.redo();
+                            self.paw_anchor = None;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        }
+                        if ui
+                            .small_button("↻ [R]")
+                            .on_hover_text("Hot-Reload TOML catalog")
+                            .clicked()
+                        {
+                            self.hot_reload();
+                        }
+                    } else if let Some(world) = &self.world {
+                        ui.label(
+                            egui::RichText::new(&world.vessel.name)
+                                .strong()
+                                .color(TEXT_BRIGHT),
+                        );
+                        if ui
+                            .small_button("↻ [R]")
+                            .on_hover_text("Hot-Reload TOML catalog")
+                            .clicked()
+                        {
+                            self.hot_reload();
+                        }
+                    }
+
+                    // Right side: prominent green LAUNCH (in VAB) + FPS pill + Volume/Mute
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+
+                        if self.scene == AppScene::Hangar {
+                            let launch_btn = egui::Button::new(
+                                egui::RichText::new("🚀 LAUNCH")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(14, 24, 16)),
+                            )
+                            .fill(KSP_GREEN)
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(92.0, 24.0));
+                            if ui.add(launch_btn).clicked() {
+                                self.launch_current_vessel();
+                            }
+                        }
+
+                        // Compact FPS pill
+                        let sim_us = self.world.as_ref().map(|w| w.last_step_us).unwrap_or(0.0);
+                        let fps_txt = if self.scene == AppScene::Hangar {
+                            format!("{:3.0} FPS", self.fps_smooth)
+                        } else {
+                            format!("{:3.0} FPS · {:3.0}µs", self.fps_smooth, sim_us)
+                        };
+                        egui::Frame::new()
+                            .fill(TILE_BG)
+                            .stroke(Stroke::new(1.0_f32, BEZEL_DARK))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(fps_txt)
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(KSP_CYAN),
+                                );
+                            });
+
+                        // Volume slider + mute toggle
+                        ui.scope(|ui| {
+                            ui.style_mut().spacing.slider_width = 58.0;
+                            ui.add(
+                                egui::Slider::new(&mut self.audio_volume, 0.0..=1.0)
+                                    .show_value(false),
+                            )
+                            .on_hover_text(format!(
+                                "Volume {:.0}% ({})",
+                                self.audio_volume * 100.0,
+                                if self.audio.is_hardware_active() {
+                                    "Live DSP"
+                                } else {
+                                    "Silent"
+                                }
+                            ));
+                        });
                         let mute_icon = if self.audio_muted || self.audio_volume <= 0.001 {
                             "🔇"
                         } else {
@@ -561,7 +912,7 @@ impl OrbitalSimApp {
                         };
                         if ui
                             .small_button(mute_icon)
-                            .on_hover_text("Toggle Audio Mute")
+                            .on_hover_text("Toggle Mute")
                             .clicked()
                         {
                             self.audio_muted = !self.audio_muted;
@@ -574,171 +925,34 @@ impl OrbitalSimApp {
             });
     }
 
-    fn draw_hangar_ui(&mut self, ctx: &egui::Context) {
-        // =====================================================================
-        // Left Panel: VAB Command Bar, Search, Presets, Save & 34-Part Catalog
-        // =====================================================================
-        egui::SidePanel::left("vab_parts_panel")
-            .default_width(292.0)
+    // =========================================================================
+    // KSP 1 Hangar / VAB UI (~78-82% pure 3D sunlit hangar!)
+    // =========================================================================
+
+    fn draw_vab_left_palette(&mut self, ctx: &egui::Context) {
+        let panel_frame = egui::Frame::new()
+            .fill(PANEL_BG)
+            .stroke(Stroke::new(1.0_f32, BEZEL_DARK))
+            .inner_margin(egui::Margin::same(5));
+
+        egui::SidePanel::left("ksp_vab_palette")
+            .exact_width(238.0)
+            .resizable(false)
+            .frame(panel_frame)
             .show(ctx, |ui| {
+                // Search bar at top
                 ui.horizontal(|ui| {
-                    ui.heading("VAB Part Catalog");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.small(format!("{} parts", self.catalog.parts.len()));
-                    });
-                });
-
-                // Quick VAB action row: New Blank, Undo, Redo, Auto-Stage, Reload
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("📄 New Blank").clicked() {
-                        self.hangar.new_blank(&self.catalog);
-                        self.audio.trigger(SoundEvent::UiClick);
-                    }
-                    if ui
-                        .add_enabled(self.hangar.can_undo(), egui::Button::new("↶ Undo").small())
-                        .on_hover_text("Undo (Ctrl+Z)")
-                        .clicked()
-                    {
-                        self.hangar.undo();
-                        self.audio.trigger(SoundEvent::UiClick);
-                    }
-                    if ui
-                        .add_enabled(self.hangar.can_redo(), egui::Button::new("↷ Redo").small())
-                        .on_hover_text("Redo (Ctrl+Y)")
-                        .clicked()
-                    {
-                        self.hangar.redo();
-                        self.audio.trigger(SoundEvent::UiClick);
-                    }
-                    if ui
-                        .small_button("⚡ Auto-Stage")
-                        .on_hover_text("Automatically assign KSP stage indices across decouplers & boosters")
-                        .clicked()
-                    {
-                        self.hangar.auto_stage(&self.catalog);
-                        self.audio.trigger(SoundEvent::UiClick);
-                    }
-                    if ui
-                        .small_button("↻ Reload [R]")
-                        .on_hover_text("Hot-Reload TOML catalog")
-                        .clicked()
-                    {
-                        self.hot_reload();
-                    }
-                });
-
-                ui.add_space(3.0);
-
-                // Preset selector (all 5 presets)
-                let mut preset_to_load: Option<String> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.small("Presets:");
-                    for (key, bp) in &self.catalog.vessels {
-                        let is_cur = self.hangar.blueprint.name == bp.name;
-                        if ui
-                            .selectable_label(is_cur, egui::RichText::new(key).small())
-                            .on_hover_text(&bp.description)
-                            .clicked()
-                        {
-                            preset_to_load = Some(key.clone());
-                        }
-                    }
-                });
-                if let Some(k) = preset_to_load {
-                    self.hangar.load_preset(&k, &self.catalog);
-                    self.audio.trigger(SoundEvent::UiClick);
-                }
-
-                // Vessel name & TOML Blueprint save bar
-                ui.horizontal(|ui| {
-                    ui.small("Save:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.hangar.save_slug)
-                            .desired_width(135.0)
-                            .hint_text("blueprint_slug"),
-                    );
-                    if ui.small_button("💾 Save TOML").clicked() {
-                        if self.hangar.save_current(&self.catalog).is_ok() {
-                            self.hot_reload();
-                        } else {
-                            self.audio.trigger(SoundEvent::WarningBeep);
-                        }
-                    }
-                });
-
-                ui.separator();
-
-                // Search bar across all 34 parts
-                ui.horizontal(|ui| {
-                    ui.label("🔍");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.hangar.search_query)
-                            .desired_width(195.0)
-                            .hint_text("Search all parts (e.g. raptor, tank, srb)..."),
+                            .desired_width(198.0)
+                            .hint_text("Search parts..."),
                     );
-                    if !self.hangar.search_query.is_empty() && ui.small_button("✕").clicked() {
+                    if !self.hangar.search_query.is_empty() && ui.small_button("×").clicked() {
                         self.hangar.search_query.clear();
                     }
                 });
+                ui.add_space(4.0);
 
-                // 6 Category Tabs
-                ui.horizontal_wrapped(|ui| {
-                    for cat in PartCategory::ALL {
-                        let cat_count = self
-                            .catalog
-                            .parts
-                            .values()
-                            .filter(|p| p.category == cat)
-                            .count();
-                        let active = self.hangar.search_query.trim().is_empty()
-                            && self.hangar.selected_category == cat;
-                        if ui
-                            .selectable_label(active, format!("{} ({})", cat.label(), cat_count))
-                            .clicked()
-                        {
-                            self.hangar.selected_category = cat;
-                            self.hangar.search_query.clear();
-                            self.audio.trigger(SoundEvent::UiClick);
-                        }
-                    }
-                });
-
-                ui.separator();
-
-                // Attach Mode & Default Symmetry selector
-                ui.horizontal(|ui| {
-                    ui.small("Attach:");
-                    for (mode, lbl) in [
-                        (AttachMode::Bottom, "Bottom"),
-                        (AttachMode::Top, "Top"),
-                        (AttachMode::Radial, "Radial"),
-                    ] {
-                        if ui
-                            .selectable_label(self.hangar.attach_mode == mode, lbl)
-                            .clicked()
-                        {
-                            self.hangar.attach_mode = mode;
-                            self.audio.trigger(SoundEvent::UiClick);
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.small("Symmetry:");
-                    for s in ALLOWED_SYMMETRY {
-                        if ui
-                            .selectable_label(self.hangar.symmetry_count == s, format!("{s}×"))
-                            .clicked()
-                        {
-                            self.hangar.symmetry_count = s;
-                            self.audio.trigger(SoundEvent::UiClick);
-                        }
-                    }
-                });
-
-                ui.separator();
-
-                // Scrollable Filtered Catalog Parts
-                let mut attach_id: Option<String> = None;
                 let filtered_ids: Vec<String> = self
                     .hangar
                     .filtered_catalog_parts(&self.catalog)
@@ -746,654 +960,672 @@ impl OrbitalSimApp {
                     .map(|p| p.id.clone())
                     .collect();
 
-                egui::ScrollArea::vertical()
-                    .id_salt("vab_catalog_scroll")
-                    .show(ui, |ui| {
-                        if filtered_ids.is_empty() {
-                            ui.label("No parts match filter.");
-                        }
-                        for pid in &filtered_ids {
-                            let Some(part) = self.catalog.part(pid) else {
-                                continue;
-                            };
-                            let prop_kg = self.catalog.part_propellant_mass_kg(part, 1.0);
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.strong(&part.name);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("+ Attach").clicked() {
-                                                attach_id = Some(part.id.clone());
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.small(&part.description);
-                                let mut stats = format!(
-                                    "Dry: {:.0} kg | Ø {:.2}m × {:.2}m",
-                                    part.dry_mass_kg,
-                                    part.dimensions.max_radius() * 2.0,
-                                    part.dimensions.height
-                                );
-                                if prop_kg > 1.0 {
-                                    stats.push_str(&format!(" | Fuel: {:.0} kg", prop_kg));
-                                }
-                                for m in &part.modules {
-                                    match m {
-                                        PartModule::Engine {
-                                            thrust_vac_n,
-                                            isp_sl_s,
-                                            isp_vac_s,
-                                            ..
-                                        } => {
-                                            stats.push_str(&format!(
-                                                "\nThrust: {:.0} kN | Isp: {:.0}/{:.0}s",
-                                                thrust_vac_n / 1000.0,
-                                                isp_sl_s,
-                                                isp_vac_s
-                                            ));
-                                        }
-                                        PartModule::Command {
-                                            reaction_torque_nm, ..
-                                        } => {
-                                            stats.push_str(&format!(
-                                                "\nSAS Torque: {:.1} kN·m",
-                                                reaction_torque_nm / 1000.0
-                                            ));
-                                        }
-                                        PartModule::Decoupler {
-                                            ejection_impulse_ns,
-                                        } => {
-                                            stats.push_str(&format!(
-                                                "\nImpulse: {:.0} N·s",
-                                                ejection_impulse_ns
-                                            ));
-                                        }
-                                        PartModule::Parachute { deploy_area_m2, .. } => {
-                                            stats.push_str(&format!(
-                                                "\nCanopy Area: {:.0} m²",
-                                                deploy_area_m2
-                                            ));
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                ui.monospace(egui::RichText::new(stats).small());
-                            });
-                            ui.add_space(3.0);
+                let mut picked_part: Option<String> = None;
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+
+                    // Left narrow 34 px vertical category icon strip
+                    ui.vertical(|ui| {
+                        ui.set_width(34.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                        for cat in PartCategory::ALL {
+                            let active = self.hangar.search_query.trim().is_empty()
+                                && self.hangar.selected_category == cat;
+                            if draw_category_icon_button(ui, cat, active).clicked() {
+                                self.hangar.selected_category = cat;
+                                self.hangar.search_query.clear();
+                                self.audio.trigger(SoundEvent::UiClick);
+                            }
                         }
                     });
 
-                if let Some(pid) = attach_id {
-                    self.hangar.attach_part(&pid, &self.catalog);
-                    self.audio.trigger(SoundEvent::AttachPart);
-                }
-            });
-
-        // =====================================================================
-        // Right Panel: Engineering Checklist, Selected Part Tweakables,
-        //              Hierarchical Part Tree, Stage Δv/TWR Table & LAUNCH
-        // =====================================================================
-        egui::SidePanel::right("vab_inspector_panel")
-            .default_width(336.0)
-            .show(ctx, |ui| {
-                // Top Vessel Name + CoM/CoP toggle + Prominent LAUNCH TO PAD button
-                ui.horizontal(|ui| {
-                    ui.strong("Vessel:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.hangar.blueprint.name)
-                            .desired_width(190.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.hangar.show_com_cop, "3D CoM / CoP");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.small("Click 3D part | Shift+Drag Pan");
-                    });
-                });
-
-                let launch_btn = egui::Button::new(
-                    egui::RichText::new("🚀 LAUNCH TO PAD")
-                        .size(14.0)
-                        .strong()
-                        .color(egui::Color32::from_rgb(16, 28, 20)),
-                )
-                .fill(egui::Color32::from_rgb(82, 232, 132))
-                .min_size(egui::vec2(ui.available_width(), 30.0));
-                if ui.add(launch_btn).clicked() {
-                    self.launch_current_vessel();
-                }
-
-                ui.add_space(4.0);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("vab_right_scroll")
-                    .show(ui, |ui| {
-                        // -------------------------------------------------------------
-                        // 1. Engineering Pre-Flight Checklist
-                        // -------------------------------------------------------------
-                        let checks = self.hangar.run_engineering_checks(&self.catalog);
-                        let err_n = checks
-                            .iter()
-                            .filter(|c| c.severity == CheckSeverity::Error)
-                            .count();
-                        let warn_n = checks
-                            .iter()
-                            .filter(|c| c.severity == CheckSeverity::Warn)
-                            .count();
-
-                        egui::CollapsingHeader::new(format!(
-                            "📋 Engineering Checklist ({err_n} ERR / {warn_n} WARN)"
-                        ))
-                        .default_open(true)
+                    // Right 3-column grid of 60x60 vector silhouette part tiles
+                    egui::ScrollArea::vertical()
+                        .id_salt("ksp_vab_tile_grid")
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for chk in &checks {
-                                let (badge, col) = match chk.severity {
-                                    CheckSeverity::Ok => {
-                                        ("OK  ", egui::Color32::from_rgb(92, 238, 142))
+                            if filtered_ids.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No matching parts")
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                                return;
+                            }
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for row in filtered_ids.chunks(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                    for pid in row {
+                                        if let Some(def) = self.catalog.part(pid) {
+                                            let is_holding = self
+                                                .dragging_part_id
+                                                .as_deref()
+                                                == Some(pid.as_str());
+                                            if draw_part_thumbnail(ui, def, 60.0, is_holding)
+                                                .clicked()
+                                            {
+                                                picked_part = Some(pid.clone());
+                                            }
+                                        }
                                     }
-                                    CheckSeverity::Info => {
-                                        ("INFO", egui::Color32::from_rgb(112, 204, 255))
-                                    }
-                                    CheckSeverity::Warn => {
-                                        ("WARN", egui::Color32::from_rgb(255, 202, 72))
-                                    }
-                                    CheckSeverity::Error => {
-                                        ("ERR ", egui::Color32::from_rgb(255, 96, 86))
-                                    }
-                                };
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.monospace(egui::RichText::new(badge).strong().color(col));
-                                    ui.label(egui::RichText::new(&chk.title).small().strong())
-                                        .on_hover_text(&chk.detail);
                                 });
                             }
                         });
+                });
 
-                        ui.separator();
+                if let Some(pid) = picked_part {
+                    if self.dragging_part_id.as_deref() == Some(pid.as_str()) {
+                        self.dragging_part_id = None;
+                        self.current_snap = None;
+                    } else {
+                        self.dragging_part_id = Some(pid);
+                        self.current_snap = None;
+                        self.paw_anchor = None;
+                    }
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+            });
+    }
 
-                        // -------------------------------------------------------------
-                        // 2. Selected Part Inspector & Tweakables
-                        // -------------------------------------------------------------
-                        ui.strong("🔧 Selected Part Inspector");
-                        let sel_inst = self.hangar.selected_uid.and_then(|uid| {
-                            self.hangar
-                                .blueprint
-                                .parts
-                                .iter()
-                                .find(|p| p.uid == uid)
-                                .cloned()
+    fn draw_vab_overlays(&mut self, ctx: &egui::Context, viewport_rect: Rect) {
+        let g_surf = self
+            .catalog
+            .body(&self.hangar.blueprint.target_body_id)
+            .or_else(|| self.catalog.home_body())
+            .map(|b| b.surface_gravity_m_s2())
+            .unwrap_or(9.81);
+        let dv = analyze_staging(&self.hangar.blueprint, &self.catalog, g_surf);
+        let checks = self.hangar.run_engineering_checks(&self.catalog);
+        let err_count = checks
+            .iter()
+            .filter(|c| c.severity == CheckSeverity::Error)
+            .count();
+        let warn_count = checks
+            .iter()
+            .filter(|c| c.severity == CheckSeverity::Warn)
+            .count();
+        let pad_twr = dv.stages.first().map(|s| s.twr_sl).unwrap_or(0.0);
+        let wet_mass_t = dv.total_wet_mass_kg / 1000.0;
+
+        // Build complete stage list including non-propulsion stages (e.g. Stage 0 parachute/pod)
+        let display_stages = build_display_stages(&self.hangar.blueprint.parts, &dv.stages);
+        let top_active_stage = self.hangar.blueprint.max_stage();
+
+        // 1. Right Edge: Slim KSP 1 Orange Staging Column (~118 px) + compact "Auto" button
+        let mut staging_action: Option<StagingAction> = None;
+        let mut auto_stage_clicked = false;
+        egui::Area::new(egui::Id::new("ksp_vab_staging_col"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-8.0, 44.0))
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(118.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("STAGING")
+                                .monospace()
+                                .strong()
+                                .size(10.0)
+                                .color(KSP_ORANGE_BRIGHT),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Auto")
+                                .on_hover_text("Auto-assign KSP staging across decouplers & boosters")
+                                .clicked()
+                            {
+                                auto_stage_clicked = true;
+                            }
                         });
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("vab_stage_scroll")
+                        .max_height((viewport_rect.height() - 40.0).max(160.0))
+                        .show(ui, |ui| {
+                            staging_action = draw_ksp_staging_column(
+                                ui,
+                                &display_stages,
+                                top_active_stage,
+                                1.0,
+                                true,
+                            );
+                        });
+                });
+            });
 
-                        if let Some(inst) = sel_inst {
-                            let def_opt = self.catalog.part(&inst.part_id).cloned();
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                let title = def_opt
-                                    .as_ref()
-                                    .map(|d| d.name.as_str())
-                                    .unwrap_or(&inst.part_id);
-                                ui.horizontal(|ui| {
-                                    ui.strong(format!("#{} {}", inst.uid, title));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.small(format!("{:?}", inst.attach_mode));
-                                        },
-                                    );
-                                });
+        if auto_stage_clicked {
+            self.hangar.auto_stage(&self.catalog);
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if let Some(act) = staging_action {
+            match act {
+                StagingAction::MoveUp(s) => {
+                    if s > 0 {
+                        self.reorder_vab_stage(s, -1);
+                    }
+                }
+                StagingAction::MoveDown(s) => {
+                    self.reorder_vab_stage(s, 1);
+                }
+                StagingAction::SelectStage(s) => {
+                    self.select_first_part_in_stage(s);
+                }
+                StagingAction::TriggerStage => {}
+            }
+        }
 
-                                // Fuel Fill slider (0-100%) for tanks/boosters
-                                let has_tank = def_opt
-                                    .as_ref()
-                                    .map(|d| {
-                                        d.modules
-                                            .iter()
-                                            .any(|m| matches!(m, PartModule::Tank { .. }))
-                                    })
-                                    .unwrap_or(false);
-                                if has_tank {
-                                    let mut fill_pct = (inst.fuel_fill_ratio * 100.0) as f32;
-                                    ui.horizontal(|ui| {
-                                        ui.small("Fuel Fill:");
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(&mut fill_pct, 0.0..=100.0)
-                                                    .suffix("%")
-                                                    .max_decimals(0),
-                                            )
-                                            .changed()
-                                        {
-                                            self.hangar
-                                                .set_selected_fuel_ratio((fill_pct / 100.0) as f64);
+        // 2. Bottom-Left Dock floating cleanly over the 3D viewport (to the right of the left palette)
+        let dock_pos = Pos2::new(viewport_rect.left() + 10.0, (viewport_rect.bottom() - 52.0).max(48.0));
+        egui::Area::new(egui::Id::new("ksp_vab_bottom_dock"))
+            .fixed_pos(dock_pos)
+            .show(ctx, |ui| {
+                let prev_sym = self.hangar.symmetry_count;
+                let prev_snap = self.angle_snap;
+                let prev_com = self.show_com;
+                let prev_cop = self.show_cop;
+                let prev_eng = self.engineer_open;
+                draw_vab_bottom_dock(
+                    ui,
+                    &mut self.hangar.symmetry_count,
+                    &mut self.angle_snap,
+                    &mut self.show_com,
+                    &mut self.show_cop,
+                    dv.total_dv_vac_m_s,
+                    pad_twr,
+                    wet_mass_t,
+                    err_count,
+                    warn_count,
+                    &mut self.engineer_open,
+                );
+                if self.hangar.symmetry_count != prev_sym
+                    || self.angle_snap != prev_snap
+                    || self.show_com != prev_com
+                    || self.show_cop != prev_cop
+                    || self.engineer_open != prev_eng
+                {
+                    self.hangar.show_com_cop = self.show_com || self.show_cop;
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+            });
+
+        // 3. Floating Engineer's Report popover (hidden by default; opens when badge is clicked!)
+        if self.engineer_open {
+            let pop_w = 320.0;
+            let pop_h = 310.0;
+            let pop_pos = Pos2::new(
+                (viewport_rect.left() + 10.0)
+                    .min((viewport_rect.right() - pop_w - 134.0).max(viewport_rect.left() + 10.0)),
+                (dock_pos.y - pop_h - 8.0).max(44.0),
+            );
+            egui::Area::new(egui::Id::new("ksp_vab_engineer_popover"))
+                .fixed_pos(pop_pos)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .stroke(Stroke::new(1.2_f32, BEZEL_LIGHT))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(pop_w - 16.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(
+                                    egui::RichText::new("Engineer's Report")
+                                        .color(KSP_ORANGE_BRIGHT),
+                                );
+                                ui.separator();
+                                ui.selectable_value(
+                                    &mut self.engineer_tab,
+                                    EngineerTab::Checklist,
+                                    "Checks",
+                                );
+                                ui.selectable_value(
+                                    &mut self.engineer_tab,
+                                    EngineerTab::Stages,
+                                    "Stages",
+                                );
+                                ui.selectable_value(
+                                    &mut self.engineer_tab,
+                                    EngineerTab::Tree,
+                                    "Tree",
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.engineer_open = false;
                                         }
-                                    });
-                                }
+                                    },
+                                );
+                            });
+                            ui.separator();
 
-                                // Radial Symmetry buttons (1x/2x/3x/4x/6x/8x)
-                                let is_root = inst.parent_uid.is_none();
-                                ui.horizontal(|ui| {
-                                    ui.small("Symmetry:");
-                                    for s in ALLOWED_SYMMETRY {
-                                        let enabled = !is_root
-                                            && (s == 1 || inst.attach_mode == AttachMode::Radial);
-                                        if ui
-                                            .add_enabled(
-                                                enabled,
-                                                egui::SelectableLabel::new(
-                                                    inst.symmetry_count == s,
-                                                    format!("{s}×"),
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.hangar.set_selected_symmetry(s);
+                            egui::ScrollArea::vertical()
+                                .id_salt("vab_eng_popover_scroll")
+                                .max_height(pop_h - 54.0)
+                                .show(ui, |ui| match self.engineer_tab {
+                                    EngineerTab::Checklist => {
+                                        for chk in &checks {
+                                            let (badge, col) = match chk.severity {
+                                                CheckSeverity::Ok => ("OK  ", KSP_GREEN),
+                                                CheckSeverity::Info => ("INFO", KSP_CYAN),
+                                                CheckSeverity::Warn => ("WARN", KSP_AMBER),
+                                                CheckSeverity::Error => ("ERR ", KSP_RED),
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.monospace(
+                                                    egui::RichText::new(badge)
+                                                        .strong()
+                                                        .color(col),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&chk.title)
+                                                        .small()
+                                                        .color(TEXT_BRIGHT),
+                                                )
+                                                .on_hover_text(&chk.detail);
+                                            });
+                                        }
+                                    }
+                                    EngineerTab::Stages => {
+                                        ui.monospace(format!(
+                                            "Vac Δv: {:6.0} m/s  |  SL Δv: {:6.0} m/s\nWet: {:6.2} t | Dry: {:5.2} t | Prop: {:5.2} t",
+                                            dv.total_dv_vac_m_s,
+                                            dv.total_dv_sl_m_s,
+                                            dv.total_wet_mass_kg / 1000.0,
+                                            dv.total_dry_mass_kg / 1000.0,
+                                            dv.total_propellant_kg / 1000.0,
+                                        ));
+                                        ui.separator();
+                                        ui.monospace(
+                                            egui::RichText::new("STG  Δv(vac)  TWR(SL/V)   BURN")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        for st in &dv.stages {
+                                            let col = if st.twr_sl >= 1.15 {
+                                                KSP_GREEN
+                                            } else if st.twr_vac >= 0.65 {
+                                                KSP_AMBER
+                                            } else {
+                                                KSP_RED
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "S{:<2} {:6.0}m/s {:4.2}/{:4.2} {:5.0}s",
+                                                    st.stage_index,
+                                                    st.dv_vac_m_s,
+                                                    st.twr_sl,
+                                                    st.twr_vac,
+                                                    st.burn_time_s
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .color(col),
+                                            );
+                                        }
+                                    }
+                                    EngineerTab::Tree => {
+                                        let tree = self.hangar.part_tree_order();
+                                        let mut select_uid = None;
+                                        for (uid, depth) in tree {
+                                            if let Some(inst) = self
+                                                .hangar
+                                                .blueprint
+                                                .parts
+                                                .iter()
+                                                .find(|p| p.uid == uid)
+                                            {
+                                                let name = self
+                                                    .catalog
+                                                    .part(&inst.part_id)
+                                                    .map(|d| d.name.as_str())
+                                                    .unwrap_or(&inst.part_id);
+                                                let indent = "  ".repeat(depth.min(6));
+                                                let sym = if inst.symmetry_count > 1 {
+                                                    format!(" ({}×)", inst.symmetry_count)
+                                                } else {
+                                                    String::new()
+                                                };
+                                                let selected = self.hangar.selected_uid == Some(uid);
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        format!(
+                                                            "{indent}#{uid} {name}{sym} [S{}]",
+                                                            inst.stage_index
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    select_uid = Some(uid);
+                                                }
+                                            }
+                                        }
+                                        if let Some(u) = select_uid {
+                                            self.hangar.selected_uid = Some(u);
                                             self.audio.trigger(SoundEvent::UiClick);
                                         }
                                     }
                                 });
-
-                                // Vertical Offset slider (non-root parts)
-                                if !is_root {
-                                    let cur_y = inst.local_offset[1] as f32;
-                                    let mut target_y = cur_y;
-                                    ui.horizontal(|ui| {
-                                        ui.small("Vert Offset:");
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(&mut target_y, -12.0..=12.0)
-                                                    .suffix(" m")
-                                                    .max_decimals(2),
-                                            )
-                                            .changed()
-                                        {
-                                            let dy = (target_y - cur_y) as f64;
-                                            if dy.abs() > 1e-4 {
-                                                self.hangar.set_selected_vertical_offset(dy);
-                                            }
-                                        }
-                                    });
-                                }
-
-                                // Stage +/- control
-                                ui.horizontal(|ui| {
-                                    ui.small("Stage:");
-                                    if ui.small_button("−").clicked() {
-                                        self.hangar.adjust_part_stage(inst.uid, -1);
-                                        self.audio.trigger(SoundEvent::UiClick);
-                                    }
-                                    ui.monospace(format!("S{}", inst.stage_index));
-                                    if ui.small_button("+").clicked() {
-                                        self.hangar.adjust_part_stage(inst.uid, 1);
-                                        self.audio.trigger(SoundEvent::UiClick);
-                                    }
-                                });
-
-                                // Swap Part selector (same category)
-                                if let Some(cur_def) = &def_opt {
-                                    let same_cat: Vec<(String, String)> = self
-                                        .catalog
-                                        .parts
-                                        .values()
-                                        .filter(|d| d.category == cur_def.category)
-                                        .map(|d| (d.id.clone(), d.name.clone()))
-                                        .collect();
-                                    let mut swap_to: Option<String> = None;
-                                    ui.horizontal(|ui| {
-                                        ui.small("Swap Part:");
-                                        egui::ComboBox::from_id_salt("vab_swap_part_combo")
-                                            .selected_text(&cur_def.name)
-                                            .width(195.0)
-                                            .show_ui(ui, |ui| {
-                                                for (pid, pname) in &same_cat {
-                                                    if ui
-                                                        .selectable_label(
-                                                            pid == &inst.part_id,
-                                                            pname,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        swap_to = Some(pid.clone());
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    if let Some(new_id) = swap_to {
-                                        self.hangar.swap_part_type(&new_id, &self.catalog);
-                                        self.audio.trigger(SoundEvent::AttachPart);
-                                    }
-                                }
-
-                                // Duplicate & Delete buttons
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !is_root,
-                                            egui::Button::new("⧉ Duplicate").small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.hangar.duplicate_selected(&self.catalog);
-                                        self.audio.trigger(SoundEvent::AttachPart);
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !is_root,
-                                            egui::Button::new("🗑 Delete [Del]").small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.hangar.delete_selected_part();
-                                        self.audio.trigger(SoundEvent::DetachPart);
-                                    }
-                                });
-                            });
-                        } else {
-                            ui.small("Click a part in the 3D viewport or tree below.");
-                        }
-
-                        ui.separator();
-
-                        // -------------------------------------------------------------
-                        // 3. Hierarchical Vessel Part Tree
-                        // -------------------------------------------------------------
-                        ui.strong(format!(
-                            "🌳 Vessel Part Tree ({} parts)",
-                            self.hangar.blueprint.parts.len()
-                        ));
-                        let tree_order = self.hangar.part_tree_order();
-                        let mut stage_change: Option<(u64, i32)> = None;
-                        let mut select_uid: Option<u64> = None;
-
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("vab_part_tree_scroll")
-                                .max_height(170.0)
-                                .show(ui, |ui| {
-                                    for (uid, depth) in &tree_order {
-                                        let Some(inst) = self
-                                            .hangar
-                                            .blueprint
-                                            .parts
-                                            .iter()
-                                            .find(|p| p.uid == *uid)
-                                        else {
-                                            continue;
-                                        };
-                                        let name = self
-                                            .catalog
-                                            .part(&inst.part_id)
-                                            .map(|d| d.name.as_str())
-                                            .unwrap_or(&inst.part_id);
-                                        let is_sel = self.hangar.selected_uid == Some(*uid);
-                                        let indent = "  ".repeat((*depth).min(8));
-                                        let branch = if *depth == 0 { "● " } else { "└ " };
-                                        let sym_tag = if inst.symmetry_count > 1 {
-                                            format!(" ({}×)", inst.symmetry_count)
-                                        } else {
-                                            String::new()
-                                        };
-
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    is_sel,
-                                                    format!(
-                                                        "{indent}{branch}#{uid} {name}{sym_tag}"
-                                                    ),
-                                                )
-                                                .clicked()
-                                            {
-                                                select_uid = Some(*uid);
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("+").clicked() {
-                                                        stage_change = Some((*uid, 1));
-                                                    }
-                                                    ui.monospace(format!("S{}", inst.stage_index));
-                                                    if ui.small_button("-").clicked() {
-                                                        stage_change = Some((*uid, -1));
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
                         });
-                        if let Some(uid) = select_uid {
-                            self.hangar.selected_uid = Some(uid);
-                            self.audio.trigger(SoundEvent::UiClick);
-                        }
-                        if let Some((uid, delta)) = stage_change {
-                            self.hangar.adjust_part_stage(uid, delta);
-                            self.audio.trigger(SoundEvent::UiClick);
-                        }
+                });
+        }
 
-                        ui.separator();
-
-                        // -------------------------------------------------------------
-                        // 4. Stage-by-Stage Δv & TWR Engineering Table
-                        // -------------------------------------------------------------
-                        let g_surf = self
-                            .catalog
-                            .body(&self.hangar.blueprint.target_body_id)
-                            .or_else(|| self.catalog.home_body())
-                            .map(|b| b.surface_gravity_m_s2())
-                            .unwrap_or(9.81);
-                        let dv = analyze_staging(&self.hangar.blueprint, &self.catalog, g_surf);
-
-                        ui.strong("📊 Stage-by-Stage Δv & TWR");
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.monospace(format!(
-                                "Total Δv (Vac): {:7.0} m/s\nTotal Δv (SL):  {:7.0} m/s\nWet / Dry Mass: {:6.2} t / {:5.2} t\nPropellant:     {:6.2} t",
-                                dv.total_dv_vac_m_s,
-                                dv.total_dv_sl_m_s,
-                                dv.total_wet_mass_kg / 1000.0,
-                                dv.total_dry_mass_kg / 1000.0,
-                                dv.total_propellant_kg / 1000.0,
-                            ));
-                            if !dv.stages.is_empty() {
-                                ui.separator();
-                                ui.monospace(
-                                    egui::RichText::new("STG   Δv(vac)  TWR(SL/V)   BURN")
-                                        .small()
-                                        .color(egui::Color32::from_rgb(155, 178, 210)),
-                                );
-                                for st in &dv.stages {
-                                    let twr_col = if st.twr_sl >= 1.20 {
-                                        egui::Color32::from_rgb(110, 238, 138)
-                                    } else if st.twr_vac >= 0.65 {
-                                        egui::Color32::from_rgb(245, 202, 88)
-                                    } else {
-                                        egui::Color32::from_rgb(248, 100, 96)
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "S{:<2}  {:6.0} m/s  {:4.2}/{:4.2}  {:5.0}s",
-                                            st.stage_index,
-                                            st.dv_vac_m_s,
-                                            st.twr_sl,
-                                            st.twr_vac,
-                                            st.burn_time_s
-                                        ))
-                                        .monospace()
-                                        .small()
-                                        .color(twr_col),
-                                    );
-                                }
-                            }
+        // 4. Non-intrusive top-center placement hint pill ONLY while holding a part
+        if let Some(ref pid) = self.dragging_part_id {
+            let part_name = self
+                .catalog
+                .part(pid)
+                .map(|d| d.name.as_str())
+                .unwrap_or(pid.as_str());
+            let snap_status = match &self.current_snap {
+                Some(s) if s.is_stack_node => "SNAP: Stack Node",
+                Some(s) => {
+                    if s.symmetry_count > 1 {
+                        "SNAP: Radial Surface"
+                    } else {
+                        "SNAP: Surface"
+                    }
+                }
+                None => "Aim at green node or hull",
+            };
+            let hint_text = format!(
+                "Placing: {part_name} · {snap_status} · [Click] Place · [X] Sym {}× · [C] Snap {} · [RMB/Esc] Cancel",
+                self.hangar.symmetry_count,
+                if self.angle_snap { "ON" } else { "FREE" },
+            );
+            let center_x = viewport_rect.center().x;
+            egui::Area::new(egui::Id::new("ksp_vab_placing_hint"))
+                .fixed_pos(Pos2::new((center_x - 280.0).max(viewport_rect.left() + 8.0), 44.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let accent = if self.current_snap.is_some() {
+                        KSP_GREEN
+                    } else {
+                        KSP_AMBER
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 224))
+                        .stroke(Stroke::new(1.2_f32, accent))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(hint_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_BRIGHT),
+                            );
                         });
+                });
+        }
 
-                        ui.add_space(4.0);
-                        ui.small(&self.hangar.status_message);
-                    });
-            });
+        // 5. Right-Click Floating Part Action Window (PAW)
+        if let Some(anchor) = self.paw_anchor {
+            match draw_part_action_window(ctx, anchor, &mut self.hangar, &self.catalog) {
+                PawAction::None => {}
+                PawAction::Changed | PawAction::Duplicated => {
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+                PawAction::Deleted => {
+                    self.paw_anchor = None;
+                    self.audio.trigger(SoundEvent::DetachPart);
+                }
+                PawAction::Closed => {
+                    self.paw_anchor = None;
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+            }
+        }
     }
 
-    fn draw_flight_hud(
-        &mut self,
-        ctx: &egui::Context,
-        viewport_rect: egui::Rect,
-        map_vp: glam::Mat4,
-    ) {
+    // =========================================================================
+    // Clean KSP 1 Flight & Map HUD (85%+ open sky & planet!)
+    // =========================================================================
+
+    fn draw_flight_hud(&mut self, ctx: &egui::Context, viewport_rect: Rect, map_vp: glam::Mat4) {
+        // Default 2D Ascent Helper ON when width >= 1180 unless user explicitly toggled it
+        if !self.ascent_helper_user_toggled {
+            self.show_ascent_helper = viewport_rect.width() >= 1180.0;
+        }
+
         let Some(world) = &mut self.world else {
             return;
         };
         world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
         let telem = world.telemetry();
         let guidance = compute_ascent_guidance(world, self.target_orbit_alt_m);
+        let atmo_max = world
+            .body()
+            .atmosphere
+            .as_ref()
+            .map(|a| a.max_altitude_m)
+            .unwrap_or(0.0);
+
         let mut staged_now = false;
         let mut ui_clicked = false;
+        let mut revert_to_pad = false;
+        let mut go_to_vab = false;
+        let mut toggle_map = false;
 
-        // Top-center Altimeter & Orbit pill
-        let altimeter_resp = egui::Area::new(egui::Id::new("hud_top_altimeter"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 44.0))
+        // 1. Top-Center: Iconic KSP 1 Mechanical Altimeter + Atmosphere Strip + V/S Analog Dial
+        egui::Area::new(egui::Id::new("ksp_flight_altimeter"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 42.0))
             .show(ctx, |ui| {
-                egui::Frame::window(ui.style())
-                    .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 24, 215))
+                draw_ksp_altimeter(ui, &telem, atmo_max);
+            });
+
+        // 2. Top-Left: Compact MET + Clickable Warp Chevrons + Pause Pill
+        let can_rails = world.can_on_rails_warp();
+        let cur_warp_idx = world.warp_index;
+        let warp_mode = world.effective_warp_mode();
+        let met_s = telem.mission_time_s.max(0.0) as u64;
+        let hrs = met_s / 3600;
+        let mins = (met_s % 3600) / 60;
+        let secs = met_s % 60;
+
+        egui::Area::new(egui::Id::new("ksp_flight_met_warp"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 42.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(7, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.monospace(
-                                egui::RichText::new(format!(
-                                    "ALT {:7.2} km",
-                                    telem.altitude_m / 1000.0
-                                ))
-                                .size(15.0)
-                                .strong()
-                                .color(egui::Color32::from_rgb(130, 235, 255)),
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                            ui.label(
+                                egui::RichText::new(format!("T+{hrs:02}:{mins:02}:{secs:02}"))
+                                    .monospace()
+                                    .strong()
+                                    .size(11.5)
+                                    .color(KSP_GREEN),
                             );
                             ui.separator();
-                            ui.monospace(format!(
-                                "V/S {:+6.1} m/s | SRF {:6.1} m/s | ORB {:6.1} m/s | M {:.2}",
-                                telem.vertical_speed_m_s,
-                                telem.surface_speed_m_s,
-                                telem.orbital_speed_m_s,
-                                telem.aero.mach
-                            ));
-                            ui.separator();
-                            ui.monospace(format!("T+{:06.1}s", telem.mission_time_s));
-                        });
-                    });
-            });
-        // Place side panels cleanly below the altimeter row so narrow viewports (e.g. 960px) never overlap
-        let side_panel_top_y = (altimeter_resp.response.rect.bottom() + 8.0).max(86.0);
 
-        // Left Flight Telemetry + Staging + Autopilot control card
-        egui::Area::new(egui::Id::new("hud_left_telemetry"))
-            .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, side_panel_top_y))
-            .show(ctx, |ui| {
-                egui::Frame::window(ui.style())
-                    .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 24, 210))
-                    .show(ui, |ui| {
-                        ui.set_width(254.0);
-                        ui.strong(format!("Mission: {}", world.vessel.name));
-                        ui.separator();
-                        let ap_str = if telem.orbit.apoapsis_alt_m.is_finite() {
-                            format!("{:7.2} km", telem.orbit.apoapsis_alt_m / 1000.0)
-                        } else {
-                            "ESCAPE".into()
-                        };
-                        let pe_str = if telem.orbit.periapsis_alt_m.is_finite() {
-                            format!("{:7.2} km", telem.orbit.periapsis_alt_m / 1000.0)
-                        } else {
-                            "N/A".into()
-                        };
-                        ui.monospace(format!(
-                            "Apoapsis:  {ap_str}\nPeriapsis: {pe_str}\nEccent.:   {:7.4}\nIncl.:     {:6.2}°\nT-to-Ap:   {:6.1} s\nDyn P (Q): {:6.2} kPa (Max {:.1})\nSkin Temp: {:6.0} K\nThrust:    {:6.1} kN (Isp {:.0}s)\nTWR:       {:6.2} | Mass {:.2} t\nRem Δv:    {:6.0} m/s",
-                            telem.orbit.eccentricity,
-                            telem.orbit.inclination_rad.to_degrees(),
-                            if telem.orbit.time_to_apoapsis_s.is_finite() {
-                                telem.orbit.time_to_apoapsis_s
-                            } else {
-                                0.0
-                            },
-                            telem.aero.dynamic_pressure_pa / 1000.0,
-                            telem.aero.max_q_pa / 1000.0,
-                            telem.aero.max_part_temp_k,
-                            telem.thrust_n / 1000.0,
-                            telem.isp_s,
-                            telem.twr_current,
-                            telem.wet_mass_kg / 1000.0,
-                            telem.remaining_dv_vac_m_s,
-                        ));
-
-                        ui.separator();
-                        // Active stage fuel bar
-                        ui.add(
-                            egui::ProgressBar::new(telem.active_stage_fuel_frac as f32)
-                                .text(format!(
-                                    "Stage Fuel {:3.0}%",
-                                    telem.active_stage_fuel_frac * 100.0
-                                )),
-                        );
-
-                        ui.separator();
-                        // Interactive Stage / Warp / Autopilot buttons
-                        ui.horizontal(|ui| {
-                            if ui.button("🔥 STAGE [Space]").clicked() {
-                                let prev_next = world.vessel.next_stage;
-                                world.trigger_stage();
-                                if world.vessel.next_stage != prev_next {
-                                    staged_now = true;
-                                }
-                            }
-                            let ap_lbl = if world.autopilot.enabled {
-                                format!("🤖 AP: {}", world.autopilot.phase.label())
-                            } else {
-                                "🤖 Auto-Orbit [G]".into()
-                            };
+                            let pause_lbl = if self.flight_paused { "▶" } else { "⏸" };
                             if ui
-                                .selectable_label(world.autopilot.enabled, ap_lbl)
+                                .selectable_label(self.flight_paused, pause_lbl)
+                                .on_hover_text("Pause / Resume [P]")
                                 .clicked()
                             {
-                                world.autopilot.enabled = !world.autopilot.enabled;
-                                world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
-                                if world.autopilot.enabled && world.vessel.landed {
-                                    world.autopilot.reset();
+                                self.flight_paused = !self.flight_paused;
+                                ui_clicked = true;
+                            }
+
+                            for &(idx, lbl) in &WARP_CHEVRONS {
+                                let allowed = idx <= 2 || can_rails;
+                                let active = cur_warp_idx == idx;
+                                let active_col = if active {
+                                    if warp_mode == WarpMode::OnRails {
+                                        KSP_CYAN
+                                    } else {
+                                        KSP_GREEN
+                                    }
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(lbl)
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(if allowed { active_col } else { BEZEL_DARK }),
+                                )
+                                .fill(if active {
+                                    Color32::from_rgb(36, 48, 62)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .min_size(Vec2::new(22.0, 18.0));
+
+                                if ui.add_enabled(allowed, btn).clicked() {
+                                    world.warp_index = idx;
+                                    ui_clicked = true;
                                 }
-                                ui_clicked = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Warp - [,]").clicked() {
-                                world.decrease_warp();
-                                ui_clicked = true;
-                            }
-                            if ui.small_button("1×").clicked() {
-                                world.reset_warp();
-                                ui_clicked = true;
-                            }
-                            if ui.small_button("Warp + [.]").clicked() {
-                                world.increase_warp();
-                                ui_clicked = true;
                             }
                         });
                     });
             });
 
-        // Right Toggleable 2D Ascent Helper & Trajectory Mini-Map (default ON in Flight, hotkey H)
+        // 3. Left Edge: Slim Orange-Tabbed KSP 1 Staging Column (~86 px)
+        let g_surf = world.body().surface_gravity_m_s2();
+        let flight_dv = analyze_staging(&self.hangar.blueprint, &self.catalog, g_surf);
+        let remaining_stages = build_flight_stages(&world.vessel.parts, &flight_dv.stages);
+        let next_stage = world.vessel.next_stage.unwrap_or(0);
+
+        let mut flight_stage_action: Option<StagingAction> = None;
+        egui::Area::new(egui::Id::new("ksp_flight_staging"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 82.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("flight_stage_scroll")
+                    .max_height((viewport_rect.height() - 160.0).max(160.0))
+                    .show(ui, |ui| {
+                        flight_stage_action = draw_ksp_staging_column(
+                            ui,
+                            &remaining_stages,
+                            next_stage,
+                            telem.active_stage_fuel_frac,
+                            false,
+                        );
+                    });
+            });
+        if matches!(flight_stage_action, Some(StagingAction::TriggerStage)) {
+            let prev_next = world.vessel.next_stage;
+            world.trigger_stage();
+            if world.vessel.next_stage != prev_next {
+                staged_now = true;
+            }
+        }
+
+        // 4. Top-Right Slim Vertical KSP 1 App Toolbar (36x36 icon strip!)
+        let toolbar_w = 42.0;
+        egui::Area::new(egui::Id::new("ksp_flight_app_toolbar"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-8.0, 42.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                            if draw_toolbar_icon(
+                                ui,
+                                "🛰",
+                                self.show_ascent_helper,
+                                KSP_CYAN,
+                                "2D Orbit Helper [H]",
+                            )
+                            .clicked()
+                            {
+                                self.show_ascent_helper = !self.show_ascent_helper;
+                                self.ascent_helper_user_toggled = true;
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "📊",
+                                self.show_telemetry_card,
+                                KSP_AMBER,
+                                "Telemetry Readout [I]",
+                            )
+                            .clicked()
+                            {
+                                self.show_telemetry_card = !self.show_telemetry_card;
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "🗺",
+                                self.scene == AppScene::Map,
+                                KSP_GREEN,
+                                "3D Orbital Map [M]",
+                            )
+                            .clicked()
+                            {
+                                toggle_map = true;
+                            }
+                            ui.separator();
+                            if draw_toolbar_icon(
+                                ui,
+                                "↩",
+                                false,
+                                KSP_ORANGE_BRIGHT,
+                                "Revert to Launchpad",
+                            )
+                            .clicked()
+                            {
+                                revert_to_pad = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "🛠",
+                                false,
+                                TEXT_BRIGHT,
+                                "Return to VAB [Esc]",
+                            )
+                            .clicked()
+                            {
+                                go_to_vab = true;
+                            }
+                        });
+                    });
+            });
+
+        // 5. Optional 2D Orbit / Ascent Helper docked cleanly left of the right toolbar
+        let mut right_drawer_bottom = 42.0_f32;
         if self.show_ascent_helper {
-            egui::Area::new(egui::Id::new("hud_right_ascent_helper"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, side_panel_top_y))
+            let helper_resp = egui::Area::new(egui::Id::new("ksp_flight_ascent_helper"))
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-(toolbar_w + 16.0), 42.0))
                 .show(ctx, |ui| {
-                    egui::Frame::window(ui.style())
-                        .fill(egui::Color32::from_rgba_unmultiplied(10, 14, 22, 224))
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 224))
+                        .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
-                            ui.set_width(292.0);
-                            // Target Orbit Altitude selector synced with autopilot
+                            ui.set_width(276.0);
                             ui.horizontal(|ui| {
-                                ui.small("Target Orbit:");
+                                ui.label(
+                                    egui::RichText::new("Target:")
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
                                 for km in TARGET_ORBIT_PRESETS_KM {
                                     let alt_m = km * 1000.0;
                                     let selected = (self.target_orbit_alt_m - alt_m).abs() < 500.0;
                                     if ui
                                         .selectable_label(
                                             selected,
-                                            egui::RichText::new(format!("{:.0}km", km))
+                                            egui::RichText::new(format!("{km:.0}k"))
                                                 .monospace()
-                                                .small(),
+                                                .size(10.0),
                                         )
                                         .clicked()
                                     {
@@ -1405,28 +1637,95 @@ impl OrbitalSimApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .small_button("✕")
-                                            .on_hover_text("Hide Ascent Helper [H]")
-                                            .clicked()
-                                        {
+                                        if ui.small_button("×").clicked() {
                                             self.show_ascent_helper = false;
+                                            self.ascent_helper_user_toggled = true;
                                             ui_clicked = true;
                                         }
                                     },
                                 );
                             });
-                            ui.add_space(3.0);
-                            draw_ascent_helper_2d(ui, world, self.target_orbit_alt_m, 286.0);
+                            ui.add_space(2.0);
+                            draw_ascent_helper_2d(ui, world, self.target_orbit_alt_m, 272.0);
+                        });
+                });
+            right_drawer_bottom = helper_resp.response.rect.bottom() + 8.0;
+        }
+
+        // 6. Optional Telemetry Card (default OFF — opened via 📊 [I] icon!)
+        if self.show_telemetry_card {
+            egui::Area::new(egui::Id::new("ksp_flight_telemetry_card"))
+                .anchor(
+                    Align2::RIGHT_TOP,
+                    Vec2::new(-(toolbar_w + 16.0), right_drawer_bottom),
+                )
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(250.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(
+                                    egui::RichText::new("Telemetry").color(KSP_AMBER),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.show_telemetry_card = false;
+                                            ui_clicked = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            let ap_str = if telem.orbit.apoapsis_alt_m.is_finite() {
+                                format!("{:7.2} km", telem.orbit.apoapsis_alt_m / 1000.0)
+                            } else {
+                                "ESCAPE".into()
+                            };
+                            let pe_str = if telem.orbit.periapsis_alt_m.is_finite() {
+                                format!("{:7.2} km", telem.orbit.periapsis_alt_m / 1000.0)
+                            } else {
+                                "N/A".into()
+                            };
+                            let t_ap = if telem.orbit.time_to_apoapsis_s.is_finite() {
+                                telem.orbit.time_to_apoapsis_s
+                            } else {
+                                0.0
+                            };
+                            ui.monospace(
+                                egui::RichText::new(format!(
+                                    "Ap:      {ap_str}\nPe:      {pe_str}\nEcc:     {:7.4}  Inc {:5.2}°\nT-Ap:    {:6.1} s\nSrf/Orb: {:5.0} / {:5.0} m/s\nMach/Q:  M{:4.2} | {:5.1} kPa\nTemp:    {:5.0} K  (MaxQ {:.1})\nThrust:  {:5.0} kN | Isp {:.0}s\nTWR:     {:5.2}   | Mass {:.2}t\nRem Δv:  {:5.0} m/s",
+                                    telem.orbit.eccentricity,
+                                    telem.orbit.inclination_rad.to_degrees(),
+                                    t_ap,
+                                    telem.surface_speed_m_s,
+                                    telem.orbital_speed_m_s,
+                                    telem.aero.mach,
+                                    telem.aero.dynamic_pressure_pa / 1000.0,
+                                    telem.aero.max_part_temp_k,
+                                    telem.aero.max_q_pa / 1000.0,
+                                    telem.thrust_n / 1000.0,
+                                    telem.isp_s,
+                                    telem.twr_current,
+                                    telem.wet_mass_kg / 1000.0,
+                                    telem.remaining_dv_vac_m_s,
+                                ))
+                                .size(10.5)
+                                .color(TEXT_BRIGHT),
+                            );
                         });
                 });
         }
 
-        // Bottom-center Navball (with cyan pitch/heading guidance target!) + Throttle + SAS panel
+        // 7. Bottom-Center: Compact Navball + Vertical Throttle + Sleek SAS Pills + Auto-Orbit [G]
         let (nav_target_pitch, nav_target_heading) = if guidance.phase_label == "STABLE ORBIT ✓" {
             (None, 90.0)
         } else if guidance.phase_label == "REENTRY" {
-            // Compute both pitch & heading from -v_surface so Retrograde points opposite surface velocity
             let omega_vec = DVec3::new(0.0, world.body().angular_velocity_rad_s(), 0.0);
             let v_srf = world.vessel.vel - omega_vec.cross(world.vessel.pos);
             let speed = v_srf.length();
@@ -1448,16 +1747,27 @@ impl OrbitalSimApp {
         } else {
             (Some(guidance.recommended_pitch_deg), 90.0)
         };
-        egui::Area::new(egui::Id::new("hud_bottom_navball"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+
+        egui::Area::new(egui::Id::new("ksp_flight_navball"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -6.0))
             .show(ctx, |ui| {
-                egui::Frame::window(ui.style())
-                    .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 24, 215))
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.2_f32, BEZEL_LIGHT))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            // Vertical throttle gauge
-                            ui.vertical(|ui| {
-                                ui.label("THR");
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                            // Compact vertical throttle bar on left of Navball
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("THR")
+                                        .monospace()
+                                        .size(9.0)
+                                        .color(TEXT_MUTED),
+                                );
                                 let mut thr = world.vessel.throttle as f32;
                                 ui.add(
                                     egui::Slider::new(&mut thr, 0.0..=1.0)
@@ -1465,72 +1775,141 @@ impl OrbitalSimApp {
                                         .show_value(false),
                                 );
                                 world.vessel.throttle = thr as f64;
-                                ui.monospace(format!("{:3.0}%", world.vessel.throttle * 100.0));
+                                ui.label(
+                                    egui::RichText::new(format!("{:3.0}%", thr * 100.0))
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(KSP_ORANGE_BRIGHT),
+                                );
                             });
 
-                            draw_navball_with_guidance(
-                                ui,
-                                &telem,
-                                nav_target_pitch,
-                                nav_target_heading,
-                            );
+                            // Center Navball with compact velocity header above
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                let in_orbit_ref = telem.altitude_m > 36_000.0;
+                                let (spd_lbl, spd_val) = if in_orbit_ref {
+                                    ("ORBIT", telem.orbital_speed_m_s)
+                                } else {
+                                    ("SURF", telem.surface_speed_m_s)
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{spd_lbl} {spd_val:6.1} m/s"))
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5)
+                                        .color(KSP_GREEN),
+                                );
+                                draw_navball_with_guidance(
+                                    ui,
+                                    &telem,
+                                    nav_target_pitch,
+                                    nav_target_heading,
+                                );
+                            });
 
-                            // SAS Mode selector buttons
+                            // Compact SAS pill grid (2x3) + Auto-Orbit [G] button on right
                             ui.vertical(|ui| {
-                                ui.strong("SAS [T / 1-5]");
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                ui.label(
+                                    egui::RichText::new("SAS")
+                                        .monospace()
+                                        .strong()
+                                        .size(9.5)
+                                        .color(KSP_CYAN),
+                                );
                                 let nose = (world.vessel.rot * DVec3::Y).normalize();
-                                for (mode, key) in [
-                                    (SasMode::Off, "T"),
-                                    (SasMode::Hold, "1"),
-                                    (SasMode::Prograde, "2"),
-                                    (SasMode::Retrograde, "3"),
-                                    (SasMode::RadialOut, "4"),
-                                    (SasMode::Normal, "5"),
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            world.sas.mode == mode,
-                                            format!("[{key}] {}", mode.label()),
-                                        )
-                                        .clicked()
-                                    {
-                                        world.sas.set_mode(mode, nose);
-                                        ui_clicked = true;
+                                let modes = [
+                                    [(SasMode::Off, "OFF"), (SasMode::Hold, "HOLD")],
+                                    [(SasMode::Prograde, "PRO"), (SasMode::Retrograde, "RETRO")],
+                                    [(SasMode::RadialOut, "RAD"), (SasMode::Normal, "NRM")],
+                                ];
+                                for row in modes {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                                        for (mode, lbl) in row {
+                                            let active = world.sas.mode == mode;
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(lbl)
+                                                    .monospace()
+                                                    .size(9.5)
+                                                    .color(if active {
+                                                        Color32::from_rgb(14, 20, 26)
+                                                    } else {
+                                                        TEXT_BRIGHT
+                                                    }),
+                                            )
+                                            .fill(if active { KSP_CYAN } else { TILE_BG })
+                                            .min_size(Vec2::new(44.0, 22.0));
+                                            if ui.add(btn).clicked() {
+                                                world.sas.set_mode(mode, nose);
+                                                ui_clicked = true;
+                                            }
+                                        }
+                                    });
+                                }
+
+                                ui.add_space(4.0);
+                                let ap_on = world.autopilot.enabled;
+                                let ap_txt = if ap_on {
+                                    format!("AP: {}", short_ap_phase(world.autopilot.phase))
+                                } else {
+                                    "Auto-Orbit [G]".into()
+                                };
+                                let ap_btn = egui::Button::new(
+                                    egui::RichText::new(ap_txt)
+                                        .monospace()
+                                        .strong()
+                                        .size(10.0)
+                                        .color(if ap_on {
+                                            Color32::from_rgb(14, 24, 16)
+                                        } else {
+                                            TEXT_BRIGHT
+                                        }),
+                                )
+                                .fill(if ap_on { KSP_GREEN } else { TILE_BG })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if ap_on { KSP_GREEN } else { KSP_ORANGE },
+                                ))
+                                .min_size(Vec2::new(91.0, 26.0));
+                                if ui.add(ap_btn).clicked() {
+                                    world.autopilot.enabled = !world.autopilot.enabled;
+                                    world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+                                    if world.autopilot.enabled && world.vessel.landed {
+                                        world.autopilot.reset();
                                     }
+                                    ui_clicked = true;
                                 }
                             });
                         });
                     });
             });
 
-        // Orbital Map 2D projected Ap / Pe / Vessel / Moon badges
+        // 8. Orbital Map 2D projected Ap / Pe / Vessel / Moon badges
         if self.scene == AppScene::Map {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("map_badges"),
             ));
-            let draw_badge = |pos_km: Vec3, label: String, color: egui::Color32| {
+            let draw_badge = |pos_km: Vec3, label: String, color: Color32| {
                 if let Some(sp) = project_to_screen(map_vp, pos_km, viewport_rect) {
-                    let pill = egui::Rect::from_min_size(
-                        sp + egui::vec2(8.0, -10.0),
-                        egui::vec2(108.0, 20.0),
-                    );
+                    let pill = Rect::from_min_size(sp + Vec2::new(8.0, -10.0), Vec2::new(108.0, 20.0));
                     painter.rect_filled(
                         pill,
-                        4.0,
-                        egui::Color32::from_rgba_unmultiplied(10, 14, 22, 220),
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(10, 14, 22, 220),
                     );
                     painter.rect_stroke(
                         pill,
-                        4.0,
-                        egui::Stroke::new(1.0_f32, color),
-                        egui::StrokeKind::Inside,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, color),
+                        StrokeKind::Inside,
                     );
                     painter.text(
                         pill.center(),
-                        egui::Align2::CENTER_CENTER,
+                        Align2::CENTER_CENTER,
                         label,
-                        egui::FontId::monospace(10.5),
+                        FontId::monospace(10.5),
                         color,
                     );
                 }
@@ -1540,13 +1919,13 @@ impl OrbitalSimApp {
             draw_badge(
                 v_km,
                 format!("SHIP {:.0}km", telem.altitude_m / 1000.0),
-                egui::Color32::from_rgb(90, 250, 130),
+                Color32::from_rgb(90, 250, 130),
             );
             if let Some(ap) = world.orbit.apoapsis_pos() {
                 draw_badge(
                     (ap / 1000.0).as_vec3(),
                     format!("Ap {:.1} km", world.orbit.apoapsis_alt_m / 1000.0),
-                    egui::Color32::from_rgb(64, 218, 255),
+                    KSP_CYAN,
                 );
             }
             if let Some(pe) = world.orbit.periapsis_pos() {
@@ -1554,7 +1933,7 @@ impl OrbitalSimApp {
                     draw_badge(
                         (pe / 1000.0).as_vec3(),
                         format!("Pe {:.1} km", world.orbit.periapsis_alt_m / 1000.0),
-                        egui::Color32::from_rgb(255, 190, 56),
+                        KSP_AMBER,
                     );
                 }
             }
@@ -1562,12 +1941,27 @@ impl OrbitalSimApp {
                 draw_badge(
                     (mpos / 1000.0).as_vec3(),
                     name,
-                    egui::Color32::from_rgb(210, 215, 228),
+                    Color32::from_rgb(210, 215, 228),
                 );
             }
         }
 
         if staged_now || ui_clicked {
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if toggle_map {
+            self.scene = match self.scene {
+                AppScene::Flight => AppScene::Map,
+                AppScene::Map => AppScene::Flight,
+                AppScene::Hangar => AppScene::Hangar,
+            };
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if revert_to_pad {
+            self.launch_current_vessel();
+        }
+        if go_to_vab {
+            self.scene = AppScene::Hangar;
             self.audio.trigger(SoundEvent::UiClick);
         }
     }
@@ -1585,8 +1979,8 @@ impl eframe::App for OrbitalSimApp {
         // 1. Keyboard controls
         self.handle_keyboard(ctx, real_dt);
 
-        // 2. Step physics simulation when in Flight or Map view
-        if matches!(self.scene, AppScene::Flight | AppScene::Map) {
+        // 2. Step physics simulation when in Flight or Map view (unless paused)
+        if matches!(self.scene, AppScene::Flight | AppScene::Map) && !self.flight_paused {
             if let Some(world) = &mut self.world {
                 let t0 = Instant::now();
                 world.step_frame(real_dt);
@@ -1597,14 +1991,14 @@ impl eframe::App for OrbitalSimApp {
         // 3. Push live physical telemetry & edge-detected events to procedural RocketSynth
         self.update_audio();
 
-        // 4. Draw top bar & scene-specific side panels
+        // 4. Compact KSP 1 top bar & VAB left palette (NO heavy right sidebar!)
         self.draw_top_bar(ctx);
         if self.scene == AppScene::Hangar {
-            self.draw_hangar_ui(ctx);
+            self.draw_vab_left_palette(ctx);
         }
 
-        // 5. Central 3D OpenGL viewport (via egui::PaintCallback + GPU PlanetGfx)
-        let mut viewport_rect = egui::Rect::NOTHING;
+        // 5. Central 3D OpenGL viewport (~80% of screen in VAB, ~100% in Flight/Map)
+        let mut viewport_rect = Rect::NOTHING;
         let mut map_vp = glam::Mat4::IDENTITY;
 
         egui::CentralPanel::default()
@@ -1612,12 +2006,12 @@ impl eframe::App for OrbitalSimApp {
             .show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 viewport_rect = rect;
-                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let resp = ui.allocate_rect(rect, Sense::click_and_drag());
                 let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
 
-                // Hangar 3D viewport: left-click picks part under cursor, Shift+drag or middle-drag pans vertically
                 if self.scene == AppScene::Hangar {
                     let shift_held = ui.input(|i| i.modifiers.shift);
+                    // Camera navigation: middle-drag / Shift+drag pans vertically; right-drag or left-drag orbits
                     if resp.dragged_by(egui::PointerButton::Middle)
                         || (resp.dragged_by(egui::PointerButton::Primary) && shift_held)
                     {
@@ -1625,33 +2019,77 @@ impl eframe::App for OrbitalSimApp {
                         let pan_scale = (self.hangar_cam.distance * 0.0022).max(0.01);
                         self.hangar_cam.target.y =
                             (self.hangar_cam.target.y + dy * pan_scale).clamp(-35.0, 20.0);
-                    } else if resp.dragged() {
+                    } else if resp.dragged_by(egui::PointerButton::Secondary)
+                        || (resp.dragged_by(egui::PointerButton::Primary)
+                            && self.dragging_part_id.is_none())
+                    {
                         let delta = resp.drag_delta();
                         self.hangar_cam.drag_orbit(delta.x, delta.y);
                     }
 
+                    // Pointer ray-casting for direct manipulation (snap preview OR hover/pick/PAW)
+                    let pointer_in_vp = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+                    if let Some(pos) = pointer_in_vp {
+                        let uv_x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                        let uv_y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                        let (ray_o, ray_d) = self.hangar_cam.screen_ray(aspect, uv_x, uv_y);
+
+                        if let Some(ref pid) = self.dragging_part_id {
+                            self.hovered_uid = None;
+                            self.current_snap = self.hangar.compute_snap_target_from_ray(
+                                &self.catalog,
+                                pid,
+                                self.hangar.symmetry_count,
+                                self.angle_snap,
+                                ray_o,
+                                ray_d,
+                            );
+                        } else {
+                            self.current_snap = None;
+                            self.hovered_uid =
+                                self.hangar.pick_part_from_ray(&self.catalog, ray_o, ray_d);
+                        }
+                    } else {
+                        self.hovered_uid = None;
+                        self.current_snap = None;
+                    }
+
+                    // Left-click in 3D VAB: commit snapped part OR select hovered part
                     if resp.clicked_by(egui::PointerButton::Primary) {
-                        if let Some(pos) = resp.interact_pointer_pos() {
-                            let uv_x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-                            let uv_y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-                            let (ray_o, ray_d) = self.hangar_cam.screen_ray(aspect, uv_x, uv_y);
-                            if let Some(hit_uid) =
-                                self.hangar.pick_part_from_ray(&self.catalog, ray_o, ray_d)
-                            {
-                                self.hangar.selected_uid = Some(hit_uid);
-                                if let Some(inst) =
-                                    self.hangar.blueprint.parts.iter().find(|p| p.uid == hit_uid)
-                                {
-                                    let name = self
-                                        .catalog
-                                        .part(&inst.part_id)
-                                        .map(|d| d.name.as_str())
-                                        .unwrap_or(&inst.part_id);
-                                    self.hangar.status_message =
-                                        format!("Selected #{hit_uid} ({name})");
+                        if let Some(pid) = self.dragging_part_id.clone() {
+                            if let Some(snap) = self.current_snap.clone() {
+                                self.hangar.attach_at_snap(&pid, &snap, &self.catalog);
+                                self.audio.trigger(SoundEvent::AttachPart);
+                                if !shift_held {
+                                    self.dragging_part_id = None;
+                                    self.current_snap = None;
                                 }
-                                self.audio.trigger(SoundEvent::UiClick);
+                            } else {
+                                self.audio.trigger(SoundEvent::WarningBeep);
                             }
+                        } else if let Some(hit_uid) = self.hovered_uid {
+                            self.hangar.selected_uid = Some(hit_uid);
+                            self.paw_anchor = None;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        } else {
+                            self.paw_anchor = None;
+                        }
+                    }
+
+                    // Right-click in 3D VAB: cancel held part OR open KSP 1 floating Part Action Window!
+                    if resp.clicked_by(egui::PointerButton::Secondary) {
+                        if self.dragging_part_id.is_some() {
+                            self.dragging_part_id = None;
+                            self.current_snap = None;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        } else if let Some(hit_uid) = self.hovered_uid {
+                            self.hangar.selected_uid = Some(hit_uid);
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                self.paw_anchor = Some(pos + Vec2::new(14.0, -10.0));
+                            }
+                            self.audio.trigger(SoundEvent::UiClick);
+                        } else {
+                            self.paw_anchor = None;
                         }
                     }
                 } else {
@@ -1683,19 +2121,41 @@ impl eframe::App for OrbitalSimApp {
                     }
                 }
 
+                // Build V2 3D geometry & GPU planet parameters
                 let (scene_geo, planet_params): (SceneGeometry, PlanetRenderParams) =
                     match self.scene {
-                        AppScene::Hangar => (
-                            build_hangar_scene(
-                                &self.hangar.blueprint,
-                                &self.catalog,
-                                self.hangar.selected_uid,
-                                self.hangar.show_com_cop,
-                                &self.hangar_cam,
-                                aspect,
-                            ),
-                            PlanetRenderParams::default(),
-                        ),
+                        AppScene::Hangar => {
+                            let open_nodes = if self.dragging_part_id.is_some() {
+                                self.hangar.open_stack_nodes(&self.catalog)
+                            } else {
+                                Vec::new()
+                            };
+                            let ghost = self.dragging_part_id.as_ref().and_then(|pid| {
+                                self.current_snap.as_ref().map(|snap| VabGhostPreview {
+                                    part_id: pid.clone(),
+                                    parent_uid: snap.parent_uid,
+                                    attach_mode: snap.attach_mode,
+                                    local_offset: snap.local_offset,
+                                    symmetry_count: snap.symmetry_count,
+                                    valid: true,
+                                })
+                            });
+                            let show_markers = self.show_com || self.show_cop;
+                            (
+                                build_hangar_scene_v2(
+                                    &self.hangar.blueprint,
+                                    &self.catalog,
+                                    self.hangar.selected_uid,
+                                    self.hovered_uid,
+                                    ghost.as_ref(),
+                                    &open_nodes,
+                                    show_markers,
+                                    &self.hangar_cam,
+                                    aspect,
+                                ),
+                                PlanetRenderParams::default(),
+                            )
+                        }
                         AppScene::Flight => {
                             if let Some(world) = &self.world {
                                 (
@@ -1742,12 +2202,13 @@ impl eframe::App for OrbitalSimApp {
                 ui.painter().add(cb);
             });
 
-        // 6. Overlay Flight / Map HUD on top of 3D viewport
-        if matches!(self.scene, AppScene::Flight | AppScene::Map) {
+        // 6. Floating scene overlays on top of the 3D viewport
+        if self.scene == AppScene::Hangar {
+            self.draw_vab_overlays(ctx, viewport_rect);
+        } else {
             self.draw_flight_hud(ctx, viewport_rect, map_vp);
         }
 
-        // Request smooth continuous repaint
         ctx.request_repaint();
     }
 
@@ -1759,5 +2220,203 @@ impl eframe::App for OrbitalSimApp {
                 }
             }
         }
+    }
+}
+
+// =============================================================================
+// Compact KSP 1 Helper Widgets & Stage-List Builders
+// =============================================================================
+
+fn draw_category_icon_button(ui: &mut egui::Ui, cat: PartCategory, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter_at(rect);
+        let bg = if active {
+            Color32::from_rgb(44, 62, 78)
+        } else if resp.hovered() {
+            TILE_BG_HOVER
+        } else {
+            TILE_BG
+        };
+        let col = if active { KSP_ORANGE_BRIGHT } else { TEXT_BRIGHT };
+        p.rect_filled(rect, CornerRadius::same(4), bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, if active { KSP_ORANGE_BRIGHT } else { BEZEL_DARK }),
+            StrokeKind::Inside,
+        );
+
+        let c = rect.center();
+        match cat {
+            PartCategory::Pod => {
+                // Conical capsule silhouette
+                let pts = vec![
+                    Pos2::new(c.x - 4.0, c.y - 7.0),
+                    Pos2::new(c.x + 4.0, c.y - 7.0),
+                    Pos2::new(c.x + 8.0, c.y + 7.0),
+                    Pos2::new(c.x - 8.0, c.y + 7.0),
+                ];
+                p.add(egui::Shape::convex_polygon(pts, Color32::TRANSPARENT, Stroke::new(1.5_f32, col)));
+                p.circle_filled(Pos2::new(c.x, c.y - 1.0), 2.2, KSP_CYAN);
+            }
+            PartCategory::Tank => {
+                // Propellant tank cylinder + stripe
+                let r = Rect::from_center_size(c, Vec2::new(12.0, 16.0));
+                p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5_f32, col), StrokeKind::Inside);
+                p.line_segment(
+                    [Pos2::new(r.left() + 1.0, c.y - 2.0), Pos2::new(r.right() - 1.0, c.y - 2.0)],
+                    Stroke::new(2.0_f32, KSP_AMBER),
+                );
+            }
+            PartCategory::Engine => {
+                // Nozzle bell + flame
+                let pts = vec![
+                    Pos2::new(c.x - 3.0, c.y - 7.0),
+                    Pos2::new(c.x + 3.0, c.y - 7.0),
+                    Pos2::new(c.x + 7.0, c.y + 3.0),
+                    Pos2::new(c.x - 7.0, c.y + 3.0),
+                ];
+                p.add(egui::Shape::convex_polygon(pts, Color32::TRANSPARENT, Stroke::new(1.5_f32, col)));
+                p.line_segment(
+                    [Pos2::new(c.x, c.y + 4.0), Pos2::new(c.x, c.y + 9.0)],
+                    Stroke::new(2.0_f32, KSP_ORANGE_BRIGHT),
+                );
+            }
+            PartCategory::Decoupler => {
+                // Split staging coupler
+                p.line_segment([Pos2::new(c.x - 7.0, c.y - 3.0), Pos2::new(c.x + 7.0, c.y - 3.0)], Stroke::new(2.2_f32, KSP_AMBER));
+                p.line_segment([Pos2::new(c.x - 7.0, c.y + 3.0), Pos2::new(c.x + 7.0, c.y + 3.0)], Stroke::new(2.2_f32, col));
+                p.line_segment([Pos2::new(c.x, c.y - 9.0), Pos2::new(c.x, c.y - 4.5)], Stroke::new(1.4_f32, KSP_AMBER));
+            }
+            PartCategory::Aero => {
+                // Swept delta fin
+                let pts = vec![
+                    Pos2::new(c.x - 6.0, c.y - 7.0),
+                    Pos2::new(c.x - 1.0, c.y - 7.0),
+                    Pos2::new(c.x + 7.0, c.y + 6.0),
+                    Pos2::new(c.x - 6.0, c.y + 6.0),
+                ];
+                p.add(egui::Shape::convex_polygon(pts, Color32::TRANSPARENT, Stroke::new(1.5_f32, col)));
+            }
+            PartCategory::Utility => {
+                // Recovery parachute dome
+                p.circle_stroke(Pos2::new(c.x, c.y - 2.0), 6.0, Stroke::new(1.5_f32, col));
+                p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x, c.y + 8.0)], Stroke::new(1.2_f32, KSP_GREEN));
+                p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x, c.y + 8.0)], Stroke::new(1.2_f32, KSP_GREEN));
+            }
+        }
+    }
+    resp.on_hover_text(cat.label())
+}
+
+fn draw_toolbar_icon(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    active: bool,
+    accent: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter_at(rect);
+        let bg = if active {
+            Color32::from_rgb(38, 52, 68)
+        } else if resp.hovered() {
+            TILE_BG_HOVER
+        } else {
+            TILE_BG
+        };
+        p.rect_filled(rect, CornerRadius::same(4), bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, if active { accent } else { BEZEL_DARK }),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(15.0),
+            if active { accent } else { TEXT_BRIGHT },
+        );
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn build_display_stages(
+    parts: &[sim_data::PartInstance],
+    prop_stages: &[StageDeltaV],
+) -> Vec<StageDeltaV> {
+    let mut indices: BTreeSet<u32> = parts.iter().map(|p| p.stage_index).collect();
+    for st in prop_stages {
+        indices.insert(st.stage_index);
+    }
+    indices
+        .into_iter()
+        .map(|s| {
+            prop_stages
+                .iter()
+                .find(|st| st.stage_index == s)
+                .cloned()
+                .unwrap_or(StageDeltaV {
+                    stage_index: s,
+                    wet_mass_kg: 0.0,
+                    dry_mass_kg: 0.0,
+                    propellant_kg: 0.0,
+                    thrust_sl_n: 0.0,
+                    thrust_vac_n: 0.0,
+                    isp_sl_s: 0.0,
+                    isp_vac_s: 0.0,
+                    twr_sl: 0.0,
+                    twr_vac: 0.0,
+                    dv_sl_m_s: 0.0,
+                    dv_vac_m_s: 0.0,
+                    burn_time_s: 0.0,
+                })
+        })
+        .collect()
+}
+
+fn build_flight_stages(
+    parts: &[sim_core::RuntimePart],
+    prop_stages: &[StageDeltaV],
+) -> Vec<StageDeltaV> {
+    let indices: BTreeSet<u32> = parts.iter().map(|p| p.stage_index).collect();
+    indices
+        .into_iter()
+        .map(|s| {
+            prop_stages
+                .iter()
+                .find(|st| st.stage_index == s)
+                .cloned()
+                .unwrap_or(StageDeltaV {
+                    stage_index: s,
+                    wet_mass_kg: 0.0,
+                    dry_mass_kg: 0.0,
+                    propellant_kg: 0.0,
+                    thrust_sl_n: 0.0,
+                    thrust_vac_n: 0.0,
+                    isp_sl_s: 0.0,
+                    isp_vac_s: 0.0,
+                    twr_sl: 0.0,
+                    twr_vac: 0.0,
+                    dv_sl_m_s: 0.0,
+                    dv_vac_m_s: 0.0,
+                    burn_time_s: 0.0,
+                })
+        })
+        .collect()
+}
+
+fn short_ap_phase(phase: AscentPhase) -> &'static str {
+    match phase {
+        AscentPhase::Standby => "PAD",
+        AscentPhase::VerticalClimb => "CLIMB",
+        AscentPhase::GravityTurn => "TURN",
+        AscentPhase::CoastToApoapsis => "COAST",
+        AscentPhase::Circularize => "CIRC",
+        AscentPhase::OrbitAchieved => "ORBIT ✓",
     }
 }
