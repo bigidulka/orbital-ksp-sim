@@ -58,6 +58,7 @@ pub enum AppScene {
 pub enum StartupScene {
     Hangar,
     Pad,
+    Liftoff,
     Ascent,
     Orbit,
     Map,
@@ -196,6 +197,19 @@ impl OrbitalSimApp {
                 self.scene = AppScene::Flight;
                 self.toast_message = "On Launchpad — press Space to stage or G for Auto-Orbit".into();
             }
+            StartupScene::Liftoff => {
+                world.vessel.throttle = 1.0;
+                world.trigger_stage();
+                for _ in 0..85 {
+                    world.step_physics_tick(dt);
+                }
+                world.step_frame(dt);
+                self.flight_cam.yaw = 0.78;
+                self.flight_cam.pitch = 0.16;
+                self.flight_cam.distance = 30.0;
+                self.scene = AppScene::Flight;
+                self.toast_message = "Liftoff — engines at full thrust!".into();
+            }
             StartupScene::Ascent => {
                 world.autopilot.enabled = true;
                 let mut ticks = 0usize;
@@ -230,6 +244,8 @@ impl OrbitalSimApp {
                 self.flight_cam.pitch = 0.42;
                 self.flight_cam.distance = 13.5;
                 self.scene = if startup == StartupScene::Map {
+                    self.show_ascent_helper = false;
+                    self.ascent_helper_user_toggled = true;
                     AppScene::Map
                 } else {
                     AppScene::Flight

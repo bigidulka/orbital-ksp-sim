@@ -29,4 +29,4 @@ pub use autopilot::{AscentPhase, AutopilotMode, ControlCommand, GravityTurnAutop
 pub use craft::{DebrisBody, MassProperties, RuntimePart, Vessel};
 pub use orbit::{KeplerianElements, OrbitPoint};
 pub use staging::{analyze_staging, StageDeltaV, VesselDeltaVSummary};
-pub use world::{FlightTelemetry, SimWorld, WarpMode};
+pub use world::{terrain_height_at, FlightEvent, FlightEventKind, FlightTelemetry, SimWorld, WarpMode};

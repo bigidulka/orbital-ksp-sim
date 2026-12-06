@@ -52,6 +52,7 @@ fn parse_start_scene(args: &[String]) -> Result<StartupScene, String> {
             return match v.to_ascii_lowercase().as_str() {
                 "hangar" | "vab" => Ok(StartupScene::Hangar),
                 "pad" | "launchpad" => Ok(StartupScene::Pad),
+                "liftoff" => Ok(StartupScene::Liftoff),
                 "ascent" | "flight" => Ok(StartupScene::Ascent),
                 "orbit" => Ok(StartupScene::Orbit),
                 "map" => Ok(StartupScene::Map),

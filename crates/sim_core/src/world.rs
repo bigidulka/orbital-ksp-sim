@@ -1,4 +1,7 @@
-use crate::aero::{compute_aero_forces, step_part_temperature, AeroState};
+use crate::aero::{
+    compute_aero_forces_full, step_heatshield_ablation, step_part_temperature, AeroState,
+    ABLATION_THRESHOLD_W_M2,
+};
 use crate::atmosphere::{sample_atmosphere, AtmoSample};
 use crate::autopilot::{AscentPhase, GravityTurnAutopilot, SasMode, SasPid};
 use crate::craft::{DebrisBody, Vessel};
@@ -7,6 +10,30 @@ use crate::staging::{analyze_staging, VesselDeltaVSummary};
 use glam::{DQuat, DVec3};
 use sim_data::{BodyDef, GameCatalog, PartModule, VesselBlueprint};
 use std::sync::Arc;
+
+/// Maximum number of recent structured flight events retained on `SimWorld::events`.
+const MAX_FLIGHT_EVENTS: usize = 32;
+
+/// Structured flight event categories for HUD log, audio triggers, and verification tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightEventKind {
+    Stage,
+    Liftoff,
+    ParachuteDeployed,
+    PartDestroyed,
+    Overheat,
+    Impact,
+    Touchdown,
+    VesselDestroyed,
+}
+
+/// Timestamped flight event recorded by the physics kernel.
+#[derive(Debug, Clone)]
+pub struct FlightEvent {
+    pub time_s: f64,
+    pub kind: FlightEventKind,
+    pub message: String,
+}
 
 /// Time warp mode: physics substepped (1x..4x) vs analytical Keplerian on-rails (10x..10000x).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +72,9 @@ pub struct FlightTelemetry {
     pub autopilot_phase: AscentPhase,
     pub landed: bool,
     pub debris_count: usize,
+    pub parachute_deploy_frac: f64,
+    pub ablator_remaining_kg: f64,
+    pub vessel_destroyed: bool,
 }
 
 /// Complete deterministic `f64` orbital + atmospheric simulation world.
@@ -53,6 +83,7 @@ pub struct SimWorld {
     pub body_id: String,
     pub vessel: Vessel,
     pub debris: Vec<DebrisBody>,
+    pub events: Vec<FlightEvent>,
     pub mission_time_s: f64,
     pub fixed_dt: f64,
     pub warp_levels: Vec<f64>,
@@ -143,6 +174,7 @@ impl SimWorld {
             body_id,
             vessel,
             debris: Vec::new(),
+            events: Vec::new(),
             mission_time_s: 0.0,
             fixed_dt: 1.0 / 60.0,
             warp_levels: vec![1.0, 2.0, 4.0, 10.0, 50.0, 250.0, 1000.0, 10000.0],
@@ -160,6 +192,29 @@ impl SimWorld {
             orbit_sample_accum_s: 0.0,
             last_step_us: 0.0,
         })
+    }
+
+    /// Record a structured flight event (bounded to the most recent 32 events).
+    pub fn record_event(&mut self, kind: FlightEventKind, message: impl Into<String>) {
+        if self.events.len() >= MAX_FLIGHT_EVENTS {
+            let overflow = self.events.len() + 1 - MAX_FLIGHT_EVENTS;
+            self.events.drain(0..overflow);
+        }
+        self.events.push(FlightEvent {
+            time_s: self.mission_time_s,
+            kind,
+            message: message.into(),
+        });
+    }
+
+    /// Borrow the bounded slice of recent flight events.
+    pub fn drain_recent_events(&self) -> &[FlightEvent] {
+        &self.events
+    }
+
+    /// Maximum parachute canopy deployment fraction `[0..=1]` across the active vessel.
+    pub fn max_parachute_deploy_frac(&self) -> f64 {
+        self.vessel.max_parachute_deploy_frac()
     }
 
     /// Hot-swap the declarative `GameCatalog` while preserving live flight kinematics!
@@ -233,10 +288,36 @@ impl SimWorld {
 
     /// Fire the next stage (Spacebar).
     pub fn trigger_stage(&mut self) {
+        if self.vessel.destroyed {
+            return;
+        }
+        let stage_fired = self.vessel.next_stage;
         let p_amb = self.last_atmo.pressure_pa;
+        let chutes_before: usize = self
+            .vessel
+            .parts
+            .iter()
+            .filter(|p| p.parachute_deployed)
+            .count();
         let spawned = self
             .vessel
             .activate_next_stage(&self.catalog, p_amb, &mut self.next_debris_id);
+        let chutes_after: usize = self
+            .vessel
+            .parts
+            .iter()
+            .filter(|p| p.parachute_deployed)
+            .count();
+        if let Some(s) = stage_fired {
+            if chutes_after > chutes_before {
+                self.record_event(
+                    FlightEventKind::ParachuteDeployed,
+                    format!("Stage {s}: parachute armed for canopy deployment"),
+                );
+            } else {
+                self.record_event(FlightEventKind::Stage, format!("Stage {s} activated"));
+            }
+        }
         self.debris.extend(spawned);
     }
 
@@ -394,43 +475,144 @@ impl SimWorld {
             )
         };
 
-        // 2. Propulsion burn (Tsiolkovsky mass flow + pressure-interpolated thrust + TVG gimbal)
+        // 2. Propulsion burn (Tsiolkovsky mass flow + pressure-interpolated thrust + TVG gimbal + lever torque)
         let (thrust_world, gimbal_torque_body) =
             self.vessel
                 .step_propulsion(&self.catalog, atmo.pressure_ratio, pilot_cmd_body, dt);
 
-        // 3. Aerodynamic drag, lift, stability torque, and Sutton-Graves convective aeroheating
-        let aero = compute_aero_forces(
+        // 2b. Smooth parachute canopy inflation (drogue -> full canopy over ~2.5 s)
+        let up_now = self.vessel.pos / r_mag;
+        let vertical_speed_now = v_surface.dot(up_now);
+        let mach_est = if atmo.speed_of_sound_m_s > 1.0 {
+            v_surface.length() / atmo.speed_of_sound_m_s
+        } else {
+            0.0
+        };
+        if self
+            .vessel
+            .step_parachutes(&self.catalog, atmo.pressure_pa, mach_est, vertical_speed_now, dt)
+        {
+            self.vessel.recompute_mass_properties(&self.catalog);
+        }
+
+        // 3. Aerodynamic drag, lift, stability torque, parachute pendulum torque, and Sutton-Graves heating
+        let aero = compute_aero_forces_full(
             atmo,
             v_surface,
             self.vessel.rot,
             self.vessel.mass_props.com_body,
             self.vessel.mass_props.cop_body,
             self.vessel.mass_props.effective_drag_area,
+            self.vessel.mass_props.wave_drag_factor,
             self.vessel.mass_props.effective_lift_coeff,
             self.vessel.mass_props.parachute_drag_area,
+            self.vessel.mass_props.parachute_anchor_body,
             self.vessel.mass_props.nose_radius_m,
             self.vessel.mass_props.fin_control_torque_scale,
             pilot_cmd_body,
         );
 
+        // 3b. Heat-shield ablation, thermal integration, and overheat destruction
         let mut max_temp = 288.15_f64;
-        if aero.heat_flux_w_m2 > 1.0 || self.aero_state.max_part_temp_k > 310.0 {
+        let mut overheated_uids: Vec<(u64, String, f64, f64)> = Vec::new();
+        if !self.vessel.destroyed
+            && (aero.heat_flux_w_m2 > 1.0 || self.aero_state.max_part_temp_k > 310.0)
+        {
+            let v_air_len = v_surface.length();
+            let v_hat_body = if v_air_len > 1e-3 {
+                self.vessel.rot.conjugate() * (v_surface / v_air_len)
+            } else {
+                DVec3::Y
+            };
+            // Retrograde / heat-shield-first orientation when airflow enters from -Y (v_hat_body.y < -0.25)
+            // OR when a heat shield is integrated into the nose (e.g. Starship nose).
+            let com_y = self.vessel.mass_props.com_body.y;
+
+            // First check active heat shields facing the airflow so they can ablate and shield parts behind them!
+            let mut shield_protection_frac = 0.0_f64;
+            let mut shield_y_threshold = f64::NEG_INFINITY;
+            let mut shield_blocks_above = true;
+
+            for p in &mut self.vessel.parts {
+                let Some(def) = self.catalog.part(&p.part_id) else {
+                    continue;
+                };
+                let is_shield = def
+                    .modules
+                    .iter()
+                    .any(|m| matches!(m, PartModule::HeatShield { .. }));
+                if !is_shield || p.ablator_kg <= 1e-6 {
+                    continue;
+                }
+                let at_bottom = p.vessel_pos.y <= com_y + 0.25;
+                let facing_airflow = if at_bottom {
+                    // Bottom-mounted shield protects during retrograde / blunt reentry (v_hat_body.y < 0.2)
+                    v_hat_body.y <= 0.25
+                } else {
+                    // Nose-mounted integral shield protects during prograde reentry
+                    v_hat_body.y >= -0.25
+                };
+                if facing_airflow && aero.heat_flux_w_m2 > ABLATION_THRESHOLD_W_M2 {
+                    let sym = p.symmetry_count.max(1) as f64;
+                    let shield_area = def.cross_section_m2 * sym;
+                    let (burned_kg, net_flux) =
+                        step_heatshield_ablation(p.ablator_kg, aero.heat_flux_w_m2, shield_area, dt);
+                    if burned_kg > 0.0 {
+                        p.ablator_kg = (p.ablator_kg - burned_kg).max(0.0);
+                        let absorbed_frac = (1.0 - net_flux / aero.heat_flux_w_m2.max(1.0)).clamp(0.0, 0.75);
+                        if absorbed_frac > shield_protection_frac {
+                            shield_protection_frac = absorbed_frac;
+                            shield_y_threshold = p.vessel_pos.y;
+                            shield_blocks_above = at_bottom;
+                        }
+                    }
+                }
+            }
+
+            // Compute leading windward thermal boundary layer amplification:
+            // Unshielded exposed parts lack a blunt detached bow shock & phenolic TPS coating,
+            // so their local stagnation-edge heating scales up on small nose radii (`probe_octo` etc.).
             for p in &mut self.vessel.parts {
                 if let Some(def) = self.catalog.part(&p.part_id) {
-                    let mut emiss = 0.72;
+                    let mut emiss = 0.65;
+                    let mut is_shield = false;
                     for m in &def.modules {
                         if let PartModule::HeatShield { emissivity, .. } = m {
                             emiss = *emissivity;
+                            is_shield = true;
                         }
                     }
-                    // Leading/nose parts get higher convective exposure
-                    let exposure = if p.vessel_pos.y > self.vessel.mass_props.com_body.y {
-                        1.0
+
+                    // Determine convective exposure based on airflow direction (prograde vs retrograde)
+                    let is_windward = if v_hat_body.y < -0.25 {
+                        p.vessel_pos.y <= com_y + 0.1
                     } else {
-                        0.45
+                        p.vessel_pos.y >= com_y - 0.1
                     };
-                    let thermal_mass = (def.dry_mass_kg * 900.0).max(20_000.0);
+                    let mut exposure = if is_windward { 1.0 } else { 0.45 };
+
+                    // Active heat-shield ablation absorbs up to 75% of incoming flux on the shield itself
+                    // and wakes/protects the capsule stacked directly behind it!
+                    if shield_protection_frac > 0.0 {
+                        let behind_shield = if shield_blocks_above {
+                            p.vessel_pos.y >= shield_y_threshold - 0.05
+                        } else {
+                            p.vessel_pos.y <= shield_y_threshold + 0.05
+                        };
+                        if is_shield {
+                            exposure *= 1.0 - shield_protection_frac;
+                        } else if behind_shield {
+                            exposure *= (1.0 - shield_protection_frac) * 0.50;
+                        }
+                    }
+
+                    // Outer skin thermal mass (~2.5% of dry mass for thin aluminum/composite skins,
+                    // heavier carbon-phenolic tile mass on dedicated HeatShields)
+                    let thermal_mass = if is_shield {
+                        (def.dry_mass_kg * 120.0).max(12_000.0)
+                    } else {
+                        (def.dry_mass_kg * 22.0).max(2_200.0)
+                    };
                     p.temperature_k = step_part_temperature(
                         p.temperature_k,
                         atmo.temperature_k,
@@ -441,7 +623,36 @@ impl SimWorld {
                         dt,
                     );
                     max_temp = max_temp.max(p.temperature_k);
+
+                    if p.temperature_k > def.max_temp_k {
+                        overheated_uids.push((p.uid, def.name.clone(), p.temperature_k, def.max_temp_k));
+                    }
                 }
+            }
+        }
+
+        if !overheated_uids.is_empty() {
+            let catalog = self.catalog.clone();
+            for (uid, part_name, temp_k, max_t) in overheated_uids {
+                let removed = self.vessel.destroy_part(uid, &catalog);
+                if !removed.is_empty() {
+                    self.record_event(
+                        FlightEventKind::Overheat,
+                        format!(
+                            "{part_name} overheated ({temp_k:.0} K > {max_t:.0} K) and was destroyed"
+                        ),
+                    );
+                    self.record_event(
+                        FlightEventKind::PartDestroyed,
+                        format!("Destroyed: {}", removed.join(", ")),
+                    );
+                }
+            }
+            if self.vessel.destroyed {
+                self.record_event(
+                    FlightEventKind::VesselDestroyed,
+                    format!("{} lost to thermal overheat", self.vessel.name),
+                );
             }
         }
 
@@ -454,26 +665,52 @@ impl SimWorld {
             self.aero_state.max_q_pa = aero.dynamic_pressure_pa;
         }
 
-        // 4. Check launchpad hold vs liftoff
+        // If vessel is already completely destroyed, keep coasting safely without panicking
+        if self.vessel.destroyed {
+            let (new_pos, new_vel) = rk4_translate(
+                self.vessel.pos,
+                self.vessel.vel,
+                DVec3::ZERO,
+                mu,
+                r_body,
+                j2,
+                dt,
+            );
+            let min_r = r_body + 1.0;
+            if new_pos.length() <= min_r {
+                let up_clamped = new_pos.normalize_or(up_now);
+                self.vessel.pos = up_clamped * min_r;
+                self.vessel.vel = omega_vec.cross(self.vessel.pos);
+                self.vessel.landed = true;
+            } else {
+                self.vessel.pos = new_pos;
+                self.vessel.vel = new_vel;
+            }
+            self.step_debris(dt, &body, omega_vec);
+            self.mission_time_s += dt;
+            self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
+            return;
+        }
+
+        // 4. Check launchpad / ground hold vs liftoff
         let mass = self.vessel.mass_props.total_mass_kg.max(10.0);
         let grav_now = gravity_accel(self.vessel.pos, mu, r_body, j2);
-        let up_now = self.vessel.pos / r_mag;
 
         if self.vessel.landed {
             let net_up_accel = (thrust_world / mass + grav_now).dot(up_now);
+            let body_rot_inv = DQuat::from_rotation_y(-self.planet_rotation_rad());
+            let dir_body_fixed = (body_rot_inv * up_now).normalize();
+            let ground_h = terrain_height_at(&body, dir_body_fixed, self.launchpad_up_body_fixed);
             let pad_surface_r = r_body
-                + body
-                    .launch_site
-                    .as_ref()
-                    .map(|s| s.altitude_m)
-                    .unwrap_or(10.0)
+                + ground_h
                 + (self.vessel.mass_props.com_body.y - self.vessel.mass_props.bottom_extent_m).max(0.5);
 
             if net_up_accel > 0.15 {
                 // Liftoff!
                 self.vessel.landed = false;
+                self.record_event(FlightEventKind::Liftoff, format!("{} liftoff!", self.vessel.name));
             } else {
-                // Stay cleanly clamped to rotating launchpad surface
+                // Stay cleanly clamped to rotating planetary surface
                 let rot_step = DQuat::from_rotation_y(body.angular_velocity_rad_s() * dt);
                 self.vessel.pos = (rot_step * self.vessel.pos).normalize() * pad_surface_r;
                 self.vessel.vel = omega_vec.cross(self.vessel.pos);
@@ -499,9 +736,15 @@ impl SimWorld {
         self.vessel.pos = new_pos;
         self.vessel.vel = new_vel;
 
-        // 6. Rigid-body Attitude Integration (reaction wheels + TVG gimbal + aero torque)
+        // 6. Rigid-body Attitude Integration (reaction wheels + TVG gimbal + aero torque + chute damping)
         let rw_torque = pilot_cmd_body * self.vessel.mass_props.reaction_torque_nm;
-        let total_torque_body = rw_torque + gimbal_torque_body + aero.torque_body;
+        let chute_damp_torque = if self.vessel.mass_props.parachute_drag_area > 1.0 {
+            // Aerodynamic canopy shroud damping prevents perpetual pendulum swinging under the chute
+            -self.vessel.ang_vel * (self.vessel.mass_props.inertia_diag_body * 3.5)
+        } else {
+            DVec3::ZERO
+        };
+        let total_torque_body = rw_torque + gimbal_torque_body + aero.torque_body + chute_damp_torque;
 
         // Euler's rigid body equations in principal axes:
         // I * w_dot + w × (I * w) = tau
@@ -520,19 +763,155 @@ impl SimWorld {
             self.vessel.rot = (self.vessel.rot * dq).normalize();
         }
 
-        // 7. Surface collision / touchdown check
+        // 7. Realistic surface terrain contact, landing-leg spring-damper settling, and impact destruction
         let com_above_bottom =
             (self.vessel.mass_props.com_body.y - self.vessel.mass_props.bottom_extent_m).max(0.5);
-        let min_r = r_body + com_above_bottom;
-        let r_after = self.vessel.pos.length();
+        let r_after = self.vessel.pos.length().max(1.0);
+        let up_after = self.vessel.pos / r_after;
+        let body_rot_after = DQuat::from_rotation_y(-(body.angular_velocity_rad_s() * (self.mission_time_s + dt)));
+        let dir_body_fixed = (body_rot_after * up_after).normalize();
+        let ground_height = terrain_height_at(&body, dir_body_fixed, self.launchpad_up_body_fixed);
+        let min_r = r_body + ground_height + com_above_bottom;
+
         if r_after <= min_r {
-            let up_after = self.vessel.pos / r_after.max(1.0);
-            self.vessel.pos = up_after * min_r;
-            let v_surf_after = self.vessel.vel - omega_vec.cross(self.vessel.pos);
-            if v_surf_after.dot(up_after) < 0.0 {
-                self.vessel.vel = omega_vec.cross(self.vessel.pos);
-                self.vessel.ang_vel = DVec3::ZERO;
-                self.vessel.landed = true;
+            let penetration = (min_r - r_after).max(0.0);
+            let v_ground = omega_vec.cross(self.vessel.pos);
+            let v_surf_after = self.vessel.vel - v_ground;
+            let v_vert = v_surf_after.dot(up_after);
+            let impact_speed = (-v_vert).max(0.0);
+
+            let has_legs = self.vessel.has_landing_legs();
+            let has_chute = self.vessel.max_parachute_deploy_frac() > 0.25;
+            let safe_v_limit = if has_legs || has_chute { 14.0 } else { 9.0 };
+
+            if impact_speed > safe_v_limit {
+                // Hard impact: destroy bottom-most impacting part (or whole vessel if root pod > 22 m/s)
+                let bottom_part = self
+                    .vessel
+                    .parts
+                    .iter()
+                    .min_by(|a, b| {
+                        a.vessel_pos
+                            .y
+                            .partial_cmp(&b.vessel_pos.y)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|p| (p.uid, p.parent_uid.is_none(), p.part_id.clone()));
+
+                let catalog = self.catalog.clone();
+                if let Some((uid, is_root, part_id)) = bottom_part {
+                    let part_name = catalog
+                        .part(&part_id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or(part_id);
+                    if is_root && impact_speed > 22.0 {
+                        self.vessel.destroy_part(uid, &catalog);
+                        self.vessel.destroyed = true;
+                        self.vessel.pos = up_after * (r_body + ground_height + 0.5);
+                        self.vessel.vel = omega_vec.cross(self.vessel.pos);
+                        self.vessel.ang_vel = DVec3::ZERO;
+                        self.vessel.landed = true;
+                        self.record_event(
+                            FlightEventKind::Impact,
+                            format!(
+                                "Catastrophic surface impact at {impact_speed:.1} m/s: {part_name} destroyed"
+                            ),
+                        );
+                        self.record_event(
+                            FlightEventKind::VesselDestroyed,
+                            format!("{} destroyed on impact", self.vessel.name),
+                        );
+                    } else {
+                        let removed = self.vessel.destroy_part(uid, &catalog);
+                        self.record_event(
+                            FlightEventKind::Impact,
+                            format!("Hard impact at {impact_speed:.1} m/s (limit {safe_v_limit:.0} m/s)"),
+                        );
+                        if !removed.is_empty() {
+                            self.record_event(
+                                FlightEventKind::PartDestroyed,
+                                format!("Impact destroyed: {}", removed.join(", ")),
+                            );
+                        }
+                        // Energy-dissipating inelastic crush bounce + friction on remaining structure
+                        let new_com_above = (self.vessel.mass_props.com_body.y
+                            - self.vessel.mass_props.bottom_extent_m)
+                            .max(0.5);
+                        self.vessel.pos = up_after * (r_body + ground_height + new_com_above);
+                        let v_horiz = v_surf_after - up_after * v_vert;
+                        let residual_up = (impact_speed * 0.12).min(2.5);
+                        self.vessel.vel = omega_vec.cross(self.vessel.pos)
+                            + up_after * residual_up
+                            + v_horiz * 0.45;
+                        self.vessel.ang_vel *= 0.5;
+                        if self.vessel.destroyed {
+                            self.vessel.vel = omega_vec.cross(self.vessel.pos);
+                            self.vessel.ang_vel = DVec3::ZERO;
+                            self.vessel.landed = true;
+                            self.record_event(
+                                FlightEventKind::VesselDestroyed,
+                                format!("{} destroyed on impact", self.vessel.name),
+                            );
+                        }
+                    }
+                }
+            } else if v_vert <= 0.5 {
+                // Safe landing envelope: damped spring-damper settling + surface friction braking
+                let v_horiz = v_surf_after - up_after * v_vert;
+                let horiz_speed = v_horiz.length();
+
+                // Landing legs provide softer spring stiffness + strong hydraulic damping
+                let (k_spring, c_damp, mu_fric) = if has_legs {
+                    (24.0, 11.5, 0.85)
+                } else {
+                    (36.0, 14.0, 0.95)
+                };
+
+                // Spring-damper normal acceleration (clamped so thin dt stays rock-solid)
+                let g_local = mu / (r_after * r_after);
+                let a_norm = (k_spring * penetration + c_damp * impact_speed).min(6.0 * g_local);
+                let new_v_vert = (v_vert + a_norm * dt).min(0.6);
+
+                // Coulomb surface friction smoothly brakes horizontal speed to rest
+                let decel_fric = (mu_fric * g_local * dt).max(0.0);
+                let new_v_horiz = if horiz_speed > decel_fric {
+                    v_horiz * ((horiz_speed - decel_fric) / horiz_speed)
+                } else {
+                    DVec3::ZERO
+                };
+
+                // Clamp position onto ground deck so vessel never sinks beneath terrain
+                self.vessel.pos = up_after * min_r;
+                self.vessel.vel = omega_vec.cross(self.vessel.pos)
+                    + up_after * new_v_vert.max(0.0)
+                    + new_v_horiz;
+                // Damp tipping angular velocity smoothly on surface contact
+                self.vessel.ang_vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
+
+                // Settle cleanly into landed state once vertical + horizontal motion is absorbed
+                if new_v_vert.abs() < 0.75 && new_v_horiz.length() < 0.85 {
+                    self.vessel.vel = omega_vec.cross(self.vessel.pos);
+                    self.vessel.ang_vel = DVec3::ZERO;
+                    self.vessel.landed = true;
+                    // Collapse parachutes upon touchdown
+                    let mut had_chutes = false;
+                    for p in &mut self.vessel.parts {
+                        if p.parachute_deploy_frac > 0.0 {
+                            p.parachute_deploy_frac = 0.0;
+                            had_chutes = true;
+                        }
+                    }
+                    if had_chutes {
+                        self.vessel.mark_mass_dirty();
+                        self.vessel.recompute_mass_properties(&self.catalog);
+                    }
+                    self.record_event(
+                        FlightEventKind::Touchdown,
+                        format!(
+                            "Safe touchdown at {impact_speed:.1} m/s (ground alt {ground_height:.1} m)"
+                        ),
+                    );
+                }
             }
         }
 
@@ -717,8 +1096,86 @@ impl SimWorld {
             autopilot_phase: self.autopilot.phase,
             landed: self.vessel.landed,
             debris_count: self.debris.len(),
+            parachute_deploy_frac: self.vessel.max_parachute_deploy_frac(),
+            ablator_remaining_kg: self.vessel.total_ablator_kg(),
+            vessel_destroyed: self.vessel.destroyed,
         }
     }
+}
+
+#[inline]
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Deterministic surface terrain height (meters above sea level) at unit `body_fixed_dir` relative
+/// to the Space Center launchpad `pad_dir`:
+/// - Flat Space Center plateau within `0..1800 m` of `pad_dir` at `site_alt` (default 10 m)
+/// - Coastal ocean to the east (`0.0 m` sea level)
+/// - Gentle rolling hills inland to the west/north/south
+/// - On airless bodies (no atmosphere/launch site), smooth low-relief craters & mare plains.
+pub fn terrain_height_at(body: &BodyDef, body_fixed_dir: DVec3, pad_dir: DVec3) -> f64 {
+    let dir = body_fixed_dir.normalize_or(DVec3::X);
+    let pad = pad_dir.normalize_or(DVec3::X);
+    let site_alt = body
+        .launch_site
+        .as_ref()
+        .map(|s| s.altitude_m)
+        .unwrap_or(0.0);
+
+    // Local tangent-plane East/North coordinates (meters) around `pad_dir`
+    let east_hat = DVec3::Y.cross(pad).normalize_or(DVec3::NEG_Z);
+    let north_hat = pad.cross(east_hat).normalize_or(DVec3::Y);
+    let cos_ang = dir.dot(pad).clamp(-1.0, 1.0);
+    let arc_dist_m = cos_ang.acos() * body.radius_m;
+
+    // Fast exact plateau return right around the launchpad (0..1800 m flat at site_alt)
+    if body.launch_site.is_some() && arc_dist_m <= 1800.0 {
+        return site_alt;
+    }
+
+    let tangent = dir - pad * cos_ang;
+    let tang_len = tangent.length();
+    let (e_m, n_m) = if tang_len > 1e-12 {
+        let dir_t = tangent / tang_len;
+        (dir_t.dot(east_hat) * arc_dist_m, dir_t.dot(north_hat) * arc_dist_m)
+    } else {
+        (0.0, 0.0)
+    };
+
+    if body.launch_site.is_none() {
+        // Airless moon/body: gentle deterministic sinusoidal crater/mare relief (always >= 0)
+        let h = 35.0
+            + 28.0 * (dir.x * 19.0 + dir.z * 13.0).sin() * (dir.y * 17.0).cos()
+            + 14.0 * (dir.x * 47.0 - dir.y * 31.0).sin();
+        return h.max(0.0);
+    }
+
+    // Winding coastline ~4.2 km east of the launchpad (matches planet_gfx.rs terrain layout)
+    let coast_e = 4200.0 + 850.0 * (n_m * 0.00024).sin() + 420.0 * (n_m * 0.00068 + 1.1).cos();
+    let inland_m = coast_e - e_m; // > 0 inland, < 0 ocean
+
+    // Eastern ocean clamps cleanly to 0.0 m sea level
+    if inland_m <= -60.0 {
+        return 0.0;
+    }
+
+    // Coastal rise from sea level beach to coastal plain at site_alt
+    let plain_h = smoothstep(-60.0, 1200.0, inland_m) * site_alt;
+
+    // Gentle deterministic rolling hills inland starting beyond the KSC apron
+    let hills_env = smoothstep(1800.0, 6500.0, arc_dist_m) * smoothstep(200.0, 3200.0, inland_m);
+    let hill_wave = 0.5
+        + 0.30 * (e_m * 0.00042 + 0.7).sin() * (n_m * 0.00037 - 0.4).cos()
+        + 0.20 * (e_m * 0.00091 - n_m * 0.00073).sin();
+    let rolling_hills = hills_env * hill_wave.max(0.0) * 260.0;
+
+    let raw_h = plain_h + rolling_hills;
+    // Smooth blend from the 1800 m flat Space Center plateau out into surrounding terrain
+    let flat_blend = 1.0 - smoothstep(1800.0, 2400.0, arc_dist_m);
+    let h = raw_h * (1.0 - flat_blend) + site_alt * flat_blend;
+    h.max(0.0)
 }
 
 #[inline]

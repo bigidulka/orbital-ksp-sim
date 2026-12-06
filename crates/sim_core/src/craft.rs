@@ -1,7 +1,11 @@
 use crate::G0;
 use glam::{DMat3, DQuat, DVec3};
-use sim_data::{AttachMode, GameCatalog, PartDef, PartInstance, PartModule, VesselBlueprint};
+use sim_data::{
+    AttachMode, GameCatalog, PartCategory, PartDef, PartInstance, PartModule, ShapeKind,
+    VesselBlueprint,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::f64::consts::PI;
 
 /// Dynamic composite mass properties in vessel local frame (+Y = nose).
 #[derive(Debug, Clone, Copy)]
@@ -14,8 +18,13 @@ pub struct MassProperties {
     pub inertia_diag_body: DVec3,
     pub inv_inertia_diag_body: DVec3,
     pub effective_drag_area: f64,
+    /// Transonic wave-drag form multiplier derived from top-most leading geometry
+    /// (< 1.0 for sleek nosecones/fairings/conical pods, > 1.0 for blunt flat tank tops).
+    pub wave_drag_factor: f64,
     pub effective_lift_coeff: f64,
     pub parachute_drag_area: f64,
+    /// Average body-frame attachment point of actively inflating/deployed parachutes.
+    pub parachute_anchor_body: DVec3,
     pub nose_radius_m: f64,
     pub fin_control_torque_scale: f64,
     pub reaction_torque_nm: f64,
@@ -35,8 +44,10 @@ impl Default for MassProperties {
             inertia_diag_body: DVec3::splat(1000.0),
             inv_inertia_diag_body: DVec3::splat(1e-3),
             effective_drag_area: 1.0,
+            wave_drag_factor: 1.0,
             effective_lift_coeff: 0.2,
             parachute_drag_area: 0.0,
+            parachute_anchor_body: DVec3::new(0.0, 1.0, 0.0),
             nose_radius_m: 0.5,
             fin_control_torque_scale: 0.0,
             reaction_torque_nm: 0.0,
@@ -65,9 +76,11 @@ pub struct RuntimePart {
     pub engine_flameout: bool,
     pub decoupler_fired: bool,
     pub parachute_deployed: bool,
+    /// Smooth canopy inflation fraction `[0.0..=1.0]` (0.15 drogue -> 1.0 full main canopy).
+    pub parachute_deploy_frac: f64,
     pub temperature_k: f64,
     pub ablator_kg: f64,
-    /// Current engine throttle output [0..1] (for exhaust plume rendering).
+    /// Current engine throttle output [0..1] (smoothly spooled; used for thrust & plume rendering).
     pub current_throttle: f64,
 }
 
@@ -88,6 +101,8 @@ pub struct Vessel {
     pub next_stage: Option<u32>,
     pub throttle: f64,
     pub landed: bool,
+    /// True when the vessel has been completely destroyed (root pod or all parts lost).
+    pub destroyed: bool,
     pub mass_props: MassProperties,
     mass_dirty: bool,
     /// Last computed net thrust magnitude (N) and active specific impulse (s).
@@ -159,6 +174,7 @@ impl Vessel {
                 engine_flameout: false,
                 decoupler_fired: false,
                 parachute_deployed: false,
+                parachute_deploy_frac: 0.0,
                 temperature_k: 288.15,
                 ablator_kg,
                 current_throttle: 0.0,
@@ -186,6 +202,7 @@ impl Vessel {
             next_stage,
             throttle: 0.0,
             landed: true,
+            destroyed: false,
             mass_props: MassProperties::default(),
             mass_dirty: true,
             current_thrust_n: 0.0,
@@ -201,12 +218,17 @@ impl Vessel {
         self.mass_dirty = true;
     }
 
-    /// Recompute total mass, CoM, CoP, inertia tensor, drag/lift areas only when `mass_dirty` is set.
+    /// Recompute total mass, CoM, CoP, inertia tensor, stack-shielded drag/lift areas only when `mass_dirty` is set.
     pub fn recompute_mass_properties(&mut self, catalog: &GameCatalog) {
         if !self.mass_dirty {
             return;
         }
         self.mass_dirty = false;
+
+        if self.parts.is_empty() {
+            self.mass_props = MassProperties::default();
+            return;
+        }
 
         let mut total_mass = 0.0;
         let mut dry_mass = 0.0;
@@ -217,6 +239,7 @@ impl Vessel {
         let mut drag_area = 0.0;
         let mut lift_coeff = 0.0;
         let mut parachute_drag_area = 0.0;
+        let mut weighted_chute_anchor = DVec3::ZERO;
         let mut fin_control_torque_scale = 0.0;
         let mut reaction_torque_nm = 0.0;
         let mut sas_capable = false;
@@ -224,10 +247,15 @@ impl Vessel {
         let mut top_extent = f64::NEG_INFINITY;
         let mut nose_radius = 0.6;
         let mut highest_y = f64::NEG_INFINITY;
+        let mut top_wave_drag_factor = 1.0_f64;
 
-        // First pass: mass, CoM, extents, aero areas
-        let mut part_masses = Vec::with_capacity(self.parts.len());
-        for p in &self.parts {
+        // Precompute vertical stack shielding radii: for each non-fin part, find the widest
+        // coaxial part stacked immediately above it (within lateral distance <= 0.35 m and above in +Y).
+        // Using a simple O(N^2) scan over the tiny part count (typically 3..25 parts) avoids heap allocations!
+        let n_parts = self.parts.len();
+        let mut part_masses = Vec::with_capacity(n_parts);
+
+        for (i, p) in self.parts.iter().enumerate() {
             let Some(def) = catalog.part(&p.part_id) else {
                 part_masses.push(0.0);
                 continue;
@@ -256,17 +284,20 @@ impl Vessel {
             weighted_com += centroid * p_total;
 
             let half_h = 0.5 * def.dimensions.height;
-            bottom_extent = bottom_extent.min(p.vessel_pos.y - half_h);
-            top_extent = top_extent.max(p.vessel_pos.y + half_h);
-            if p.vessel_pos.y + half_h > highest_y {
-                highest_y = p.vessel_pos.y + half_h;
+            let part_top_y = p.vessel_pos.y + half_h;
+            let part_bot_y = p.vessel_pos.y - half_h;
+            bottom_extent = bottom_extent.min(part_bot_y);
+            top_extent = top_extent.max(part_top_y);
+
+            let is_fin_shape = def.dimensions.kind == ShapeKind::Fin;
+            if !is_fin_shape && part_top_y > highest_y {
+                highest_y = part_top_y;
                 nose_radius = def.dimensions.radius_bottom.max(0.3);
+                top_wave_drag_factor = classify_nose_wave_drag_factor(def);
             }
 
-            // Stack shielding: inline parts contribute reduced profile drag compared to nose/wide parts
-            let part_cd_a = def.drag_cd * def.cross_section_m2 * sym;
-            let mut part_aero_weight = part_cd_a * 0.45;
-            let mut is_fin = false;
+            let mut is_fin = is_fin_shape;
+            let mut part_aero_weight = def.drag_cd * def.cross_section_m2 * sym * 0.45;
 
             for m in &def.modules {
                 match m {
@@ -296,23 +327,91 @@ impl Vessel {
                         deployed_cd,
                         deploy_area_m2,
                         ..
-                    } => {
-                        if p.parachute_deployed {
-                            parachute_drag_area += deployed_cd * deploy_area_m2 * sym;
-                        }
+                    } if p.parachute_deployed && p.parachute_deploy_frac > 1e-4 => {
+                        let chute_cd_a =
+                            deployed_cd * deploy_area_m2 * p.parachute_deploy_frac * sym;
+                        parachute_drag_area += chute_cd_a;
+                        weighted_chute_anchor += centroid * chute_cd_a;
                     }
                     _ => {}
                 }
             }
 
-            // Use realistic frontal drag blending so tall cylindrical stacks don't sum drag linearly
-            let stack_drag_factor = if is_fin || p.attach_mode == AttachMode::Radial {
-                0.65
+            // Realistic vertical stack aerodynamic shielding:
+            // Find the part immediately above this one in the same vertical column (or parent/child stack).
+            let part_drag_contrib = if is_fin {
+                def.drag_cd * def.cross_section_m2 * sym * 0.65
             } else {
-                0.28
-            };
-            drag_area += part_cd_a * stack_drag_factor;
+                let r_self = def.dimensions.max_radius().max(0.05);
+                let area_self = (PI * r_self * r_self).max(def.cross_section_m2 * 0.5);
 
+                // Search for the closest coaxial part directly above `p` (covering its frontal face)
+                let mut r_above = 0.0_f64;
+                let mut best_gap = f64::INFINITY;
+                let mut has_streamlined_cap_above = false;
+
+                for (j, other) in self.parts.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let Some(odef) = catalog.part(&other.part_id) else {
+                        continue;
+                    };
+                    if odef.dimensions.kind == ShapeKind::Fin {
+                        continue;
+                    }
+                    // Radial symmetry groups on the same lateral offset shield each other; centerline shields centerline.
+                    let dx = other.vessel_pos.x - p.vessel_pos.x;
+                    let dz = other.vessel_pos.z - p.vessel_pos.z;
+                    let lat_dist = (dx * dx + dz * dz).sqrt();
+                    if lat_dist > 0.35 * r_self.max(odef.dimensions.max_radius()).max(0.4) {
+                        continue;
+                    }
+                    let other_bot_y = other.vessel_pos.y - 0.5 * odef.dimensions.height;
+                    let gap = other_bot_y - part_top_y;
+                    // Part `other` sits above `p` (allow small overlap/node gap tolerance)
+                    if other.vessel_pos.y > p.vessel_pos.y + 0.05 && (-0.45..1.25).contains(&gap) {
+                        let r_o_bottom = odef.dimensions.radius_bottom.max(odef.dimensions.radius_top * 0.8);
+                        if gap < best_gap || r_o_bottom > r_above {
+                            best_gap = gap;
+                            r_above = r_above.max(r_o_bottom);
+                            if is_streamlined_nose(odef) {
+                                has_streamlined_cap_above = true;
+                            }
+                        }
+                    }
+                }
+
+                // Exposed frontal annulus + realistic skin-friction drag along cylinder wall
+                let frontal_exposed = (area_self - PI * r_above * r_above).max(0.0);
+                // Wetted cylinder/cone wall area * turbulent skin friction coeff (~0.005..0.008)
+                let avg_r = 0.5 * (def.dimensions.radius_top + def.dimensions.radius_bottom);
+                let wetted_area = 2.0 * PI * avg_r * def.dimensions.height;
+                let skin_friction_area = wetted_area * 0.0085;
+
+                // Blunt-top penalty if this part's top face is a flat exposed cylinder with nothing above it!
+                let form_mult = if r_above <= 1e-4 {
+                    if is_streamlined_nose(def) {
+                        // Sleek nosecone / fairing / conical pod cuts frontal pressure drag sharply!
+                        0.48
+                    } else if def.dimensions.kind == ShapeKind::Cylinder {
+                        // Blunt flat top exposed to freestream has high stagnation pressure drag (~1.85x)
+                        1.85
+                    } else {
+                        1.0
+                    }
+                } else if has_streamlined_cap_above {
+                    // Directly beneath a nosecone/fairing/conical pod: attached smooth boundary layer
+                    0.78
+                } else {
+                    0.92
+                };
+
+                let cd_eff = def.drag_cd * form_mult;
+                (frontal_exposed * cd_eff + skin_friction_area) * sym
+            };
+
+            drag_area += part_drag_contrib;
             weighted_cop += centroid * part_aero_weight;
             cop_weight += part_aero_weight;
         }
@@ -323,6 +422,11 @@ impl Vessel {
             weighted_cop / cop_weight
         } else {
             com_body
+        };
+        let parachute_anchor_body = if parachute_drag_area > 1e-6 {
+            weighted_chute_anchor / parachute_drag_area
+        } else {
+            DVec3::new(com_body.x, top_extent.max(com_body.y + 0.5), com_body.z)
         };
 
         // Second pass: parallel-axis inertia tensor diagonal in body frame
@@ -369,9 +473,11 @@ impl Vessel {
             cop_body,
             inertia_diag_body: inertia_diag,
             inv_inertia_diag_body: inv_inertia,
-            effective_drag_area: drag_area.max(0.15),
+            effective_drag_area: drag_area.max(0.08),
+            wave_drag_factor: top_wave_drag_factor,
             effective_lift_coeff: lift_coeff,
             parachute_drag_area,
+            parachute_anchor_body,
             nose_radius_m: nose_radius,
             fin_control_torque_scale,
             reaction_torque_nm,
@@ -464,12 +570,11 @@ impl Vessel {
                             decouplers_to_fire.push((p.uid, *ejection_impulse_ns));
                         }
                     }
-                    PartModule::Parachute {
-                        min_pressure_pa, ..
-                    } => {
-                        if ambient_pressure_pa >= *min_pressure_pa {
-                            p.parachute_deployed = true;
-                        }
+                    PartModule::Parachute { .. } => {
+                        // Staging arms/deploys the parachute; actual canopy inflation waits for
+                        // safe ambient pressure >= min_pressure_pa and subsonic descent in `step_parachutes`.
+                        p.parachute_deployed = true;
+                        let _ = ambient_pressure_pa;
                     }
                     _ => {}
                 }
@@ -585,9 +690,159 @@ impl Vessel {
         spawned_debris
     }
 
+    /// Smoothly inflate any staged/deployed parachutes when ambient pressure >= min_pressure_pa
+    /// and the craft is subsonic (`mach < 1.2`) and descending (or low-speed atmospheric flight).
+    /// Transitions through drogue phase (`0.15`) -> full main canopy (`1.0`) over ~2.5 s.
+    /// Returns true if any canopy inflation fraction changed (marking mass/drag props dirty).
+    pub fn step_parachutes(
+        &mut self,
+        catalog: &GameCatalog,
+        ambient_pressure_pa: f64,
+        mach: f64,
+        vertical_speed_m_s: f64,
+        dt: f64,
+    ) -> bool {
+        if self.landed || self.destroyed {
+            let mut changed = false;
+            for p in &mut self.parts {
+                if p.parachute_deploy_frac > 0.0 {
+                    p.parachute_deploy_frac = 0.0;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.mark_mass_dirty();
+            }
+            return changed;
+        }
+
+        let mut changed = false;
+        for p in &mut self.parts {
+            if !p.parachute_deployed {
+                continue;
+            }
+            let Some(def) = catalog.part(&p.part_id) else {
+                continue;
+            };
+            let min_pressure_pa = def.modules.iter().find_map(|m| match m {
+                PartModule::Parachute { min_pressure_pa, .. } => Some(*min_pressure_pa),
+                _ => None,
+            });
+            let Some(min_p) = min_pressure_pa else {
+                continue;
+            };
+
+            if ambient_pressure_pa >= min_p && mach < 1.2 && vertical_speed_m_s < 5.0 {
+                let prev = p.parachute_deploy_frac;
+                // Two-stage realistic canopy opening over ~2.5 s:
+                // - Fast drogue pop (0.0 -> 0.15 in ~0.35 s, rate ~0.43/s)
+                // - Smooth main canopy inflation (0.15 -> 1.0 in ~2.15 s, rate ~0.40/s)
+                let rate = if prev < 0.15 { 0.45 } else { 0.40 };
+                let next = (prev + rate * dt).min(1.0);
+                if (next - prev).abs() > 1e-9 {
+                    p.parachute_deploy_frac = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.mark_mass_dirty();
+        }
+        changed
+    }
+
+    /// Maximum canopy deployment fraction `[0..1]` across all parachutes on the vessel.
+    pub fn max_parachute_deploy_frac(&self) -> f64 {
+        self.parts
+            .iter()
+            .map(|p| p.parachute_deploy_frac)
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Total remaining heat-shield ablator mass (kg) across all parts.
+    pub fn total_ablator_kg(&self) -> f64 {
+        self.parts.iter().map(|p| p.ablator_kg.max(0.0)).sum()
+    }
+
+    /// True if the vessel carries at least one intact landing leg part.
+    pub fn has_landing_legs(&self) -> bool {
+        self.parts.iter().any(|p| p.part_id.contains("landing_leg"))
+    }
+
+    /// Destroy and remove a part by UID (along with any child parts hanging strictly beneath it
+    /// if it's not the root, or mark the entire vessel destroyed if it's the root/last command pod).
+    /// Recomputes mass/CoM/inertia cleanly and refreshes `next_stage`.
+    pub fn destroy_part(&mut self, uid: u64, catalog: &GameCatalog) -> Vec<String> {
+        let Some(target) = self.parts.iter().find(|p| p.uid == uid) else {
+            return Vec::new();
+        };
+        let is_root = target.parent_uid.is_none();
+
+        // Collect the destroyed part and any orphaned descendants
+        let mut children_map: HashMap<u64, Vec<u64>> = HashMap::new();
+        for p in &self.parts {
+            if let Some(pid) = p.parent_uid {
+                children_map.entry(pid).or_default().push(p.uid);
+            }
+        }
+        let mut to_remove = HashSet::new();
+        let mut stack = vec![uid];
+        while let Some(u) = stack.pop() {
+            if to_remove.insert(u) {
+                if let Some(ch) = children_map.get(&u) {
+                    stack.extend(ch.iter().copied());
+                }
+            }
+        }
+
+        let mut removed_names = Vec::new();
+        self.parts.retain(|p| {
+            if to_remove.contains(&p.uid) {
+                let name = catalog
+                    .part(&p.part_id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| p.part_id.clone());
+                removed_names.push(name);
+                false
+            } else {
+                true
+            }
+        });
+
+        if is_root || self.parts.is_empty() {
+            self.destroyed = true;
+            self.throttle = 0.0;
+            self.current_thrust_n = 0.0;
+            self.current_mdot_kg_s = 0.0;
+            self.current_isp_s = 0.0;
+        }
+
+        // Refresh next_stage to avoid pointing at removed stages
+        self.next_stage = self
+            .parts
+            .iter()
+            .filter(|p| {
+                catalog
+                    .part(&p.part_id)
+                    .map(|d| {
+                        (d.is_engine() && !p.engine_active)
+                            || (d.is_decoupler() && !p.decoupler_fired)
+                            || (d.is_parachute() && !p.parachute_deployed)
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|p| p.stage_index)
+            .max();
+
+        self.mark_mass_dirty();
+        self.recompute_mass_properties(catalog);
+        removed_names
+    }
+
     /// Evaluate and burn active engines for `dt` seconds.
-    /// Returns `(thrust_force_world, gimbal_torque_body)` using exact pressure-interpolated
-    /// thrust/Isp and real stage-aware propellant draw.
+    /// Includes realistic turbopump spool-up/down lag (liquid ~2.8/s, SRB ~12/s non-throttleable),
+    /// exact pressure-interpolated thrust/Isp, stage-aware propellant draw, TVG gimbal, and
+    /// real off-center lever-arm torque `r_nozzle_rel_com × F_engine`.
     pub fn step_propulsion(
         &mut self,
         catalog: &GameCatalog,
@@ -595,8 +850,15 @@ impl Vessel {
         gimbal_cmd_body: DVec3,
         dt: f64,
     ) -> (DVec3, DVec3) {
+        if self.destroyed || self.parts.is_empty() {
+            self.current_thrust_n = 0.0;
+            self.current_mdot_kg_s = 0.0;
+            self.current_isp_s = 0.0;
+            return (DVec3::ZERO, DVec3::ZERO);
+        }
+
         let p_ratio = pressure_ratio.clamp(0.0, 1.5);
-        let throttle = self.throttle.clamp(0.0, 1.0);
+        let cmd_throttle = self.throttle.clamp(0.0, 1.0);
         let com = self.mass_props.com_body;
 
         // Collect indices of active engines first so we can draw fuel from connected tanks cleanly.
@@ -614,10 +876,17 @@ impl Vessel {
         let mut burned_any = false;
 
         for idx in engine_indices {
-            let (part_id, sym, stage_idx, eng_pos) = {
+            let (part_id, sym_u8, stage_idx, eng_pos, prev_thr) = {
                 let p = &self.parts[idx];
-                (p.part_id.clone(), p.symmetry_count.max(1) as f64, p.stage_index, p.vessel_pos)
+                (
+                    p.part_id.clone(),
+                    p.symmetry_count.max(1),
+                    p.stage_index,
+                    p.vessel_pos,
+                    p.current_throttle,
+                )
             };
+            let sym = sym_u8 as f64;
             let Some(def) = catalog.part(&part_id) else {
                 continue;
             };
@@ -627,21 +896,41 @@ impl Vessel {
                 continue;
             };
 
-            if throttle <= 1e-5 {
+            let is_srb = is_solid_rocket_booster(def, min_thr);
+
+            // Compute target throttle & turbopump/grain spool-up/down rate:
+            // - Liquid engines spool smoothly at ~2.8/s (0 -> 100% in ~0.36 s).
+            // - SRBs ignite almost instantly (~12.0/s) and once lit CANNOT be throttled down!
+            let target_thr = if is_srb {
+                1.0
+            } else if cmd_throttle <= 1e-5 {
+                0.0
+            } else {
+                min_thr + (1.0 - min_thr) * cmd_throttle
+            };
+
+            let spool_rate = if is_srb { 12.0 } else { 2.8 };
+            let max_delta = (spool_rate * dt).max(0.0);
+            let spooled_thr = if is_srb {
+                (prev_thr + max_delta).min(1.0)
+            } else if target_thr > prev_thr {
+                (prev_thr + max_delta).min(target_thr)
+            } else {
+                (prev_thr - max_delta).max(target_thr)
+            };
+
+            if spooled_thr <= 1e-6 {
                 self.parts[idx].current_throttle = 0.0;
                 continue;
             }
 
-            let eff_throttle = min_thr + (1.0 - min_thr) * throttle;
-            // Exact rocket equation mass flow rate is determined by chamber pressure & throat area
-            // (proportional to F_vac / (Isp_vac * g0)), while net thrust varies with ambient pressure:
-            // F(P_atm) = F_vac - (F_vac - F_sl) * (P_atm / P_0)
+            // Exact rocket equation mass flow rate holds identically at every throttle level during spool-up:
+            // mdot = (F_vac * sym / (Isp_vac * g0)) * spooled_thr
             let mdot_full = (thrust_vac * sym) / (isp_vac * G0);
-            let mdot_req = mdot_full * eff_throttle;
+            let mdot_req = mdot_full * spooled_thr;
             let mass_req = mdot_req * dt;
 
-            // Draw propellant from tanks in same stage first, then crossfeed from connected upper tanks
-            // only if same-stage tanks are empty (never crossfeed across an unfired decoupler).
+            // Draw propellant from tanks in same stage (strict stage isolation).
             let burn_frac = self.consume_propellant(catalog, stage_idx, mixture, mass_req);
             if burn_frac <= 1e-6 {
                 self.parts[idx].engine_flameout = true;
@@ -651,12 +940,12 @@ impl Vessel {
 
             burned_any = true;
             self.parts[idx].engine_flameout = false;
-            self.parts[idx].current_throttle = eff_throttle * burn_frac;
+            let actual_thr = spooled_thr * burn_frac;
+            self.parts[idx].current_throttle = actual_thr;
 
             let f_engine = (thrust_vac - (thrust_vac - thrust_sl) * p_ratio).max(0.0)
                 * sym
-                * eff_throttle
-                * burn_frac;
+                * actual_thr;
             let mdot_actual = mdot_req * burn_frac;
             total_thrust_mag += f_engine;
             total_mdot += mdot_actual;
@@ -665,14 +954,25 @@ impl Vessel {
             let max_gimbal_rad = gimbal_deg.to_radians();
             // To create positive torque around +X when nozzle is at -Y:
             // r = (0, -L, 0), F = (fx, fy, fz) -> r × F = (-L*fz, 0, L*fx)
-            // So for desired torque (+tx, 0, +tz), we want fz = -sin(cmd.x * max_g), fx = +sin(cmd.z * max_g)!
             let gx = (gimbal_cmd_body.z.clamp(-1.0, 1.0)) * max_gimbal_rad;
             let gz = (-gimbal_cmd_body.x.clamp(-1.0, 1.0)) * max_gimbal_rad;
-            let thrust_dir_body = DVec3::new(gx.sin(), (gx.cos() * gz.cos()).max(0.5), gz.sin()).normalize();
+            let thrust_dir_body =
+                DVec3::new(gx.sin(), (gx.cos() * gz.cos()).max(0.5), gz.sin()).normalize();
             let f_vec_body = thrust_dir_body * f_engine;
 
             total_thrust_body += f_vec_body;
-            let lever = DVec3::new(0.0, eng_pos.y - com.y, 0.0);
+
+            // Real lever-arm thrust torque `r_nozzle_rel_com × F_engine`:
+            // - Symmetric radial groups (`sym_u8 >= 2`) are evenly distributed around the centerline so
+            //   their lateral X/Z lever offsets cancel identically to zero, keeping only the axial Y lever!
+            // - Unbalanced / off-center single engines (`sym_u8 == 1`) preserve full (x, y, z) offset
+            //   relative to CoM, physically generating pitch/yaw torque that gimbal/SAS must fight!
+            let nozzle_y = eng_pos.y - 0.5 * def.dimensions.height;
+            let lever = if sym_u8 >= 2 {
+                DVec3::new(0.0, nozzle_y - com.y, 0.0)
+            } else {
+                DVec3::new(eng_pos.x - com.x, nozzle_y - com.y, eng_pos.z - com.z)
+            };
             total_torque_body += lever.cross(f_vec_body);
         }
 
@@ -802,6 +1102,43 @@ pub fn compute_vessel_local_positions(blueprint: &VesselBlueprint) -> HashMap<u6
         resolve(inst.uid, &by_uid, &mut cache, 0);
     }
     cache
+}
+
+/// True if a part has a streamlined aerodynamic nose profile (cone/frustum aero fairing or conical pod).
+#[inline]
+fn is_streamlined_nose(def: &PartDef) -> bool {
+    let tapered = matches!(def.dimensions.kind, ShapeKind::Cone | ShapeKind::Frustum)
+        && def.dimensions.radius_top < def.dimensions.radius_bottom * 0.85;
+    (def.category == PartCategory::Aero && tapered)
+        || (def.category == PartCategory::Pod && tapered)
+        || (def.is_parachute() && tapered)
+}
+
+/// Classify transonic wave-drag form factor from the leading top-most part geometry.
+#[inline]
+fn classify_nose_wave_drag_factor(def: &PartDef) -> f64 {
+    let r_bot = def.dimensions.radius_bottom.max(0.05);
+    let taper_ratio = (def.dimensions.radius_top / r_bot).clamp(0.0, 1.5);
+    match (def.category, def.dimensions.kind) {
+        (PartCategory::Aero, ShapeKind::Cone) => 0.62,
+        (PartCategory::Aero, ShapeKind::Frustum) => 0.72 + 0.25 * taper_ratio.min(1.0),
+        (PartCategory::Pod, ShapeKind::Cone) => 0.68,
+        (PartCategory::Pod, ShapeKind::Frustum) => 0.82 + 0.15 * taper_ratio.min(1.0),
+        (_, ShapeKind::Cone) => 0.72,
+        (_, ShapeKind::Frustum) if taper_ratio < 0.8 => 0.88,
+        (_, ShapeKind::Cylinder) => 1.50,
+        _ => 1.0,
+    }
+}
+
+/// Identify solid rocket boosters (integral grain / non-throttleable once ignited).
+#[inline]
+fn is_solid_rocket_booster(def: &PartDef, min_throttle: f64) -> bool {
+    let has_integral_tank = def
+        .modules
+        .iter()
+        .any(|m| matches!(m, PartModule::Tank { .. }));
+    def.id.contains("srb") || (has_integral_tank && min_throttle >= 0.25)
 }
 
 pub fn extract_engine_spec(
