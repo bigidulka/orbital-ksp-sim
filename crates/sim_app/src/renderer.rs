@@ -604,6 +604,26 @@ impl ShadowMap {
     }
 }
 
+/// Runtime graphics quality & post-processing settings for `GlSceneRenderer`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphicsSettings {
+    pub msaa_samples: i32,     // 2 or 4 (default 4)
+    pub shadows_enabled: bool, // default true
+    pub ssao_enabled: bool,    // default true
+    pub bloom_scale: f32,      // 0.0..=1.5 (default 1.0)
+}
+
+impl Default for GraphicsSettings {
+    fn default() -> Self {
+        Self {
+            msaa_samples: 4,
+            shadows_enabled: true,
+            ssao_enabled: true,
+            bloom_scale: 1.0,
+        }
+    }
+}
+
 /// Next-gen OpenGL 3.3+ custom 3D renderer running inside `egui::PaintCallback`.
 /// Features:
 /// - 2048x2048 real-time directional shadow mapping with 3x3 PCF soft shadows
@@ -631,6 +651,7 @@ pub struct GlSceneRenderer {
     line_vbo_cap: Cell<usize>,
     engine_light_override: Cell<Option<(Vec3, Vec3)>>,
     plasma_params: Cell<PlasmaRenderParams>,
+    graphics_settings: Cell<GraphicsSettings>,
 }
 
 impl GlSceneRenderer {
@@ -722,6 +743,7 @@ impl GlSceneRenderer {
                 line_vbo_cap: Cell::new(0),
                 engine_light_override: Cell::new(None),
                 plasma_params: Cell::new(PlasmaRenderParams::default()),
+                graphics_settings: Cell::new(GraphicsSettings::default()),
             })
         }
     }
@@ -741,6 +763,23 @@ impl GlSceneRenderer {
     #[allow(dead_code)]
     pub fn set_plasma_params(&self, params: PlasmaRenderParams) {
         self.plasma_params.set(params);
+    }
+
+    /// Update runtime graphics settings (MSAA 2×/4×, real-time shadows, SSAO, bloom intensity).
+    #[allow(dead_code)]
+    pub fn set_graphics_settings(&self, s: GraphicsSettings) {
+        self.graphics_settings.set(GraphicsSettings {
+            msaa_samples: s.msaa_samples.clamp(1, 4),
+            shadows_enabled: s.shadows_enabled,
+            ssao_enabled: s.ssao_enabled,
+            bloom_scale: s.bloom_scale.clamp(0.0, 1.5),
+        });
+    }
+
+    /// Read current runtime graphics settings.
+    #[allow(dead_code)]
+    pub fn graphics_settings(&self) -> GraphicsSettings {
+        self.graphics_settings.get()
     }
 
     /// Backwards-compatible entry point (used by existing `egui::PaintCallback` callers).
@@ -869,12 +908,17 @@ impl GlSceneRenderer {
             // `gl.get_parameter_*` / `gl.is_enabled` queries!).
             // Smart gating: skip in Map mode (all 11 bodies!); in deep orbit (`altitude_norm > 0.85`),
             // use a tight 16 m frustum if instanced/solid parts are present, or skip if only tiny geometry exists.
-            let saved_frame = self.post_fx.begin_hdr_pass(gl, viewport_override);
+            let settings = self.graphics_settings.get();
+            let saved_frame =
+                self.post_fx
+                    .begin_hdr_pass(gl, viewport_override, settings.msaa_samples);
             let deep_orbit = planet.enabled && !is_map_mode && planet.altitude_norm > 0.85;
             let skip_deep_orbit_shadow =
                 deep_orbit && !has_instanced && scene.solid_vertices.len() < 600;
-            let want_shadow =
-                (has_solids || has_instanced) && !is_map_mode && !skip_deep_orbit_shadow;
+            let want_shadow = settings.shadows_enabled
+                && (has_solids || has_instanced)
+                && !is_map_mode
+                && !skip_deep_orbit_shadow;
 
             let mut light_vp = Mat4::IDENTITY;
             let mut shadow_active = false;
@@ -1142,6 +1186,12 @@ impl GlSceneRenderer {
                 .draw_atmosphere(gl, scene.view_proj, scene.camera_pos, planet);
         }
 
+        // 4a. Translucent banded planetary rings (e.g. Jovian) with analytic planet shadow
+        if planet.enabled && planet.has_rings {
+            self.planet_gfx
+                .draw_rings(gl, scene.view_proj, scene.camera_pos, planet);
+        }
+
         // 4b. True 3D Plasma-Shell Extrusion Pass wrapping every instanced part contour
         //     (2 concentric additive layers: inner Billig bow shock + outer turbulent ionization wake)
         if plasma.intensity > 0.01 && has_instanced && !is_map_mode && !is_hangar {
@@ -1232,13 +1282,16 @@ impl GlSceneRenderer {
         }
 
         // 7. Depth-Based SSAO + Dual-Scale HDR Bloom + ACES Filmic Composite to caller FBO
-        let bloom_strength = if is_map_mode { 0.24 } else { 0.34 };
+        let settings = self.graphics_settings.get();
+        let bloom_scale = settings.bloom_scale.clamp(0.0, 1.5);
+        let bloom_strength = (if is_map_mode { 0.24 } else { 0.34 }) * bloom_scale;
         let vignette_strength = if is_map_mode { 0.08 } else { 0.14 };
         let skip_fxaa_cas = is_map_mode;
-        // Smart SSAO gating: skip in Map mode (all 11 bodies!) OR distant high-orbit views
-        // (`altitude_norm > 0.7 && cam_dist > 110m`) where SSAO's 42..125 m fade already outputs 1.0!
+        // Smart SSAO gating: skip when disabled in GraphicsSettings, in Map mode (all 11 bodies!),
+        // OR distant high-orbit views (`altitude_norm > 0.7 && cam_dist > 110m`) where SSAO already outputs 1.0!
         let cam_dist = scene.camera_pos.length();
-        let ssao_strength = if is_map_mode
+        let ssao_strength = if !settings.ssao_enabled
+            || is_map_mode
             || (planet.enabled && planet.altitude_norm > 0.7 && cam_dist > 110.0)
         {
             0.0

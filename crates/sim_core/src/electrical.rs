@@ -504,6 +504,7 @@ mod tests {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             }],
         };
         let mut v = Vessel::from_blueprint(&bp, catalog).expect("build pod vessel");
@@ -631,6 +632,7 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
                     uid: 2,
@@ -641,6 +643,7 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 1,
                     fuel_fill_ratio: 0.5, // Core tank half empty -> has headroom
+                    local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
                     uid: 3,
@@ -651,6 +654,7 @@ mod tests {
                     symmetry_count: 2,
                     stage_index: 2,
                     fuel_fill_ratio: 1.0,
+                    local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
                     uid: 4,
@@ -661,6 +665,7 @@ mod tests {
                     symmetry_count: 2,
                     stage_index: 2,
                     fuel_fill_ratio: 1.0, // Outer radial booster tanks full
+                    local_rotation_deg: [0.0; 3],
                 },
             ],
         };

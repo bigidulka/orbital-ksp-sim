@@ -266,6 +266,36 @@ pub fn draw_part_thumbnail(ui: &mut egui::Ui, def: &PartDef, size: f32, active: 
                         .color(KSP_CYAN),
                     );
                 }
+                PartModule::Fairing {
+                    fairing_radius_m,
+                    fairing_height_m,
+                    ..
+                } => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Fairing: Ø{:.2}m × {:.1}m (Aero Shield)",
+                            fairing_radius_m * 2.0,
+                            fairing_height_m
+                        ))
+                        .monospace()
+                        .small()
+                        .color(KSP_CYAN),
+                    );
+                }
+                PartModule::Science {
+                    experiment_id,
+                    base_value,
+                } => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Science: {} (+{:.0} base)",
+                            experiment_id, base_value
+                        ))
+                        .monospace()
+                        .small()
+                        .color(KSP_GREEN),
+                    );
+                }
             }
         }
     })

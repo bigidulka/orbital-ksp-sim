@@ -249,6 +249,15 @@ pub enum PartModule {
         ablator_kg: f64,
         emissivity: f64,
     },
+    Fairing {
+        fairing_radius_m: f64,
+        fairing_height_m: f64,
+        ejection_impulse_ns: f64,
+    },
+    Science {
+        experiment_id: String,
+        base_value: f64,
+    },
 }
 
 fn default_plume_color() -> [f32; 3] {
@@ -340,6 +349,18 @@ impl PartDef {
             .iter()
             .any(|m| matches!(m, PartModule::Command { .. }))
     }
+
+    pub fn is_fairing(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| matches!(m, PartModule::Fairing { .. }))
+    }
+
+    pub fn is_science(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| matches!(m, PartModule::Science { .. }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +385,9 @@ pub struct PartInstance {
     pub attach_mode: AttachMode,
     /// Offset relative to parent part's center in vessel local coordinates (+Y = up/nose).
     pub local_offset: [f64; 3],
+    /// Local Euler rotation in degrees `[pitch_x, roll_y, yaw_z]` set via VAB WASD/QE rotation.
+    #[serde(default)]
+    pub local_rotation_deg: [f32; 3],
     #[serde(default = "default_symmetry")]
     pub symmetry_count: u8,
     #[serde(default)]
@@ -410,5 +434,60 @@ impl VesselBlueprint {
 
     pub fn max_stage(&self) -> u32 {
         self.parts.iter().map(|p| p.stage_index).max().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn loads_new_fairings_and_science_parts_from_structural_toml() {
+        let structural_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/parts/structural.toml");
+        let text = std::fs::read_to_string(&structural_path).expect("read structural.toml");
+        let parsed: PartsFile = toml::from_str(&text).expect("parse structural.toml");
+
+        let by_id: BTreeMap<&str, &PartDef> =
+            parsed.parts.iter().map(|p| (p.id.as_str(), p)).collect();
+
+        let f125 = by_id.get("fairing_125").expect("fairing_125 present");
+        assert!(f125.is_fairing());
+        assert!(!f125.is_science());
+        assert_eq!(f125.category, PartCategory::Aero);
+
+        let f250 = by_id.get("fairing_250").expect("fairing_250 present");
+        assert!(f250.is_fairing());
+        assert_eq!(f250.category, PartCategory::Aero);
+
+        let thermo = by_id
+            .get("sci_thermometer")
+            .expect("sci_thermometer present");
+        assert!(thermo.is_science());
+        assert!(!thermo.is_fairing());
+        assert_eq!(thermo.category, PartCategory::Utility);
+
+        let spec = by_id
+            .get("sci_spectrometer")
+            .expect("sci_spectrometer present");
+        assert!(spec.is_science());
+        assert_eq!(spec.category, PartCategory::Utility);
+    }
+
+    #[test]
+    fn part_instance_defaults_local_rotation_deg() {
+        let toml_str = r#"
+uid = 1
+part_id = "pod_mk1"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+"#;
+        let inst: PartInstance = toml::from_str(toml_str).expect("deserialize PartInstance");
+        assert_eq!(inst.local_rotation_deg, [0.0, 0.0, 0.0]);
     }
 }

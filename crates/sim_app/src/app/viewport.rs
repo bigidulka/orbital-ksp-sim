@@ -1,10 +1,13 @@
 use super::{AppScene, OrbitalSimApp, VabPickCacheKey};
-use crate::hangar::{compute_subtree_part_poses, project_ray_to_vab_plane};
+use crate::hangar::{
+    compute_subtree_part_transforms, project_ray_to_vab_plane, HangarState,
+};
 use crate::renderer::PlanetRenderParams;
 use crate::scene::{
-    append_vab_floating_ghost_parts, build_flight_planet_params, build_flight_scene_with_fx_into,
-    build_hangar_scene_v2_into, build_map_planet_params_focused,
-    build_map_scene_focused_with_helio_into, map_scale_for_body, VabGhostPreview,
+    append_surface_flags, append_vab_floating_ghost_transforms, build_flight_planet_params,
+    build_flight_scene_with_fx_into, build_hangar_scene_v2_into, build_map_planet_params_focused,
+    build_map_scene_focused_with_helio_into, map_scale_for_body, project_to_screen,
+    VabGhostPreview,
 };
 use eframe::egui;
 use egui::{Rect, Sense, Vec2};
@@ -111,7 +114,9 @@ impl OrbitalSimApp {
                             } else {
                                 Vec::new()
                             };
-                            let single_part_ghost = if self.dragging_subtree.is_none() {
+                            let single_part_ghost = if self.dragging_subtree.is_none()
+                                && self.hangar.held_rotation_deg == [0.0, 0.0, 0.0]
+                            {
                                 self.dragging_part_id.as_ref().and_then(|pid| {
                                     self.current_snap.as_ref().map(|snap| VabGhostPreview {
                                         part_id: pid.to_string(),
@@ -143,42 +148,63 @@ impl OrbitalSimApp {
 
                             // KSP 1 Sandbox VAB: render ALL parked floating semi-transparent ghost assemblies!
                             for parked in &self.hangar.parked_subtrees {
-                                let poses =
-                                    compute_subtree_part_poses(&parked.subtree, parked.world_pos);
+                                let xforms = compute_subtree_part_transforms(
+                                    &parked.subtree,
+                                    parked.world_pos,
+                                    [0.0, 0.0, 0.0],
+                                );
                                 let is_hov = self.hovered_parked_id == Some(parked.id);
-                                append_vab_floating_ghost_parts(
+                                append_vab_floating_ghost_transforms(
                                     &mut geo_guard,
                                     &self.catalog,
-                                    &poses,
+                                    &xforms,
                                     false,
                                     is_hov,
                                 );
                             }
 
-                            // KSP 1 Sandbox VAB: held subtree OR unsnapped catalog part ALWAYS floats
-                            // transparently right under the cursor (green when snapped, red in open air)!
+                            // KSP 1 Sandbox VAB: held subtree OR catalog part rotates live with WASD/QE!
                             if let Some(ref sub) = self.dragging_subtree {
                                 let (root_pos, valid) = if let Some(ref snap) = self.current_snap {
                                     (snap.world_pos, true)
                                 } else {
                                     (self.cursor_plane_pos, false)
                                 };
-                                let poses = compute_subtree_part_poses(sub, root_pos);
-                                append_vab_floating_ghost_parts(
+                                let xforms = compute_subtree_part_transforms(
+                                    sub,
+                                    root_pos,
+                                    self.hangar.held_rotation_deg,
+                                );
+                                append_vab_floating_ghost_transforms(
                                     &mut geo_guard,
                                     &self.catalog,
-                                    &poses,
+                                    &xforms,
                                     valid,
                                     false,
                                 );
                             } else if let Some(ref pid) = self.dragging_part_id {
-                                if self.current_snap.is_none() {
+                                let held_q =
+                                    HangarState::euler_deg_to_quat(self.hangar.held_rotation_deg);
+                                if let Some(ref snap) = self.current_snap {
+                                    if self.hangar.held_rotation_deg != [0.0, 0.0, 0.0] {
+                                        let snapped_part =
+                                            [(pid.clone(), snap.world_pos, held_q, snap.symmetry_count)];
+                                        append_vab_floating_ghost_transforms(
+                                            &mut geo_guard,
+                                            &self.catalog,
+                                            &snapped_part,
+                                            true,
+                                            false,
+                                        );
+                                    }
+                                } else {
                                     let free_part = [(
                                         pid.clone(),
                                         self.cursor_plane_pos,
+                                        held_q,
                                         self.hangar.symmetry_count,
                                     )];
-                                    append_vab_floating_ghost_parts(
+                                    append_vab_floating_ghost_transforms(
                                         &mut geo_guard,
                                         &self.catalog,
                                         &free_part,
@@ -191,7 +217,7 @@ impl OrbitalSimApp {
                         }
                         AppScene::Flight => {
                             if let Some(world) = &self.world {
-                                let dt_fx = if self.flight_paused {
+                                let dt_fx = if self.flight_paused || self.pause_menu_open {
                                     0.0
                                 } else {
                                     self.last_real_dt_s
@@ -205,6 +231,7 @@ impl OrbitalSimApp {
                                     dt_fx,
                                     &mut geo_guard,
                                 );
+                                append_surface_flags(&mut geo_guard, world, &self.career.flags);
                                 build_flight_planet_params(world, self.anim_time_s)
                             } else {
                                 geo_guard.clear();
@@ -234,6 +261,17 @@ impl OrbitalSimApp {
                         }
                     }
                 };
+
+                // 3b. Interactive Click-on-Orbit Maneuver Placement in Map mode!
+                if self.scene == AppScene::Map
+                    && resp.clicked_by(egui::PointerButton::Primary)
+                    && !self.pause_menu_open
+                    && !self.settings_open
+                {
+                    if let Some(click_pos) = resp.interact_pointer_pos() {
+                        self.try_place_maneuver_node_from_map_click(click_pos, rect, map_vp);
+                    }
+                }
 
                 // 4. Schedule OpenGL paint callback reading directly from `Arc<Mutex<SceneGeometry>>`
                 let renderer_arc = self.gl_renderer.clone();
@@ -541,5 +579,63 @@ impl OrbitalSimApp {
                 self.paw_anchor = None;
             }
         }
+    }
+
+    /// Left-clicking within 16 px of the active vessel's orbit line in Map mode places a new
+    /// `ManeuverNode` at the exact orbital time of that clicked point and opens the MNV drawer.
+    fn try_place_maneuver_node_from_map_click(
+        &mut self,
+        click_pos: egui::Pos2,
+        viewport_rect: Rect,
+        map_vp: glam::Mat4,
+    ) {
+        let focus_id = self.effective_map_focus_id();
+        let Some(world) = &mut self.world else { return; };
+        if focus_id != world.body_id
+            || world.vessel.landed
+            || !world.orbit.valid
+            || world.orbit_points.is_empty()
+        {
+            return;
+        }
+        let body = world.body();
+        let (scale_m, _, _, _) = map_scale_for_body(body);
+        let mut best: Option<(f32, f64)> = None;
+        for pt in &world.orbit_points {
+            let p_u = (pt.pos_m / scale_m).as_vec3();
+            if let Some(sp) = project_to_screen(map_vp, p_u, viewport_rect) {
+                let d = sp.distance(click_pos);
+                if d <= 16.0 && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, pt.true_anomaly_rad));
+                }
+            }
+        }
+        let Some((_, nu_target)) = best else { return; };
+
+        let elem = world.orbit;
+        let dt_to_pt = if !elem.is_hyperbolic && elem.period_s.is_finite() && elem.period_s > 1.0 {
+            let e = elem.eccentricity;
+            let ea_now = sim_core::orbit::true_to_eccentric_anomaly(elem.true_anomaly_rad, e);
+            let ea_tgt = sim_core::orbit::true_to_eccentric_anomaly(nu_target, e);
+            let m_now = (ea_now - e * ea_now.sin()).rem_euclid(std::f64::consts::TAU);
+            let m_tgt = (ea_tgt - e * ea_tgt.sin()).rem_euclid(std::f64::consts::TAU);
+            let mut dm = (m_tgt - m_now).rem_euclid(std::f64::consts::TAU);
+            if dm < 1e-4 {
+                dm += std::f64::consts::TAU;
+            }
+            (dm / std::f64::consts::TAU) * elem.period_s
+        } else {
+            let dnu = (nu_target - elem.true_anomaly_rad).rem_euclid(std::f64::consts::TAU);
+            let period_est = (elem.semi_latus_rectum_m.powi(3) / body.mu_m3_s2).sqrt()
+                * std::f64::consts::TAU;
+            ((dnu / std::f64::consts::TAU) * period_est).clamp(30.0, 3600.0)
+        };
+
+        let burn_t = world.mission_time_s + dt_to_pt.max(10.0);
+        world.set_maneuver_node(burn_t, 50.0, 0.0, 0.0);
+        self.interplanetary_plan = None;
+        self.show_maneuver_planner = true;
+        self.toast_message = format!("Maneuver Node placed on orbit (T-{:.0}s)", dt_to_pt);
+        self.audio.trigger(SoundEvent::UiClick);
     }
 }

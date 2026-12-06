@@ -34,6 +34,7 @@ fn tsiolkovsky_vacuum_burn_matches_analytical() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -44,6 +45,7 @@ fn tsiolkovsky_vacuum_burn_matches_analytical() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 3,
@@ -54,6 +56,7 @@ fn tsiolkovsky_vacuum_burn_matches_analytical() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -349,6 +352,7 @@ fn stack_shielding_reduces_drag_under_nosecone() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -359,6 +363,7 @@ fn stack_shielding_reduces_drag_under_nosecone() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 3,
@@ -369,6 +374,7 @@ fn stack_shielding_reduces_drag_under_nosecone() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -384,6 +390,7 @@ fn stack_shielding_reduces_drag_under_nosecone() {
         symmetry_count: 1,
         stage_index: 0,
         fuel_fill_ratio: 1.0,
+        local_rotation_deg: [0.0; 3],
     });
     let faired_bp = VesselBlueprint {
         name: "Faired Nosecone Stack".into(),
@@ -472,6 +479,7 @@ fn engine_spool_up_and_asymmetric_thrust_torque() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -482,6 +490,7 @@ fn engine_spool_up_and_asymmetric_thrust_torque() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 3,
@@ -492,6 +501,7 @@ fn engine_spool_up_and_asymmetric_thrust_torque() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -562,6 +572,7 @@ fn engine_spool_up_and_asymmetric_thrust_torque() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -572,6 +583,7 @@ fn engine_spool_up_and_asymmetric_thrust_torque() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 3,
@@ -582,6 +594,7 @@ fn engine_spool_up_and_asymmetric_thrust_torque() {
                 symmetry_count: sym,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -676,6 +689,7 @@ fn reentry_heatshield_ablation_and_overheat_destruction() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -686,6 +700,7 @@ fn reentry_heatshield_ablation_and_overheat_destruction() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -735,6 +750,7 @@ fn reentry_heatshield_ablation_and_overheat_destruction() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -745,6 +761,7 @@ fn reentry_heatshield_ablation_and_overheat_destruction() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -836,6 +853,7 @@ fn parachute_descent_and_soft_touchdown_vs_hard_impact() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -846,6 +864,7 @@ fn parachute_descent_and_soft_touchdown_vs_hard_impact() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -1075,6 +1094,7 @@ fn landing_legs_toggle_changes_touchdown_envelope() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -1085,6 +1105,7 @@ fn landing_legs_toggle_changes_touchdown_envelope() {
                 symmetry_count: 1,
                 stage_index: 1,
                 fuel_fill_ratio: 0.2,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 3,
@@ -1095,6 +1116,7 @@ fn landing_legs_toggle_changes_touchdown_envelope() {
                 symmetry_count: 4,
                 stage_index: 1,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };
@@ -1202,6 +1224,7 @@ fn ocean_splashdown_sets_splashed_and_tracks_mission_stats() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
             PartInstance {
                 uid: 2,
@@ -1212,6 +1235,7 @@ fn ocean_splashdown_sets_splashed_and_tracks_mission_stats() {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
             },
         ],
     };

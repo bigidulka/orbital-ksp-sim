@@ -386,3 +386,143 @@ lift_coeff = 0.22
 drag_coeff = 0.09
 control_authority = 0.0
 
+[[parts]]
+id = "fairing_125"
+name = "AE-125 Payload Fairing Base"
+category = "Aero"
+description = "1.25m deployable aerodynamic payload fairing base protecting upper-stage satellites during ascent."
+dry_mass_kg = 140.0
+drag_cd = 0.10
+cross_section_m2 = 1.23
+max_temp_k = 2400.0
+color_rgb = [0.90, 0.91, 0.94]
+accent_rgb = [0.18, 0.42, 0.68]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 0.45
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.225, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.225, 0.0]
+
+[[parts.modules]]
+type = "Fairing"
+fairing_radius_m = 0.78
+fairing_height_m = 3.2
+ejection_impulse_ns = 1200.0
+
+[[parts]]
+id = "fairing_250"
+name = "AE-250 Heavy Payload Fairing"
+category = "Aero"
+description = "2.5m heavy deployable payload fairing base shielding large orbital payloads through Max-Q."
+dry_mass_kg = 380.0
+drag_cd = 0.11
+cross_section_m2 = 4.91
+max_temp_k = 2500.0
+color_rgb = [0.90, 0.91, 0.94]
+accent_rgb = [0.16, 0.36, 0.62]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 0.60
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.30, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.30, 0.0]
+
+[[parts.modules]]
+type = "Fairing"
+fairing_radius_m = 1.48
+fairing_height_m = 5.4
+ejection_impulse_ns = 2800.0
+
+[[parts]]
+id = "sci_thermometer"
+name = "2HOT Thermal & Baro Sensor"
+category = "Utility"
+description = "Compact temperature and barometric pressure instrument for atmospheric and surface telemetry."
+dry_mass_kg = 18.0
+drag_cd = 0.12
+cross_section_m2 = 0.08
+max_temp_k = 2100.0
+color_rgb = [0.78, 0.82, 0.86]
+accent_rgb = [0.22, 0.68, 0.76]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.14
+radius_bottom = 0.14
+height = 0.28
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.0, 0.0, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.14, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "thermo_baro"
+base_value = 12.0
+
+[[parts]]
+id = "sci_spectrometer"
+name = "OS-9 Orbital & Surface Spectrometer"
+category = "Utility"
+description = "Multi-band optical and mass spectrometer for orbital scans and planetary surface analysis."
+dry_mass_kg = 65.0
+drag_cd = 0.15
+cross_section_m2 = 0.28
+max_temp_k = 2100.0
+color_rgb = [0.26, 0.30, 0.36]
+accent_rgb = [0.30, 0.72, 0.88]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.28
+radius_bottom = 0.28
+height = 0.42
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.21, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.21, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.0, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "spectrometer"
+base_value = 28.0
+
+

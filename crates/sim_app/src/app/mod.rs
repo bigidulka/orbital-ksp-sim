@@ -1,7 +1,9 @@
+mod career_ui;
 mod flight_drawers;
 mod flight_hud;
 mod flight_modals;
 mod input;
+mod pause_settings;
 mod startup;
 mod top_bar;
 mod vab_ui;
@@ -9,14 +11,14 @@ mod viewport;
 
 use crate::fx_solver::StatefulFxSolver;
 use crate::hangar::{DetachedSubtree, HangarState, SnapTarget};
-use crate::renderer::GlSceneRenderer;
+use crate::renderer::{GlSceneRenderer, GraphicsSettings};
 use crate::scene::{map_scale_for_body, OrbitCamera, SceneGeometry};
 use eframe::egui;
 use egui::{Color32, Pos2, Rect};
 use sim_audio::{AudioEngine, AudioTelemetry, SoundEvent};
 use sim_core::{
-    analyze_staging, AscentPhase, FlightEventKind, OrbitPoint, SimWorld, StageDeltaV,
-    VesselDeltaVSummary,
+    analyze_staging, AscentPhase, CareerMode, CareerState, FlightEventKind,
+    InterplanetaryTransferPlan, OrbitPoint, SimWorld, StageDeltaV, VesselDeltaVSummary,
 };
 use sim_data::GameCatalog;
 use std::collections::{BTreeSet, HashMap};
@@ -105,6 +107,16 @@ pub(super) struct MapBgOrbitCache {
 
 pub struct OrbitalSimApp {
     pub(super) catalog: Arc<GameCatalog>,
+    pub(super) data_dir: PathBuf,
+    pub(super) career: CareerState,
+    career_tab: career_ui::CareerTab,
+    pub(super) show_career_drawer: bool,
+    pub(super) show_subassemblies: bool,
+    pub(super) subassembly_name_input: String,
+    pub(super) pause_menu_open: bool,
+    pub(super) settings_open: bool,
+    pub(super) ui_settings: pause_settings::UiSettingsState,
+    pub(super) interplanetary_plan: Option<InterplanetaryTransferPlan>,
     pub(super) scene: AppScene,
     pub(super) hangar: HangarState,
     pub(super) world: Option<SimWorld>,
@@ -190,9 +202,23 @@ impl OrbitalSimApp {
         let hangar = HangarState::new(&catalog);
         let ordered_solar_bodies = build_solar_system_order(&catalog);
         let audio = AudioEngine::try_start();
+        let career = CareerState::load_or_default(&data_dir.join("saves").join("career.toml"));
+        let mut ui_settings = pause_settings::UiSettingsState::default();
+        ui_settings.career_mode = career.mode == CareerMode::Career;
+        let quicksave_path = sim_core::WorldSnapshot::quicksave_path(&data_dir);
 
         let mut app = Self {
             catalog,
+            data_dir,
+            career,
+            career_tab: career_ui::CareerTab::Science,
+            show_career_drawer: false,
+            show_subassemblies: false,
+            subassembly_name_input: "Booster Stage".into(),
+            pause_menu_open: false,
+            settings_open: false,
+            ui_settings,
+            interplanetary_plan: None,
             scene: AppScene::Hangar,
             hangar,
             world: None,
@@ -236,7 +262,7 @@ impl OrbitalSimApp {
             mission_summary_open: false,
             mission_summary_dismissed: false,
             was_airborne: false,
-            quicksave_path: sim_core::WorldSnapshot::quicksave_path(&data_dir),
+            quicksave_path,
             audio,
             audio_volume: 0.65,
             audio_muted: false,
@@ -356,6 +382,8 @@ impl OrbitalSimApp {
                 self.map_focus_body_id = None;
                 self.map_bg_orbit_cache = MapBgOrbitCache::default();
                 self.flight_paused = false;
+                self.pause_menu_open = false;
+                self.interplanetary_plan = None;
                 self.prev_active_engines = 0;
                 self.prev_orbit_achieved = false;
                 self.prev_stage_count = world.vessel.parts.len();
@@ -530,11 +558,91 @@ impl OrbitalSimApp {
             mach: world.aero_state.mach as f32,
             heat_norm,
             rcs_active,
-            paused: self.flight_paused,
+            paused: self.flight_paused || self.pause_menu_open,
             in_hangar: false,
             master_volume: self.audio_volume,
             muted: self.audio_muted,
         });
+    }
+
+    pub(super) fn trigger_quicksave(&mut self) {
+        if let Some(world) = &mut self.world {
+            match world.quicksave_to_path(&self.quicksave_path) {
+                Ok(()) => {
+                    world.record_event(FlightEventKind::Stage, format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s));
+                    self.toast_message = "Quicksaved [F5]".into();
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+                Err(e) => { self.toast_message = format!("Quicksave failed: {e}"); self.audio.trigger(SoundEvent::WarningBeep); }
+            }
+        }
+    }
+
+    pub(super) fn trigger_quickload(&mut self) {
+        match SimWorld::quickload_from_path(self.catalog.clone(), &self.quicksave_path) {
+            Ok(restored) => {
+                self.map_cam = OrbitCamera::map_default(restored.body().radius_m);
+                self.map_focus_body_id = None;
+                self.map_bg_orbit_cache = MapBgOrbitCache::default();
+                self.interplanetary_plan = None;
+                self.last_event_seq = restored.event_seq;
+                self.was_airborne = !restored.vessel.landed;
+                self.mission_summary_open = false;
+                self.mission_summary_dismissed = false;
+                self.world = Some(restored);
+                self.refresh_flight_dv_cache();
+                self.toast_message = "Quickloaded [F9]".into();
+                self.audio.trigger(SoundEvent::UiClick);
+            }
+            Err(e) => { self.toast_message = format!("Quickload failed: {e}"); self.audio.trigger(SoundEvent::WarningBeep); }
+        }
+    }
+
+    pub(super) fn apply_ui_settings(&mut self) {
+        if let Ok(guard) = self.gl_renderer.lock() {
+            if let Some(r) = guard.as_ref() {
+                r.set_graphics_settings(GraphicsSettings {
+                    msaa_samples: self.ui_settings.msaa_samples,
+                    shadows_enabled: self.ui_settings.shadows_enabled,
+                    ssao_enabled: self.ui_settings.ssao_enabled,
+                    bloom_scale: self.ui_settings.bloom_scale,
+                });
+            }
+        }
+        self.audio_volume = self.ui_settings.audio_volume;
+        self.audio_muted = self.ui_settings.audio_muted;
+        let new_mode = if self.ui_settings.career_mode { CareerMode::Career } else { CareerMode::Sandbox };
+        if self.career.mode != new_mode {
+            self.career.mode = new_mode;
+            self.save_career();
+        }
+    }
+
+    fn draw_pause_and_settings_modals(&mut self, ctx: &egui::Context) {
+        if self.pause_menu_open && !self.settings_open {
+            let vname = self.world.as_ref().map(|w| w.vessel.name.clone()).unwrap_or_else(|| self.hangar.blueprint.name.clone());
+            match pause_settings::draw_pause_menu_modal(ctx, &vname, self.scene == AppScene::Map) {
+                pause_settings::PauseAction::None => {}
+                pause_settings::PauseAction::Resume => { self.pause_menu_open = false; self.audio.trigger(SoundEvent::UiClick); }
+                pause_settings::PauseAction::Quicksave => { self.trigger_quicksave(); self.pause_menu_open = false; }
+                pause_settings::PauseAction::Quickload => { self.trigger_quickload(); self.pause_menu_open = false; }
+                pause_settings::PauseAction::RevertToPad => { self.pause_menu_open = false; self.launch_current_vessel(); }
+                pause_settings::PauseAction::RevertToVab => { self.pause_menu_open = false; self.scene = AppScene::Hangar; self.audio.trigger(SoundEvent::UiClick); }
+                pause_settings::PauseAction::OpenSettings => {
+                    self.ui_settings.audio_volume = self.audio_volume;
+                    self.ui_settings.audio_muted = self.audio_muted;
+                    self.ui_settings.career_mode = self.career.mode == CareerMode::Career;
+                    self.settings_open = true;
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+                pause_settings::PauseAction::QuitApp => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        if self.settings_open {
+            let (changed, close_req) = pause_settings::draw_settings_modal(ctx, &mut self.ui_settings);
+            if changed { self.apply_ui_settings(); }
+            if close_req { self.settings_open = false; self.audio.trigger(SoundEvent::UiClick); }
+        }
     }
 }
 
@@ -545,39 +653,39 @@ impl eframe::App for OrbitalSimApp {
         self.last_frame_instant = now;
         self.last_real_dt_s = real_dt as f32;
         self.anim_time_s += real_dt as f32;
-        let inst_fps = (1.0 / real_dt) as f32;
-        self.fps_smooth = self.fps_smooth * 0.92 + inst_fps * 0.08;
+        self.fps_smooth = self.fps_smooth * 0.92 + (1.0 / real_dt) as f32 * 0.08;
 
-        // 1. Keyboard controls
         self.handle_keyboard(ctx, real_dt);
 
-        // 2. Step physics simulation when in Flight or Map view (unless paused)
-        if matches!(self.scene, AppScene::Flight | AppScene::Map) && !self.flight_paused {
-            if let Some(world) = &mut self.world {
+        if matches!(self.scene, AppScene::Flight | AppScene::Map) && !self.flight_paused && !self.pause_menu_open {
+            let completed = if let Some(world) = &mut self.world {
                 let t0 = Instant::now();
                 world.step_frame(real_dt);
                 world.last_step_us = t0.elapsed().as_secs_f64() * 1e6;
+                let alt_m = world.vessel.pos.length() - world.body().radius_m;
+                self.career.evaluate_contracts(
+                    &world.body_id, alt_m, world.orbit.periapsis_alt_m,
+                    world.orbit.valid, world.orbit.is_hyperbolic, world.vessel.landed, world.vessel.destroyed,
+                )
+            } else { Vec::new() };
+            if !completed.is_empty() {
+                self.toast_message = format!("Contract Completed: {}", completed.join(", "));
+                self.audio.trigger(SoundEvent::OrbitAchieved);
+                self.save_career();
             }
         }
 
-        // 3. Push live physical telemetry & edge-detected events to procedural RocketSynth
         self.sync_audio();
-
-        // 4. Compact KSP 1 top bar & VAB left palette
         self.draw_top_bar(ctx);
-        if self.scene == AppScene::Hangar {
-            self.draw_vab_left_palette(ctx);
-        }
-
-        // 5. Central 3D OpenGL viewport (reuses `self.reusable_geo` with zero per-frame Vec realloc!)
+        if self.scene == AppScene::Hangar { self.draw_vab_left_palette(ctx); }
         let (viewport_rect, map_vp): (Rect, glam::Mat4) = self.paint_3d_viewport(ctx);
-
-        // 6. Floating scene overlays on top of the 3D viewport
         if self.scene == AppScene::Hangar {
             self.draw_vab_overlays(ctx, viewport_rect);
         } else {
             self.draw_flight_hud(ctx, viewport_rect, map_vp);
         }
+        if self.show_career_drawer { self.draw_career_window(ctx); }
+        self.draw_pause_and_settings_modals(ctx);
 
         ctx.request_repaint();
     }
@@ -666,19 +774,9 @@ pub(super) fn build_display_stages(
 
 fn empty_stage_dv(stage_index: u32) -> StageDeltaV {
     StageDeltaV {
-        stage_index,
-        wet_mass_kg: 0.0,
-        dry_mass_kg: 0.0,
-        propellant_kg: 0.0,
-        thrust_sl_n: 0.0,
-        thrust_vac_n: 0.0,
-        isp_sl_s: 0.0,
-        isp_vac_s: 0.0,
-        twr_sl: 0.0,
-        twr_vac: 0.0,
-        dv_sl_m_s: 0.0,
-        dv_vac_m_s: 0.0,
-        burn_time_s: 0.0,
+        stage_index, wet_mass_kg: 0.0, dry_mass_kg: 0.0, propellant_kg: 0.0,
+        thrust_sl_n: 0.0, thrust_vac_n: 0.0, isp_sl_s: 0.0, isp_vac_s: 0.0,
+        twr_sl: 0.0, twr_vac: 0.0, dv_sl_m_s: 0.0, dv_vac_m_s: 0.0, burn_time_s: 0.0,
     }
 }
 

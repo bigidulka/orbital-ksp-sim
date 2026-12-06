@@ -1,9 +1,8 @@
-use super::{AppScene, MapBgOrbitCache, OrbitalSimApp};
-use crate::scene::OrbitCamera;
+use super::{AppScene, OrbitalSimApp};
 use eframe::egui;
 use glam::DVec3;
 use sim_audio::SoundEvent;
-use sim_core::{FlightEventKind, SasMode, SimWorld};
+use sim_core::{SasMode, SimWorld, WarpMode};
 
 impl OrbitalSimApp {
     /// Global keyboard input dispatcher for VAB, Flight, and 11-body Map focus cycling.
@@ -31,6 +30,9 @@ impl OrbitalSimApp {
             return;
         }
 
+        let holding_vab_part = self.scene == AppScene::Hangar
+            && (self.dragging_part_id.is_some() || self.dragging_subtree.is_some());
+
         let (
             reload_pressed,
             undo_pressed,
@@ -42,14 +44,17 @@ impl OrbitalSimApp {
             x_pressed,
             c_pressed,
             shift_held,
+            alt_held,
             toggle_helper,
             toggle_telem,
             toggle_pause,
+            vab_rot_keys,
         ) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
             (
-                !ctrl && i.key_pressed(egui::Key::R),
+                !ctrl && !alt && !holding_vab_part && i.key_pressed(egui::Key::R),
                 ctrl && !shift && i.key_pressed(egui::Key::Z),
                 ctrl && (i.key_pressed(egui::Key::Y) || (shift && i.key_pressed(egui::Key::Z))),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
@@ -59,9 +64,19 @@ impl OrbitalSimApp {
                 !ctrl && i.key_pressed(egui::Key::X),
                 !ctrl && i.key_pressed(egui::Key::C),
                 shift,
+                alt,
                 !ctrl && i.key_pressed(egui::Key::H),
                 !ctrl && i.key_pressed(egui::Key::I),
                 !ctrl && i.key_pressed(egui::Key::P),
+                (
+                    !ctrl && i.key_pressed(egui::Key::W),
+                    !ctrl && i.key_pressed(egui::Key::S),
+                    !ctrl && i.key_pressed(egui::Key::Q),
+                    !ctrl && i.key_pressed(egui::Key::E),
+                    !ctrl && i.key_pressed(egui::Key::A),
+                    !ctrl && i.key_pressed(egui::Key::D),
+                    !ctrl && (i.key_pressed(egui::Key::Space) || (holding_vab_part && i.key_pressed(egui::Key::R))),
+                ),
             )
         });
 
@@ -70,15 +85,36 @@ impl OrbitalSimApp {
         }
 
         if self.scene == AppScene::Hangar {
+            if esc_pressed && self.settings_open {
+                self.settings_open = false;
+                self.audio.trigger(SoundEvent::UiClick);
+                return;
+            }
             self.handle_vab_keyboard(
                 esc_pressed,
                 x_pressed,
                 c_pressed,
                 shift_held,
+                alt_held,
                 undo_pressed,
                 redo_pressed,
                 del_pressed,
+                vab_rot_keys,
             );
+            return;
+        }
+
+        // Fix #1: Esc opens/closes Pause Menu (or closes Settings first) instead of kicking to VAB!
+        if esc_pressed {
+            if self.settings_open {
+                self.settings_open = false;
+            } else {
+                self.pause_menu_open = !self.pause_menu_open;
+            }
+            self.audio.trigger(SoundEvent::UiClick);
+            return;
+        }
+        if self.pause_menu_open || self.settings_open {
             return;
         }
 
@@ -115,44 +151,10 @@ impl OrbitalSimApp {
             )
         });
         if f5_pressed {
-            if let Some(world) = &mut self.world {
-                match world.quicksave_to_path(&self.quicksave_path) {
-                    Ok(()) => {
-                        world.record_event(
-                            FlightEventKind::Stage,
-                            format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s),
-                        );
-                        self.toast_message = "Quicksaved [F5]".into();
-                        self.audio.trigger(SoundEvent::UiClick);
-                    }
-                    Err(e) => {
-                        self.toast_message = format!("Quicksave failed: {e}");
-                        self.audio.trigger(SoundEvent::WarningBeep);
-                    }
-                }
-            }
+            self.trigger_quicksave();
         }
         if f9_pressed {
-            match SimWorld::quickload_from_path(self.catalog.clone(), &self.quicksave_path) {
-                Ok(restored) => {
-                    let body_r = restored.body().radius_m;
-                    self.map_cam = OrbitCamera::map_default(body_r);
-                    self.map_focus_body_id = None;
-                    self.map_bg_orbit_cache = MapBgOrbitCache::default();
-                    self.last_event_seq = restored.event_seq;
-                    self.was_airborne = !restored.vessel.landed;
-                    self.mission_summary_open = false;
-                    self.mission_summary_dismissed = false;
-                    self.world = Some(restored);
-                    self.refresh_flight_dv_cache();
-                    self.toast_message = "Quickloaded [F9]".into();
-                    self.audio.trigger(SoundEvent::UiClick);
-                }
-                Err(e) => {
-                    self.toast_message = format!("Quickload failed: {e}");
-                    self.audio.trigger(SoundEvent::WarningBeep);
-                }
-            }
+            self.trigger_quickload();
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::M)) {
@@ -163,17 +165,41 @@ impl OrbitalSimApp {
             };
             self.audio.trigger(SoundEvent::UiClick);
         }
-        if esc_pressed {
-            self.scene = AppScene::Hangar;
-            self.audio.trigger(SoundEvent::UiClick);
-            return;
-        }
 
         let mut staged_now = false;
         let mut ui_clicked = false;
         let mut new_toast: Option<String> = None;
         if let Some(world) = &mut self.world {
             ctx.input(|i| {
+                // Fix #2: Auto-drop OnRails / Warp-To to 1× whenever player touches flight controls!
+                let flight_ctrl_touched = i.key_down(egui::Key::W)
+                    || i.key_down(egui::Key::A)
+                    || i.key_down(egui::Key::S)
+                    || i.key_down(egui::Key::D)
+                    || i.key_down(egui::Key::Q)
+                    || i.key_down(egui::Key::E)
+                    || i.key_pressed(egui::Key::Space)
+                    || i.key_pressed(egui::Key::Z)
+                    || i.key_pressed(egui::Key::X)
+                    || i.modifiers.shift
+                    || i.modifiers.ctrl
+                    || i.key_pressed(egui::Key::T)
+                    || (!i.modifiers.alt
+                        && (i.key_pressed(egui::Key::Num1)
+                            || i.key_pressed(egui::Key::Num2)
+                            || i.key_pressed(egui::Key::Num3)
+                            || i.key_pressed(egui::Key::Num4)
+                            || i.key_pressed(egui::Key::Num5)
+                            || i.key_pressed(egui::Key::Num6)));
+                if flight_ctrl_touched
+                    && (world.effective_warp_mode() == WarpMode::OnRails
+                        || world.warp_target_met_s.is_some())
+                {
+                    world.reset_warp();
+                    new_toast = Some("Warp -> 1× (ручное управление)".into());
+                    ui_clicked = true;
+                }
+
                 if i.modifiers.shift {
                     world.vessel.throttle = (world.vessel.throttle + 0.65 * dt).clamp(0.0, 1.0);
                 }

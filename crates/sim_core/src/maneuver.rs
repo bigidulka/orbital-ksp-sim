@@ -634,6 +634,233 @@ pub fn create_lunar_transfer_node(
     })
 }
 
+/// Complete heliocentric Hohmann interplanetary transfer plan from a parking orbit
+/// around `origin_body` to `target_planet` (both orbiting `star_body`).
+#[derive(Debug, Clone)]
+pub struct InterplanetaryTransferPlan {
+    pub origin_body_id: String,
+    pub target_body_id: String,
+    pub target_body_name: String,
+    pub current_phase_deg: f64,
+    pub ideal_phase_deg: f64,
+    pub wait_to_window_s: f64,
+    pub transfer_tof_s: f64,
+    pub ejection_dv_m_s: f64,
+    pub capture_dv_est_m_s: f64,
+    pub v_infinity_m_s: f64,
+    pub ejection_angle_deg: f64,
+    pub node: ManeuverNode,
+}
+
+/// Wrap an angle in radians into `(-PI, PI]`.
+fn wrap_angle_signed_rad(angle_rad: f64) -> f64 {
+    let mut a = (angle_rad + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+        - std::f64::consts::PI;
+    if a <= -std::f64::consts::PI {
+        a += std::f64::consts::TAU;
+    }
+    a
+}
+
+/// Plan an analytical patched-conics interplanetary Hohmann transfer from the vessel's
+/// current parking orbit around `origin_body` to `target_planet` around `star_body`.
+///
+/// Supports both outer transfers (`r2 > r1`, e.g. Terran -> Ares / Jovian, departing along
+/// `+v_origin`) and inner transfers (`r2 < r1`, e.g. Terran -> Cythera / Pyros, departing
+/// along `-v_origin`).
+pub fn plan_interplanetary_transfer(
+    vessel_pos: DVec3,
+    vessel_vel: DVec3,
+    mission_time_s: f64,
+    origin_body: &BodyDef,
+    target_planet: &BodyDef,
+    star_body: &BodyDef,
+    node_id: u64,
+) -> Option<InterplanetaryTransferPlan> {
+    if !vessel_pos.is_finite()
+        || !vessel_vel.is_finite()
+        || !mission_time_s.is_finite()
+        || origin_body.id == target_planet.id
+        || star_body.mu_m3_s2 <= 0.0
+        || origin_body.mu_m3_s2 <= 0.0
+        || target_planet.mu_m3_s2 <= 0.0
+    {
+        return None;
+    }
+
+    let origin_orbit = origin_body.orbit.as_ref()?;
+    let target_orbit = target_planet.orbit.as_ref()?;
+    let r1 = origin_orbit.semi_major_axis_m;
+    let r2 = target_orbit.semi_major_axis_m;
+    if r1 <= 0.0 || r2 <= 0.0 || (r2 - r1).abs() < 1e-3 * r1.max(r2) {
+        return None;
+    }
+
+    let park_orbit = KeplerianElements::from_state(
+        vessel_pos,
+        vessel_vel,
+        origin_body.mu_m3_s2,
+        origin_body.radius_m,
+    );
+    if !park_orbit.valid
+        || park_orbit.is_hyperbolic
+        || !park_orbit.period_s.is_finite()
+        || park_orbit.period_s <= 0.0
+        || park_orbit.semi_major_axis_m <= 0.0
+    {
+        return None;
+    }
+
+    let mu_star = star_body.mu_m3_s2;
+    let mu_origin = origin_body.mu_m3_s2;
+    let mu_target = target_planet.mu_m3_s2;
+
+    // 1. Heliocentric Hohmann transfer geometry around `star_body`.
+    let a_transfer = 0.5 * (r1 + r2);
+    let transfer_tof_s = std::f64::consts::PI * (a_transfer.powi(3) / mu_star).sqrt();
+
+    let n1 = (mu_star / r1.powi(3)).sqrt();
+    let n2 = (mu_star / r2.powi(3)).sqrt();
+    let ideal_phase_rad = wrap_angle_signed_rad(std::f64::consts::PI - n2 * transfer_tof_s);
+
+    // 2. Current heliocentric phase angle: target longitude minus origin longitude
+    //    in the prograde XZ plane (+X -> -Z, so lon = atan2(-z, x)).
+    let (origin_pos_now, _) = body_orbit_state_at(origin_orbit, mu_star, mission_time_s);
+    let (target_pos_now, _) = body_orbit_state_at(target_orbit, mu_star, mission_time_s);
+    let lon_origin = (-origin_pos_now.z).atan2(origin_pos_now.x);
+    let lon_target = (-target_pos_now.z).atan2(target_pos_now.x);
+    let current_phase_rad = wrap_angle_signed_rad(lon_target - lon_origin);
+
+    // 3. Synodic wait time until `phase(t) = phase_now + (n2 - n1) * wait == ideal_phase (mod 2pi)`.
+    let rel_rate = n2 - n1;
+    let wait_to_window_s = if rel_rate.abs() > 1e-15 {
+        let delta_phase = if rel_rate < 0.0 {
+            // Outer planet (n2 < n1): phase decreases over time.
+            (current_phase_rad - ideal_phase_rad).rem_euclid(std::f64::consts::TAU)
+        } else {
+            // Inner planet (n2 > n1): phase increases over time.
+            (ideal_phase_rad - current_phase_rad).rem_euclid(std::f64::consts::TAU)
+        };
+        delta_phase / rel_rate.abs()
+    } else {
+        0.0
+    };
+
+    // 4. Hyperbolic excess speed v_infinity at departure and arrival.
+    let v_origin_circ = (mu_star / r1).sqrt();
+    let v_transfer_dep = (mu_star * (2.0 / r1 - 1.0 / a_transfer)).sqrt();
+    let v_infinity_m_s = (v_transfer_dep - v_origin_circ).abs();
+
+    let v_target_circ = (mu_star / r2).sqrt();
+    let v_transfer_arr = (mu_star * (2.0 / r2 - 1.0 / a_transfer)).sqrt();
+    let v_inf_arr = (v_transfer_arr - v_target_circ).abs();
+
+    // 5. Exact vis-viva ejection burn from parking orbit radius r_p.
+    let r_p = park_orbit.semi_major_axis_m;
+    let v_park = (mu_origin / r_p).sqrt();
+    let v_ej = (v_infinity_m_s * v_infinity_m_s + 2.0 * mu_origin / r_p).sqrt();
+    let ejection_dv_m_s = (v_ej - v_park).max(0.0);
+
+    // 6. Estimated circularization capture burn at target low orbit (1.2 * R_target).
+    let r_cap = (1.2 * target_planet.radius_m).max(1.0);
+    let v_cap_circ = (mu_target / r_cap).sqrt();
+    let v_cap_hyp = (v_inf_arr * v_inf_arr + 2.0 * mu_target / r_cap).sqrt();
+    let capture_dv_est_m_s = (v_cap_hyp - v_cap_circ).max(0.0);
+
+    // 7. Exact hyperbolic turning angle and departure asymptote alignment.
+    //    e_hyp = 1 + r_p * v_inf^2 / mu_origin
+    //    theta_ej = acos(-1 / e_hyp) is the angle from periapsis (burn radial r_burn)
+    //    to the outgoing asymptote (+v_origin for outer, -v_origin for inner).
+    let e_hyp = 1.0 + (r_p * v_infinity_m_s * v_infinity_m_s) / mu_origin;
+    let theta_ej_rad = (-1.0 / e_hyp).clamp(-1.0, 1.0).acos();
+    let ejection_angle_deg = theta_ej_rad.to_degrees();
+
+    let window_time_s = mission_time_s + wait_to_window_s;
+    let (_, origin_vel_win) = body_orbit_state_at(origin_orbit, mu_star, window_time_s);
+    let origin_vel_dir = if origin_vel_win.length_squared() > 1e-12 {
+        origin_vel_win.normalize()
+    } else {
+        DVec3::NEG_Z
+    };
+    let asymptote_dir = if r2 > r1 {
+        origin_vel_dir
+    } else {
+        -origin_vel_dir
+    };
+
+    // Project target asymptote into the vessel's orbital plane so the burn aligns the
+    // hyperbolic exit velocity vector with `asymptote_dir`.
+    let h_hat = park_orbit.h_hat;
+    let asym_in_plane = asymptote_dir - h_hat * asymptote_dir.dot(h_hat);
+    let asym_hat = if asym_in_plane.length_squared() > 1e-12 {
+        asym_in_plane.normalize()
+    } else {
+        park_orbit.p_hat
+    };
+
+    // Outgoing asymptote is rotated +theta_ej_rad ahead of the burn radial direction around h_hat,
+    // so the desired burn radial direction is rotated -theta_ej_rad from asym_hat around h_hat.
+    let desired_r_hat = (glam::DQuat::from_axis_angle(h_hat, -theta_ej_rad) * asym_hat).normalize();
+
+    // Compute the exact burn epoch near `window_time_s` (and always >= mission_time_s)
+    // where the vessel's orbital phase reaches `desired_r_hat`.
+    let vessel_prop = FastTwoBodyPropagator::new(vessel_pos, vessel_vel, mu_origin, &park_orbit);
+    let dt_to_window = (window_time_s - mission_time_s).max(0.0);
+    let (v_pos_win, _) = vessel_prop.state_at(dt_to_window);
+    let r_hat_win = if v_pos_win.length_squared() > 1e-12 {
+        v_pos_win.normalize()
+    } else {
+        park_orbit.p_hat
+    };
+
+    let cos_d = r_hat_win.dot(desired_r_hat).clamp(-1.0, 1.0);
+    let sin_d = h_hat.dot(r_hat_win.cross(desired_r_hat));
+    let phase_advance_rad = sin_d.atan2(cos_d).rem_euclid(std::f64::consts::TAU);
+
+    let mut burn_time_s =
+        window_time_s + (phase_advance_rad / std::f64::consts::TAU) * park_orbit.period_s;
+
+    // Fine 1-orbit polish using exact propagated position (handles mild parking eccentricity).
+    let base_dt = (burn_time_s - mission_time_s).max(0.0);
+    let search_half = 0.25 * park_orbit.period_s;
+    let lo = (base_dt - search_half).max(0.0);
+    let hi = base_dt + search_half;
+    let best_dt = refine_minimum_golden(lo, hi, 24, |dt| {
+        let (p, _) = vessel_prop.state_at(dt);
+        let rh = if p.length_squared() > 1e-12 {
+            p.normalize()
+        } else {
+            return f64::INFINITY;
+        };
+        1.0 - rh.dot(desired_r_hat)
+    });
+    burn_time_s = mission_time_s + best_dt;
+
+    let node = ManeuverNode {
+        id: node_id,
+        body_id: origin_body.id.clone(),
+        burn_time_s,
+        dv_prograde_m_s: ejection_dv_m_s,
+        dv_normal_m_s: 0.0,
+        dv_radial_m_s: 0.0,
+    };
+
+    Some(InterplanetaryTransferPlan {
+        origin_body_id: origin_body.id.clone(),
+        target_body_id: target_planet.id.clone(),
+        target_body_name: target_planet.name.clone(),
+        current_phase_deg: current_phase_rad.to_degrees(),
+        ideal_phase_deg: ideal_phase_rad.to_degrees(),
+        wait_to_window_s,
+        transfer_tof_s,
+        ejection_dv_m_s,
+        capture_dv_est_m_s,
+        v_infinity_m_s,
+        ejection_angle_deg,
+        node,
+    })
+}
+
 /// Fast reusable analytical propagator for an orbit evaluated at many timestamps.
 /// Uses exact perifocal Kepler solution for elliptic orbits (matching `KeplerianElements::propagate_two_body`)
 /// and falls back to `KeplerianElements::propagate_two_body` (RK4) for hyperbolic/degenerate trajectories.
@@ -1121,6 +1348,130 @@ mod tests {
         assert!(
             (fallback_tb - expected_fallback).abs() < 1e-9,
             "Zero-Isp fallback mismatch: got {fallback_tb}, expected {expected_fallback}"
+        );
+    }
+
+    #[test]
+    fn interplanetary_transfer_plan_terran_to_ares_and_cythera_matches_vis_viva() {
+        let catalog = load_test_catalog();
+        let sol = catalog.body("sol").expect("sol");
+        let terran = catalog.body("terran").expect("terran");
+        let ares = catalog.body("ares").expect("ares");
+        let cythera = catalog.body("cythera").expect("cythera");
+
+        // 100 km circular equatorial parking orbit around Terran.
+        let r_p = terran.radius_m + 100_000.0;
+        let v_park = (terran.mu_m3_s2 / r_p).sqrt();
+        let vessel_pos = DVec3::new(r_p, 0.0, 0.0);
+        let vessel_vel = DVec3::new(0.0, 0.0, -v_park);
+        let t0 = 1_200.0;
+
+        // 1. Outer transfer: Terran -> Ares.
+        let plan_ares = plan_interplanetary_transfer(
+            vessel_pos, vessel_vel, t0, terran, ares, sol, 101,
+        )
+        .expect("Terran -> Ares transfer plan");
+
+        assert_eq!(plan_ares.origin_body_id, "terran");
+        assert_eq!(plan_ares.target_body_id, "ares");
+        assert_eq!(plan_ares.target_body_name, "Ares");
+        assert!(plan_ares.current_phase_deg > -180.0 && plan_ares.current_phase_deg <= 180.0);
+        assert!(plan_ares.ideal_phase_deg > -180.0 && plan_ares.ideal_phase_deg <= 180.0);
+        assert!(plan_ares.wait_to_window_s >= 0.0 && plan_ares.wait_to_window_s.is_finite());
+
+        // Exact analytical vis-viva verification for Terran -> Ares.
+        let r1 = terran.orbit.as_ref().unwrap().semi_major_axis_m;
+        let r2_ares = ares.orbit.as_ref().unwrap().semi_major_axis_m;
+        let a_t_ares = 0.5 * (r1 + r2_ares);
+        let expected_tof_ares = std::f64::consts::PI * (a_t_ares.powi(3) / sol.mu_m3_s2).sqrt();
+        let expected_vinf_ares =
+            ((sol.mu_m3_s2 * (2.0 / r1 - 1.0 / a_t_ares)).sqrt() - (sol.mu_m3_s2 / r1).sqrt()).abs();
+        let expected_dv_ares =
+            (expected_vinf_ares.powi(2) + 2.0 * terran.mu_m3_s2 / r_p).sqrt() - v_park;
+
+        assert!((plan_ares.transfer_tof_s - expected_tof_ares).abs() < 1e-3);
+        assert!((plan_ares.v_infinity_m_s - expected_vinf_ares).abs() < 1e-6);
+        assert!((plan_ares.ejection_dv_m_s - expected_dv_ares).abs() < 1e-6);
+        assert!((plan_ares.node.dv_prograde_m_s - expected_dv_ares).abs() < 1e-6);
+        assert!(plan_ares.capture_dv_est_m_s > 0.0 && plan_ares.capture_dv_est_m_s.is_finite());
+        assert!(plan_ares.ejection_angle_deg > 90.0 && plan_ares.ejection_angle_deg < 180.0);
+        assert!(plan_ares.node.burn_time_s >= t0);
+
+        // Verify the post-burn escape asymptote actually aligns with +v_terran (outer transfer).
+        let (b_pos, b_vel) = KeplerianElements::propagate_two_body(
+            vessel_pos,
+            vessel_vel,
+            terran.mu_m3_s2,
+            plan_ares.node.burn_time_s - t0,
+        );
+        let dv_vec = plan_ares.node.dv_vector_inertial(b_pos, b_vel);
+        let post_elem = KeplerianElements::from_state(
+            b_pos,
+            b_vel + dv_vec,
+            terran.mu_m3_s2,
+            terran.radius_m,
+        );
+        assert!(post_elem.valid && post_elem.is_hyperbolic);
+        let theta_inf = (-1.0 / post_elem.eccentricity).clamp(-1.0, 1.0).acos();
+        let outgoing_asym = (post_elem.p_hat * theta_inf.cos() + post_elem.q_hat * theta_inf.sin())
+            .normalize();
+        let (_, terran_vel_win) = body_orbit_state_at(
+            terran.orbit.as_ref().unwrap(),
+            sol.mu_m3_s2,
+            t0 + plan_ares.wait_to_window_s,
+        );
+        assert!(
+            outgoing_asym.dot(terran_vel_win.normalize()) > 0.999,
+            "Outer ejection asymptote should align with +v_terran, dot={}",
+            outgoing_asym.dot(terran_vel_win.normalize())
+        );
+
+        // 2. Inner transfer: Terran -> Cythera.
+        let plan_cyth = plan_interplanetary_transfer(
+            vessel_pos, vessel_vel, t0, terran, cythera, sol, 102,
+        )
+        .expect("Terran -> Cythera transfer plan");
+
+        assert_eq!(plan_cyth.target_body_id, "cythera");
+        let r2_cyth = cythera.orbit.as_ref().unwrap().semi_major_axis_m;
+        let a_t_cyth = 0.5 * (r1 + r2_cyth);
+        let expected_vinf_cyth =
+            ((sol.mu_m3_s2 * (2.0 / r1 - 1.0 / a_t_cyth)).sqrt() - (sol.mu_m3_s2 / r1).sqrt()).abs();
+        let expected_dv_cyth =
+            (expected_vinf_cyth.powi(2) + 2.0 * terran.mu_m3_s2 / r_p).sqrt() - v_park;
+
+        assert!((plan_cyth.v_infinity_m_s - expected_vinf_cyth).abs() < 1e-6);
+        assert!((plan_cyth.ejection_dv_m_s - expected_dv_cyth).abs() < 1e-6);
+        assert!(plan_cyth.ideal_phase_deg < 0.0, "Inner transfer phase should be negative");
+
+        // Verify inner transfer escape asymptote aligns with -v_terran!
+        let (b_pos_c, b_vel_c) = KeplerianElements::propagate_two_body(
+            vessel_pos,
+            vessel_vel,
+            terran.mu_m3_s2,
+            plan_cyth.node.burn_time_s - t0,
+        );
+        let dv_vec_c = plan_cyth.node.dv_vector_inertial(b_pos_c, b_vel_c);
+        let post_elem_c = KeplerianElements::from_state(
+            b_pos_c,
+            b_vel_c + dv_vec_c,
+            terran.mu_m3_s2,
+            terran.radius_m,
+        );
+        assert!(post_elem_c.valid && post_elem_c.is_hyperbolic);
+        let theta_inf_c = (-1.0 / post_elem_c.eccentricity).clamp(-1.0, 1.0).acos();
+        let outgoing_asym_c =
+            (post_elem_c.p_hat * theta_inf_c.cos() + post_elem_c.q_hat * theta_inf_c.sin())
+                .normalize();
+        let (_, terran_vel_win_c) = body_orbit_state_at(
+            terran.orbit.as_ref().unwrap(),
+            sol.mu_m3_s2,
+            t0 + plan_cyth.wait_to_window_s,
+        );
+        assert!(
+            outgoing_asym_c.dot(-terran_vel_win_c.normalize()) > 0.999,
+            "Inner ejection asymptote should align with -v_terran, dot={}",
+            outgoing_asym_c.dot(-terran_vel_win_c.normalize())
         );
     }
 }

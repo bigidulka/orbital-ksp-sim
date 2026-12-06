@@ -356,6 +356,32 @@ void main() {
         lit = mix(lit, sky_refl, clamp(water_fres * 0.55, 0.0, 0.58));
     }
 
+    // --- 5b. Launchpad 39A Night Floodlights (dusk/night sodium + LED pools when real Sun sets) ---
+    // Smoothly ramp on as sun_elev (`ndotl_sphere`) drops below +0.08 so night launches are dramatic & readable!
+    float night_flood = 1.0 - smoothstep(-0.04, 0.08, ndotl_sphere);
+    float dist_ksc_pad = length(v_ksc_en);
+    if (night_flood > 0.005 && dist_ksc_pad < 95.0 && is_water_f < 0.5) {
+        // 4 corner perimeter floodlight masts around Pad 39A apron (+ central core wash)
+        vec2 m0 = vec2( 34.0,  34.0);
+        vec2 m1 = vec2(-34.0,  34.0);
+        vec2 m2 = vec2( 34.0, -34.0);
+        vec2 m3 = vec2(-34.0, -34.0);
+        float p0 = 1.0 / (1.0 + dot(v_ksc_en - m0, v_ksc_en - m0) / 520.0);
+        float p1 = 1.0 / (1.0 + dot(v_ksc_en - m1, v_ksc_en - m1) / 520.0);
+        float p2 = 1.0 / (1.0 + dot(v_ksc_en - m2, v_ksc_en - m2) / 520.0);
+        float p3 = 1.0 / (1.0 + dot(v_ksc_en - m3, v_ksc_en - m3) / 520.0);
+        float center_pool = exp(-dot(v_ksc_en, v_ksc_en) / 1450.0);
+        float radial_env = 1.0 - smoothstep(52.0, 95.0, dist_ksc_pad);
+
+        // Warm high-pressure sodium perimeter pools + crisp warm-white LED pad center wash
+        vec3 sodium_col = vec3(1.18, 0.78, 0.42);
+        vec3 led_col    = vec3(1.12, 0.96, 0.78);
+        vec3 flood_light = (sodium_col * (p0 + p1 + p2 + p3) * 0.42 + led_col * center_pool * 0.88)
+                         * night_flood * radial_env * (1.0 - is_water_f);
+        vec3 pad_albedo = mix(albedo, max(albedo, vec3(0.30, 0.29, 0.27)), hard_mask * 0.55);
+        lit += pad_albedo * flood_light;
+    }
+
     // --- 6. Dynamic Inverse-Square Orange Rocket Engine Exhaust Ground Illumination ---
     float eng_power = max(u_engine_light_col.r, max(u_engine_light_col.g, u_engine_light_col.b));
     if (eng_power > 0.001) {

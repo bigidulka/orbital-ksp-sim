@@ -2,9 +2,10 @@ use super::raycast::{
     ray_intersect_capped_cylinder, ray_intersect_capped_frustum, ray_intersect_part_shape,
 };
 use super::{
-    sanitize_symmetry, DetachedSubtree, HangarState, SnapTarget, STACK_SNAP_CAPTURE_RADIUS_M,
+    sanitize_symmetry, DetachedSubtree, HangarState, ParkedSubtree, SnapTarget, ROOT_Y_MAX_M,
+    ROOT_Y_MIN_M, STACK_SNAP_CAPTURE_RADIUS_M,
 };
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Quat, Vec3};
 use sim_core::craft::compute_vessel_local_positions;
 use sim_data::{AttachMode, AttachNodeKind, GameCatalog, PartDef, PartInstance, ShapeKind};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,20 @@ pub fn compute_subtree_part_poses(
     subtree: &DetachedSubtree,
     root_world_pos: Vec3,
 ) -> Vec<(String, Vec3, u8)> {
+    compute_subtree_part_transforms(subtree, root_world_pos, [0.0, 0.0, 0.0])
+        .into_iter()
+        .map(|(part_id, world_pos, _rot, sym)| (part_id, world_pos, sym))
+        .collect()
+}
+
+/// Compute full 3D world-space transforms `(part_id, world_pos, world_rot, symmetry_count)` for
+/// every part in a `DetachedSubtree`, applying `extra_rot_deg` (live VAB WASD/QE rotation) around
+/// the subtree root and composing each part's own `local_rotation_deg` cleanly!
+pub fn compute_subtree_part_transforms(
+    subtree: &DetachedSubtree,
+    root_world_pos: Vec3,
+    extra_rot_deg: [f32; 3],
+) -> Vec<(String, Vec3, Quat, u8)> {
     if subtree.parts.is_empty() {
         return Vec::new();
     }
@@ -55,13 +70,22 @@ pub fn compute_subtree_part_poses(
         pos
     }
 
-    let mut poses = Vec::with_capacity(subtree.parts.len());
+    let extra_quat = HangarState::euler_deg_to_quat(extra_rot_deg);
+    let mut out = Vec::with_capacity(subtree.parts.len());
     for inst in &subtree.parts {
-        let rel = resolve_rel(inst.uid, root_uid, &by_uid, &mut cache, 0);
-        let world_pos = root_world_pos + rel.as_vec3();
-        poses.push((inst.part_id.clone(), world_pos, inst.symmetry_count.max(1)));
+        let rel = resolve_rel(inst.uid, root_uid, &by_uid, &mut cache, 0).as_vec3();
+        let rotated_rel = extra_quat * rel;
+        let world_pos = root_world_pos + rotated_rel;
+        let part_quat = HangarState::euler_deg_to_quat(inst.local_rotation_deg);
+        let world_rot = (extra_quat * part_quat).normalize();
+        out.push((
+            inst.part_id.clone(),
+            world_pos,
+            world_rot,
+            inst.symmetry_count.max(1),
+        ));
     }
-    poses
+    out
 }
 
 /// Intersect a cursor ray with a vertical camera-facing plane passing through `plane_anchor`,
@@ -532,6 +556,165 @@ impl HangarState {
         }
 
         best_surface.map(|(_, snap)| snap)
+    }
+
+    // -------------------------------------------------------------------------
+    // Parked Floating Ghost Subtrees & Root Pod Vertical Lift (KSP 1 Sandbox)
+    // -------------------------------------------------------------------------
+
+    /// Park a held detached subtree hovering in mid-air at `world_pos` as a translucent ghost.
+    /// Commits 1 atomic undo step for detaching it from `subtree.original_blueprint` (if changed).
+    pub fn park_subtree(&mut self, subtree: DetachedSubtree, world_pos: Vec3) -> u64 {
+        let world_pos = if world_pos.is_finite() { world_pos } else { Vec3::ZERO };
+        let count = subtree.parts.len();
+        let blueprint_changed = subtree.original_blueprint.parts.len() != self.blueprint.parts.len()
+            || subtree
+                .original_blueprint
+                .parts
+                .iter()
+                .zip(self.blueprint.parts.iter())
+                .any(|(a, b)| {
+                    a.uid != b.uid
+                        || a.part_id != b.part_id
+                        || a.parent_uid != b.parent_uid
+                        || a.attach_mode != b.attach_mode
+                        || a.symmetry_count != b.symmetry_count
+                        || a.stage_index != b.stage_index
+                        || a.local_offset != b.local_offset
+                        || a.local_rotation_deg != b.local_rotation_deg
+                });
+        if blueprint_changed {
+            self.push_undo_snapshot(subtree.original_blueprint.clone());
+        } else {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.ensure_valid_selection();
+
+        let id = self.next_parked_id;
+        self.next_parked_id = self.next_parked_id.wrapping_add(1).max(1);
+        self.parked_subtrees.push(ParkedSubtree { id, subtree, world_pos });
+        self.status_message = format!(
+            "Parked ghost subassembly #{id} ({count} part(s)) — click it again to pick up."
+        );
+        id
+    }
+
+    /// Drop a fresh catalog part directly into mid-air as a parked translucent ghost subtree.
+    pub fn park_new_part(
+        &mut self,
+        part_id: &str,
+        symmetry_count: u8,
+        world_pos: Vec3,
+        catalog: &GameCatalog,
+    ) -> Option<u64> {
+        let def = catalog.part(part_id)?;
+        let world_pos = if world_pos.is_finite() { world_pos } else { Vec3::ZERO };
+        let sym = sanitize_symmetry(symmetry_count.max(1));
+        let max_parked_uid = self
+            .parked_subtrees
+            .iter()
+            .flat_map(|ps| ps.subtree.parts.iter().map(|p| p.uid))
+            .max()
+            .unwrap_or(0);
+        let root_uid = self.blueprint.next_uid().max(max_parked_uid + 1);
+        let part = PartInstance {
+            uid: root_uid,
+            part_id: part_id.to_string(),
+            parent_uid: None,
+            attach_mode: AttachMode::Bottom,
+            local_offset: [0.0; 3],
+            local_rotation_deg: self.held_rotation_deg,
+            symmetry_count: sym,
+            stage_index: if def.is_parachute() { 0 } else { 1 },
+            fuel_fill_ratio: 1.0,
+        };
+        let subtree = DetachedSubtree {
+            root_uid,
+            root_part_id: part_id.to_string(),
+            parts: vec![part],
+            original_blueprint: self.blueprint.clone(),
+        };
+        let id = self.next_parked_id;
+        self.next_parked_id = self.next_parked_id.wrapping_add(1).max(1);
+        self.parked_subtrees.push(ParkedSubtree { id, subtree, world_pos });
+        self.revision = self.revision.wrapping_add(1);
+        self.status_message = format!("Parked {} ghost #{id} in VAB.", def.name);
+        Some(id)
+    }
+
+    /// Pick a hovering parked ghost subtree back up into the cursor hand.
+    pub fn unpark_subtree(&mut self, parked_id: u64) -> Option<DetachedSubtree> {
+        let idx = self.parked_subtrees.iter().position(|p| p.id == parked_id)?;
+        let mut parked = self.parked_subtrees.remove(idx);
+        parked.subtree.original_blueprint = self.blueprint.clone();
+        self.revision = self.revision.wrapping_add(1);
+        self.status_message = format!(
+            "Picked up parked ghost #{parked_id} ({} part(s)).",
+            parked.subtree.parts.len()
+        );
+        Some(parked.subtree)
+    }
+
+    /// Permanently remove a hovering parked ghost subtree from the VAB floor/air.
+    pub fn delete_parked_subtree(&mut self, parked_id: u64) -> bool {
+        let Some(idx) = self.parked_subtrees.iter().position(|p| p.id == parked_id) else {
+            return false;
+        };
+        self.parked_subtrees.remove(idx);
+        self.revision = self.revision.wrapping_add(1);
+        self.status_message = format!("Deleted parked ghost #{parked_id}.");
+        true
+    }
+
+    /// Current root part's world-space offset in the VAB (`[0.0, y, 0.0]`).
+    pub fn root_world_offset(&self) -> Vec3 {
+        self.blueprint
+            .parts
+            .iter()
+            .find(|p| p.parent_uid.is_none())
+            .map(|p| {
+                Vec3::new(
+                    p.local_offset[0] as f32,
+                    p.local_offset[1] as f32,
+                    p.local_offset[2] as f32,
+                )
+            })
+            .unwrap_or(Vec3::ZERO)
+    }
+
+    /// Lift or lower the root part vertically in the VAB bay (`x = z = 0`, `y in [-4, 24]`),
+    /// coalescing consecutive drags into a single undo entry.
+    pub fn shift_root_offset(&mut self, delta_xyz: [f64; 3], _catalog: &GameCatalog) {
+        if !delta_xyz.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let Some(idx) = self.blueprint.parts.iter().position(|p| p.parent_uid.is_none()) else {
+            return;
+        };
+        let root_uid = self.blueprint.parts[idx].uid;
+        let current = self.blueprint.parts[idx].local_offset;
+        let next = [0.0, (current[1] + delta_xyz[1]).clamp(ROOT_Y_MIN_M, ROOT_Y_MAX_M), 0.0];
+        if (next[0] - current[0]).abs() <= 1e-9
+            && (next[1] - current[1]).abs() <= 1e-9
+            && (next[2] - current[2]).abs() <= 1e-9
+        {
+            return;
+        }
+        if self.last_nudge_uid != Some(root_uid) {
+            self.push_undo();
+            self.last_nudge_uid = Some(root_uid);
+        } else {
+            self.dirty = true;
+            self.redo_stack.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.blueprint.parts[idx].local_offset = next;
+        self.status_message = format!("Lifted vessel root to Y = {:+.2} m.", next[1]);
+    }
+
+    /// Convenience wrapper for lifting/lowering the root part strictly along VAB vertical Y.
+    pub fn move_root_vertical(&mut self, delta_y: f64, catalog: &GameCatalog) {
+        self.shift_root_offset([0.0, delta_y, 0.0], catalog);
     }
 }
 

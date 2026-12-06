@@ -11,6 +11,7 @@ use crate::ksp_ui::{
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use sim_audio::SoundEvent;
+use sim_core::CareerMode;
 use sim_data::PartCategory;
 
 impl OrbitalSimApp {
@@ -65,26 +66,48 @@ impl OrbitalSimApp {
         x_pressed: bool,
         c_pressed: bool,
         shift_held: bool,
+        _alt_held: bool,
         undo_pressed: bool,
         redo_pressed: bool,
         del_pressed: bool,
+        vab_rot_keys: (bool, bool, bool, bool, bool, bool, bool),
     ) {
+        let holding = self.dragging_part_id.is_some() || self.dragging_subtree.is_some();
+        if holding {
+            let (w_p, s_p, q_p, e_p, a_p, d_p, reset_p) = vab_rot_keys;
+            let step = if shift_held { 5.0 } else { 90.0 };
+            let mut rotated = false;
+            if w_p { self.hangar.rotate_held_axis(0, step); rotated = true; }
+            if s_p { self.hangar.rotate_held_axis(0, -step); rotated = true; }
+            if q_p { self.hangar.rotate_held_axis(1, step); rotated = true; }
+            if e_p { self.hangar.rotate_held_axis(1, -step); rotated = true; }
+            if a_p { self.hangar.rotate_held_axis(2, step); rotated = true; }
+            if d_p { self.hangar.rotate_held_axis(2, -step); rotated = true; }
+            if reset_p { self.hangar.reset_held_rotation(); rotated = true; }
+            if rotated {
+                self.vab_pick_cache = None;
+                self.audio.trigger(SoundEvent::UiClick);
+            }
+        }
+
         if esc_pressed {
             if let Some(sub) = self.dragging_subtree.take() {
                 self.hangar.cancel_subtree_grab(sub);
+                self.hangar.reset_held_rotation();
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::UiClick);
             } else if self.dragging_part_id.is_some() {
                 self.dragging_part_id = None;
+                self.hangar.reset_held_rotation();
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::UiClick);
-            } else if self.paw_anchor.is_some() {
-                self.paw_anchor = None;
-                self.audio.trigger(SoundEvent::UiClick);
-            } else if self.engineer_open {
-                self.engineer_open = false;
+            } else if self.paw_anchor.take().is_some()
+                || std::mem::replace(&mut self.engineer_open, false)
+                || std::mem::replace(&mut self.show_subassemblies, false)
+                || std::mem::replace(&mut self.show_career_drawer, false)
+            {
                 self.audio.trigger(SoundEvent::UiClick);
             }
         }
@@ -206,14 +229,25 @@ impl OrbitalSimApp {
                                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
                                         for pid in row {
                                             if let Some(def) = self.catalog.part(pid) {
+                                                let unlocked = self.career.mode != CareerMode::Career
+                                                    || self.career.is_part_unlocked(pid);
                                                 let is_holding = self
                                                     .dragging_part_id
                                                     .as_deref()
                                                     == Some(pid.as_str());
-                                                if draw_part_thumbnail(ui, def, 58.0, is_holding)
-                                                    .clicked()
-                                                {
-                                                    picked_part = Some(pid.clone());
+                                                if unlocked {
+                                                    if draw_part_thumbnail(ui, def, 58.0, is_holding)
+                                                        .clicked()
+                                                    {
+                                                        picked_part = Some(pid.clone());
+                                                    }
+                                                } else {
+                                                    ui.add_enabled_ui(false, |ui| {
+                                                        draw_part_thumbnail(ui, def, 58.0, false)
+                                                            .on_disabled_hover_text(
+                                                                "Unlock in Tech Tree (SCI)",
+                                                            );
+                                                    });
                                                 }
                                             }
                                         }
@@ -363,9 +397,12 @@ impl OrbitalSimApp {
                 }
             });
 
-        // 3. Floating Engineer's Report popover
+        // 3. Floating Engineer's Report popover & Subassemblies drawer
         if self.engineer_open {
             self.draw_engineer_popover(ctx, viewport_rect, dock_pos, g_surf);
+        }
+        if self.show_subassemblies {
+            self.draw_subassemblies_window(ctx);
         }
 
         // 4. Placement hint pill while holding a new part or detached subtree
@@ -614,15 +651,15 @@ impl OrbitalSimApp {
                 }
                 None => "Click air to park ghost · Aim at green node to snap",
             };
+            let [rx, ry, rz] = self.hangar.held_rotation_deg;
             let tail = if is_subtree {
-                "[Click] Attach/Park · [Del] Discard · [RMB/Esc] Cancel"
+                "[WASD/QE] Rotate · [Space/R] Reset · [Del] Discard · [RMB/Esc] Cancel"
             } else {
-                "[Click] Attach/Park · [X] Sym · [C] Snap · [RMB/Esc] Cancel"
+                "[WASD/QE] Rotate · [Space/R] Reset · [X] Sym · [C] Snap · [RMB/Esc] Cancel"
             };
             let hint_text = format!(
-                "{prefix} · {snap_status} · Sym {}× · Snap {} · {tail}",
+                "{prefix} · {snap_status} · Rot {rx:+.0}/{ry:+.0}/{rz:+.0}° · Sym {}× · {tail}",
                 self.hangar.symmetry_count,
-                if self.angle_snap { "ON" } else { "FREE" },
             );
             let center_x = viewport_rect.center().x;
             egui::Area::new(egui::Id::new("ksp_vab_placing_hint"))
@@ -681,89 +718,39 @@ fn draw_category_icon_button(ui: &mut egui::Ui, cat: PartCategory, active: bool)
         let c = rect.center();
         match cat {
             PartCategory::Pod => {
-                let pts = vec![
-                    Pos2::new(c.x - 4.0, c.y - 7.0),
-                    Pos2::new(c.x + 4.0, c.y - 7.0),
-                    Pos2::new(c.x + 8.0, c.y + 7.0),
-                    Pos2::new(c.x - 8.0, c.y + 7.0),
-                ];
                 p.add(egui::Shape::convex_polygon(
-                    pts,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.5_f32, col),
+                    vec![Pos2::new(c.x - 4.0, c.y - 7.0), Pos2::new(c.x + 4.0, c.y - 7.0), Pos2::new(c.x + 8.0, c.y + 7.0), Pos2::new(c.x - 8.0, c.y + 7.0)],
+                    Color32::TRANSPARENT, Stroke::new(1.5_f32, col),
                 ));
                 p.circle_filled(Pos2::new(c.x, c.y - 1.0), 2.2, KSP_CYAN);
             }
             PartCategory::Tank => {
                 let r = Rect::from_center_size(c, Vec2::new(12.0, 16.0));
-                p.rect_stroke(
-                    r,
-                    CornerRadius::same(2),
-                    Stroke::new(1.5_f32, col),
-                    StrokeKind::Inside,
-                );
-                p.line_segment(
-                    [
-                        Pos2::new(r.left() + 1.0, c.y - 2.0),
-                        Pos2::new(r.right() - 1.0, c.y - 2.0),
-                    ],
-                    Stroke::new(2.0_f32, KSP_AMBER),
-                );
+                p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5_f32, col), StrokeKind::Inside);
+                p.line_segment([Pos2::new(r.left() + 1.0, c.y - 2.0), Pos2::new(r.right() - 1.0, c.y - 2.0)], Stroke::new(2.0_f32, KSP_AMBER));
             }
             PartCategory::Engine => {
-                let pts = vec![
-                    Pos2::new(c.x - 3.0, c.y - 7.0),
-                    Pos2::new(c.x + 3.0, c.y - 7.0),
-                    Pos2::new(c.x + 7.0, c.y + 3.0),
-                    Pos2::new(c.x - 7.0, c.y + 3.0),
-                ];
                 p.add(egui::Shape::convex_polygon(
-                    pts,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.5_f32, col),
+                    vec![Pos2::new(c.x - 3.0, c.y - 7.0), Pos2::new(c.x + 3.0, c.y - 7.0), Pos2::new(c.x + 7.0, c.y + 3.0), Pos2::new(c.x - 7.0, c.y + 3.0)],
+                    Color32::TRANSPARENT, Stroke::new(1.5_f32, col),
                 ));
-                p.line_segment(
-                    [Pos2::new(c.x, c.y + 4.0), Pos2::new(c.x, c.y + 9.0)],
-                    Stroke::new(2.0_f32, KSP_ORANGE_BRIGHT),
-                );
+                p.line_segment([Pos2::new(c.x, c.y + 4.0), Pos2::new(c.x, c.y + 9.0)], Stroke::new(2.0_f32, KSP_ORANGE_BRIGHT));
             }
             PartCategory::Decoupler => {
-                p.line_segment(
-                    [Pos2::new(c.x - 7.0, c.y - 3.0), Pos2::new(c.x + 7.0, c.y - 3.0)],
-                    Stroke::new(2.2_f32, KSP_AMBER),
-                );
-                p.line_segment(
-                    [Pos2::new(c.x - 7.0, c.y + 3.0), Pos2::new(c.x + 7.0, c.y + 3.0)],
-                    Stroke::new(2.2_f32, col),
-                );
-                p.line_segment(
-                    [Pos2::new(c.x, c.y - 9.0), Pos2::new(c.x, c.y - 4.5)],
-                    Stroke::new(1.4_f32, KSP_AMBER),
-                );
+                p.line_segment([Pos2::new(c.x - 7.0, c.y - 3.0), Pos2::new(c.x + 7.0, c.y - 3.0)], Stroke::new(2.2_f32, KSP_AMBER));
+                p.line_segment([Pos2::new(c.x - 7.0, c.y + 3.0), Pos2::new(c.x + 7.0, c.y + 3.0)], Stroke::new(2.2_f32, col));
+                p.line_segment([Pos2::new(c.x, c.y - 9.0), Pos2::new(c.x, c.y - 4.5)], Stroke::new(1.4_f32, KSP_AMBER));
             }
             PartCategory::Aero => {
-                let pts = vec![
-                    Pos2::new(c.x - 6.0, c.y - 7.0),
-                    Pos2::new(c.x - 1.0, c.y - 7.0),
-                    Pos2::new(c.x + 7.0, c.y + 6.0),
-                    Pos2::new(c.x - 6.0, c.y + 6.0),
-                ];
                 p.add(egui::Shape::convex_polygon(
-                    pts,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.5_f32, col),
+                    vec![Pos2::new(c.x - 6.0, c.y - 7.0), Pos2::new(c.x - 1.0, c.y - 7.0), Pos2::new(c.x + 7.0, c.y + 6.0), Pos2::new(c.x - 6.0, c.y + 6.0)],
+                    Color32::TRANSPARENT, Stroke::new(1.5_f32, col),
                 ));
             }
             PartCategory::Utility => {
                 p.circle_stroke(Pos2::new(c.x, c.y - 2.0), 6.0, Stroke::new(1.5_f32, col));
-                p.line_segment(
-                    [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x, c.y + 8.0)],
-                    Stroke::new(1.2_f32, KSP_GREEN),
-                );
-                p.line_segment(
-                    [Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x, c.y + 8.0)],
-                    Stroke::new(1.2_f32, KSP_GREEN),
-                );
+                p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x, c.y + 8.0)], Stroke::new(1.2_f32, KSP_GREEN));
+                p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x, c.y + 8.0)], Stroke::new(1.2_f32, KSP_GREEN));
             }
         }
     }

@@ -6,7 +6,10 @@ use crate::scene::{map_scale_for_body, project_to_screen};
 use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Stroke, StrokeKind, Vec2};
 use glam::{DVec3, Vec3};
-use sim_core::{body_soi_radius_m, FlightTelemetry, SasMode, SimWorld};
+use sim_core::{
+    body_soi_radius_m, plan_interplanetary_transfer, FlightTelemetry, InterplanetaryTransferPlan,
+    SasMode, SimWorld,
+};
 use std::collections::HashMap;
 
 /// Optional Telemetry Readout Card (opened via `TEL` / `[I]`).
@@ -41,38 +44,17 @@ pub(super) fn draw_telemetry_card(
                         });
                     });
                     ui.separator();
-                    let ap_str = if telem.orbit.apoapsis_alt_m.is_finite() {
-                        format!("{:7.2} km", telem.orbit.apoapsis_alt_m / 1000.0)
-                    } else {
-                        "ESCAPE".into()
-                    };
-                    let pe_str = if telem.orbit.periapsis_alt_m.is_finite() {
-                        format!("{:7.2} km", telem.orbit.periapsis_alt_m / 1000.0)
-                    } else {
-                        "N/A".into()
-                    };
-                    let t_ap = if telem.orbit.time_to_apoapsis_s.is_finite() {
-                        telem.orbit.time_to_apoapsis_s
-                    } else {
-                        0.0
-                    };
+                    let ap_str = if telem.orbit.apoapsis_alt_m.is_finite() { format!("{:7.2} km", telem.orbit.apoapsis_alt_m / 1000.0) } else { "ESCAPE".into() };
+                    let pe_str = if telem.orbit.periapsis_alt_m.is_finite() { format!("{:7.2} km", telem.orbit.periapsis_alt_m / 1000.0) } else { "N/A".into() };
+                    let t_ap = if telem.orbit.time_to_apoapsis_s.is_finite() { telem.orbit.time_to_apoapsis_s } else { 0.0 };
                     ui.monospace(
                         egui::RichText::new(format!(
                             "Ap:      {ap_str}\nPe:      {pe_str}\nEcc:     {:7.4}  Inc {:5.2}°\nT-Ap:    {:6.1} s\nSrf/Orb: {:5.0} / {:5.0} m/s\nMach/Q:  M{:4.2} | {:5.1} kPa\nTemp:    {:5.0} K  (MaxQ {:.1})\nThrust:  {:5.0} kN | Isp {:.0}s\nTWR:     {:5.2}   | Mass {:.2}t\nRem Δv:  {:5.0} m/s",
-                            telem.orbit.eccentricity,
-                            telem.orbit.inclination_rad.to_degrees(),
-                            t_ap,
-                            telem.surface_speed_m_s,
-                            telem.orbital_speed_m_s,
-                            telem.aero.mach,
-                            telem.aero.dynamic_pressure_pa / 1000.0,
-                            telem.aero.max_part_temp_k,
-                            telem.aero.max_q_pa / 1000.0,
-                            telem.thrust_n / 1000.0,
-                            telem.isp_s,
-                            telem.twr_current,
-                            telem.wet_mass_kg / 1000.0,
-                            telem.remaining_dv_vac_m_s,
+                            telem.orbit.eccentricity, telem.orbit.inclination_rad.to_degrees(), t_ap,
+                            telem.surface_speed_m_s, telem.orbital_speed_m_s, telem.aero.mach,
+                            telem.aero.dynamic_pressure_pa / 1000.0, telem.aero.max_part_temp_k,
+                            telem.aero.max_q_pa / 1000.0, telem.thrust_n / 1000.0, telem.isp_s,
+                            telem.twr_current, telem.wet_mass_kg / 1000.0, telem.remaining_dv_vac_m_s,
                         ))
                         .size(10.5)
                         .color(TEXT_BRIGHT),
@@ -81,8 +63,8 @@ pub(super) fn draw_telemetry_card(
         });
 }
 
-/// Maneuver Node & Dynamic Child-Moon Transfer Planner (supports `selene`, `glacies`, `deimos`,
-/// `thalassa`, `cryon`, or any child body orbiting the vessel's current SOI primary!).
+/// Maneuver Node & Dynamic Child-Moon / Interplanetary Transfer Planner.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_maneuver_planner_drawer(
     ctx: &egui::Context,
     world: &mut SimWorld,
@@ -90,7 +72,9 @@ pub(super) fn draw_maneuver_planner_drawer(
     toolbar_w: f32,
     right_drawer_bottom: f32,
     show_maneuver_planner: &mut bool,
+    interplanetary_plan: &mut Option<InterplanetaryTransferPlan>,
     ui_clicked: &mut bool,
+    new_toast: &mut Option<String>,
 ) {
     // Dynamically list all child bodies orbiting current primary (sorted by SMA)
     let mut child_targets: Vec<(String, String, f64)> = world
@@ -98,15 +82,32 @@ pub(super) fn draw_maneuver_planner_drawer(
         .bodies
         .values()
         .filter(|b| b.parent_id.as_deref() == Some(world.body_id.as_str()))
-        .map(|b| {
-            (
-                b.id.clone(),
-                b.name.clone(),
-                b.orbit.as_ref().map(|o| o.semi_major_axis_m).unwrap_or(0.0),
-            )
-        })
+        .map(|b| (b.id.clone(), b.name.clone(), b.orbit.as_ref().map(|o| o.semi_major_axis_m).unwrap_or(0.0)))
         .collect();
     child_targets.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Sibling planets orbiting the root star (e.g. Pyros, Cythera, Ares, Jovian when around Terran)
+    let origin_body_cloned = world.body().clone();
+    let star_body_opt = origin_body_cloned
+        .parent_id
+        .as_deref()
+        .and_then(|pid| world.catalog.body(pid))
+        .filter(|p| p.parent_id.is_none())
+        .cloned();
+    let sibling_planets: Vec<(String, String)> = if let Some(ref star) = star_body_opt {
+        let mut sibs: Vec<(String, String, f64)> = world
+            .catalog
+            .bodies
+            .values()
+            .filter(|b| b.parent_id.as_deref() == Some(star.id.as_str()) && b.id != world.body_id)
+            .map(|b| (b.id.clone(), b.name.clone(), b.orbit.as_ref().map(|o| o.semi_major_axis_m).unwrap_or(0.0)))
+            .collect();
+        sibs.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        sibs.into_iter().map(|(id, name, _)| (id, name)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut ip_target_req: Option<String> = None;
 
     egui::Area::new(egui::Id::new("ksp_maneuver_planner_card"))
         .anchor(
@@ -172,36 +173,11 @@ pub(super) fn draw_maneuver_planner_drawer(
                         );
                         if let Some(pred) = &world.maneuver_prediction {
                             if let Some(enc) = &pred.encounter {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "★ {} ENCOUNTER! Pe {:.1} km",
-                                        enc.target_body_name,
-                                        enc.periapsis_alt_m / 1000.0
-                                    ))
-                                    .monospace()
-                                    .strong()
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(230, 130, 255)),
-                                );
+                                ui.label(egui::RichText::new(format!("★ {} ENCOUNTER! Pe {:.1} km", enc.target_body_name, enc.periapsis_alt_m / 1000.0)).monospace().strong().size(10.5).color(Color32::from_rgb(230, 130, 255)));
                             } else if let Some((ref cid, dist_m, _)) = pred.closest_moon_dist_m {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Closest {cid}: {:.0} km",
-                                        dist_m / 1000.0
-                                    ))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(TEXT_MUTED),
-                                );
+                                ui.label(egui::RichText::new(format!("Closest {cid}: {:.0} km", dist_m / 1000.0)).monospace().size(10.0).color(TEXT_MUTED));
                             }
-                            let ap_km = pred.post_orbit.apoapsis_alt_m / 1000.0;
-                            let pe_km = pred.post_orbit.periapsis_alt_m / 1000.0;
-                            ui.label(
-                                egui::RichText::new(format!("Post: Ap {ap_km:.0} km / Pe {pe_km:.0} km"))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(KSP_ORANGE_BRIGHT),
-                            );
+                            ui.label(egui::RichText::new(format!("Post: Ap {:.0} km / Pe {:.0} km", pred.post_orbit.apoapsis_alt_m / 1000.0, pred.post_orbit.periapsis_alt_m / 1000.0)).monospace().size(10.0).color(KSP_ORANGE_BRIGHT));
                         }
 
                         // Quick re-plan to any child moon while node exists
@@ -211,6 +187,7 @@ pub(super) fn draw_maneuver_planner_drawer(
                                 for (cid, cname, _) in &child_targets {
                                     if ui.small_button(cname).clicked() {
                                         let _ = world.plan_lunar_transfer(cid);
+                                        *interplanetary_plan = None;
                                         *ui_clicked = true;
                                     }
                                 }
@@ -283,21 +260,97 @@ pub(super) fn draw_maneuver_planner_drawer(
                             }
                             if ui.small_button("Delete").clicked() {
                                 world.clear_maneuver_node();
+                                *interplanetary_plan = None;
                                 *ui_clicked = true;
                             }
                         });
                     }
+
+                    // Interplanetary Transfer Window Planner (when orbiting a planet around Sol)
+                    if !sibling_planets.is_empty() {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Interplanetary:").size(9.5).color(KSP_AMBER));
+                            for (pid, pname) in &sibling_planets {
+                                if ui.small_button(pname).clicked() {
+                                    ip_target_req = Some(pid.clone());
+                                }
+                            }
+                        });
+                        if let Some(plan) = interplanetary_plan.as_ref() {
+                            ui.monospace(
+                                egui::RichText::new(format!(
+                                    "→ {} | Phase {:+.1}° / Ideal {:+.1}°\nWait {:.1}h | TOF {:.1}d | Ej {:.0} | Cap ~{:.0} m/s",
+                                    plan.target_body_name,
+                                    plan.current_phase_deg,
+                                    plan.ideal_phase_deg,
+                                    plan.wait_to_window_s / 3600.0,
+                                    plan.transfer_tof_s / 86400.0,
+                                    plan.ejection_dv_m_s,
+                                    plan.capture_dv_est_m_s,
+                                ))
+                                .size(9.3)
+                                .color(KSP_CYAN),
+                            );
+                            let can_warp = world.can_on_rails_warp() && world.maneuver_node.is_some();
+                            if ui
+                                .add_enabled(can_warp, egui::Button::new("Warp to Burn").small())
+                                .on_disabled_hover_text(
+                                    world.on_rails_block_reason().unwrap_or("Node required"),
+                                )
+                                .clicked()
+                            {
+                                if let Err(e) = world.warp_to_maneuver_node() {
+                                    *new_toast = Some(e);
+                                }
+                                *ui_clicked = true;
+                            }
+                        }
+                    }
                 });
         });
+
+    if let (Some(pid), Some(star)) = (ip_target_req, star_body_opt) {
+        if let Some(target) = world.catalog.body(&pid).cloned() {
+            world.next_maneuver_id = world.next_maneuver_id.saturating_add(1);
+            if let Some(plan) = plan_interplanetary_transfer(
+                world.vessel.pos,
+                world.vessel.vel,
+                world.mission_time_s,
+                &origin_body_cloned,
+                &target,
+                &star,
+                world.next_maneuver_id,
+            ) {
+                world.maneuver_node = Some(plan.node.clone());
+                world.maneuver_auto_execute = false;
+                world.refresh_maneuver_prediction();
+                *new_toast = Some(format!(
+                    "Interplanetary → {}: Δv {:.0} m/s (TOF {:.1}d)",
+                    plan.target_body_name,
+                    plan.ejection_dv_m_s,
+                    plan.transfer_tof_s / 86400.0
+                ));
+                *interplanetary_plan = Some(plan);
+            } else {
+                *new_toast = Some("Establish a closed parking orbit first!".into());
+            }
+            *ui_clicked = true;
+        }
+    }
 }
 
-/// Persistent Multi-Vessel Fleet, Solar/Power, N-Body, Suicide-Burn, Action-Groups & Docking Drawer.
+/// Persistent Multi-Vessel Fleet, Solar/Power, N-Body, Suicide-Burn, Action-Groups, EVA & Docking Drawer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_fleet_docking_drawer(
     ctx: &egui::Context,
     world: &mut SimWorld,
     telem: &FlightTelemetry,
     show_fleet_docking: &mut bool,
+    plant_flag_req: &mut bool,
+    run_science_req: &mut bool,
     ui_clicked: &mut bool,
+    new_toast: &mut Option<String>,
 ) {
     egui::Area::new(egui::Id::new("ksp_fleet_docking_card"))
         .anchor(Align2::LEFT_TOP, Vec2::new(102.0, 82.0))
@@ -394,10 +447,38 @@ pub(super) fn draw_fleet_docking_drawer(
                     });
                     ui.separator();
 
-                    if ui.button("+ Spawn LEO Station (135 km)").clicked() {
-                        let _ = world.spawn_leo_station(135_000.0, 0.03);
-                        *ui_clicked = true;
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("+ LEO Station").clicked() {
+                            let _ = world.spawn_leo_station(135_000.0, 0.03);
+                            *ui_clicked = true;
+                        }
+                        if ui
+                            .small_button("EVA Jetpack")
+                            .on_hover_text("Spawn 115 kg EVA astronaut with 400 m/s jetpack & switch control")
+                            .clicked()
+                        {
+                            match world.spawn_eva_astronaut() {
+                                Ok(id) => *new_toast = Some(format!("EVA Astronaut #{id} deployed!")),
+                                Err(e) => *new_toast = Some(e),
+                            }
+                            *ui_clicked = true;
+                        }
+                        let can_flag = world.vessel.landed && !world.vessel.destroyed;
+                        if ui
+                            .add_enabled(can_flag, egui::Button::new("Plant Flag").small())
+                            .on_disabled_hover_text("Land safely to plant a persistent flag")
+                            .clicked()
+                        {
+                            *plant_flag_req = true;
+                        }
+                        if ui
+                            .small_button("Run Sci")
+                            .on_hover_text("Run all onboard science experiments + Crew Report")
+                            .clicked()
+                        {
+                            *run_science_req = true;
+                        }
+                    });
 
                     let active_id = world.universe.active_vessel_id;
                     let target_id = world.universe.target_vessel_id;
@@ -483,31 +564,13 @@ pub(super) fn draw_map_focus_hud(
     let Some(body) = world.catalog.body(focus_id) else {
         return;
     };
-    let kind_lbl = if body.parent_id.is_none() {
-        "STAR"
-    } else if body
-        .parent_id
-        .as_deref()
-        .and_then(|pid| world.catalog.body(pid))
-        .is_some_and(|p| p.parent_id.is_none())
-    {
-        "PLANET"
-    } else {
-        "MOON"
-    };
-
-    let soi_str = match body
-        .parent_id
-        .as_deref()
-        .and_then(|pid| world.catalog.body(pid))
-    {
+    let kind_lbl = if body.parent_id.is_none() { "STAR" }
+        else if body.parent_id.as_deref().and_then(|pid| world.catalog.body(pid)).is_some_and(|p| p.parent_id.is_none()) { "PLANET" }
+        else { "MOON" };
+    let soi_str = match body.parent_id.as_deref().and_then(|pid| world.catalog.body(pid)) {
         Some(parent) => {
             let soi_km = body_soi_radius_m(body, parent) / 1000.0;
-            if soi_km >= 1_000_000.0 {
-                format!("{:.2}M km", soi_km / 1_000_000.0)
-            } else {
-                format!("{soi_km:.0} km")
-            }
+            if soi_km >= 1_000_000.0 { format!("{:.2}M km", soi_km / 1_000_000.0) } else { format!("{soi_km:.0} km") }
         }
         None => "∞ (Root)".into(),
     };
@@ -515,8 +578,7 @@ pub(super) fn draw_map_focus_hud(
         Some(a) => format!("{:.0} km ({:.2} atm)", a.max_altitude_m / 1000.0, a.sea_level_pressure_pa / 101_325.0),
         None => "Vacuum".into(),
     };
-    let g_g = body.surface_gravity_m_s2() / 9.80665;
-    let rad_km = body.radius_m / 1000.0;
+    let (g_g, rad_km) = (body.surface_gravity_m_s2() / 9.80665, body.radius_m / 1000.0);
 
     egui::Area::new(egui::Id::new("ksp_map_body_focus_bar"))
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
@@ -530,43 +592,13 @@ pub(super) fn draw_map_focus_hud(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .small_button("◀")
-                                .on_hover_text("Previous Body [Shift+Tab]")
-                                .clicked()
-                            {
-                                *cycle_focus_dir = Some(false);
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("{} · {}", body.name.to_uppercase(), kind_lbl))
-                                    .monospace()
-                                    .strong()
-                                    .size(11.5)
-                                    .color(KSP_CYAN),
-                            );
-                            if ui
-                                .small_button("▶")
-                                .on_hover_text("Next Body [Tab]")
-                                .clicked()
-                            {
-                                *cycle_focus_dir = Some(true);
-                            }
+                            if ui.small_button("◀").on_hover_text("Previous Body [Shift+Tab]").clicked() { *cycle_focus_dir = Some(false); }
+                            ui.label(egui::RichText::new(format!("{} · {}", body.name.to_uppercase(), kind_lbl)).monospace().strong().size(11.5).color(KSP_CYAN));
+                            if ui.small_button("▶").on_hover_text("Next Body [Tab]").clicked() { *cycle_focus_dir = Some(true); }
                             ui.separator();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "R {:.0} km · {:.2} g · SOI {} · Atmo {}",
-                                    rad_km, g_g, soi_str, atmo_str
-                                ))
-                                .monospace()
-                                .size(9.8)
-                                .color(TEXT_BRIGHT),
-                            );
+                            ui.label(egui::RichText::new(format!("R {rad_km:.0} km · {g_g:.2} g · SOI {soi_str} · Atmo {atmo_str}")).monospace().size(9.8).color(TEXT_BRIGHT));
                             ui.separator();
-                            if ui
-                                .small_button("Focus Vessel [Bksp]")
-                                .on_hover_text("Snap focus back to active vessel's SOI body")
-                                .clicked()
-                            {
+                            if ui.small_button("Focus Vessel [Bksp]").on_hover_text("Snap focus back to active vessel's SOI body").clicked() {
                                 *focus_change = Some(None);
                                 *ui_clicked = true;
                             }
@@ -576,42 +608,20 @@ pub(super) fn draw_map_focus_hud(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
                             for bid in ordered_bodies {
-                                let Some(b) = world.catalog.body(bid) else {
-                                    continue;
-                                };
+                                let Some(b) = world.catalog.body(bid) else { continue; };
                                 let active = bid == focus_id;
-                                let is_ship_soi = bid == &world.body_id;
                                 let c = b.surface_color;
                                 let dot_col = Color32::from_rgb(
                                     (c[0] * 255.0).clamp(60.0, 255.0) as u8,
                                     (c[1] * 255.0).clamp(60.0, 255.0) as u8,
                                     (c[2] * 255.0).clamp(60.0, 255.0) as u8,
                                 );
-                                let lbl = if is_ship_soi {
-                                    format!("★{}", b.name)
-                                } else {
-                                    b.name.clone()
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(lbl)
-                                        .monospace()
-                                        .size(9.2)
-                                        .color(if active {
-                                            Color32::from_rgb(12, 18, 24)
-                                        } else {
-                                            dot_col
-                                        }),
-                                )
-                                .fill(if active { KSP_CYAN } else { TILE_BG })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if active { KSP_CYAN } else { BEZEL_DARK },
-                                ))
-                                .corner_radius(CornerRadius::same(4));
-                                if ui.add(btn).clicked() {
-                                    *focus_change = Some(Some(bid.clone()));
-                                    *ui_clicked = true;
-                                }
+                                let lbl = if bid == &world.body_id { format!("★{}", b.name) } else { b.name.clone() };
+                                let btn = egui::Button::new(egui::RichText::new(lbl).monospace().size(9.2).color(if active { Color32::from_rgb(12, 18, 24) } else { dot_col }))
+                                    .fill(if active { KSP_CYAN } else { TILE_BG })
+                                    .stroke(Stroke::new(1.0_f32, if active { KSP_CYAN } else { BEZEL_DARK }))
+                                    .corner_radius(CornerRadius::same(4));
+                                if ui.add(btn).clicked() { *focus_change = Some(Some(bid.clone())); *ui_clicked = true; }
                             }
                         });
                     });

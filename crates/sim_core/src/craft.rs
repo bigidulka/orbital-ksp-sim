@@ -112,6 +112,12 @@ pub struct RuntimePart {
     pub symmetry_count: u8,
     #[serde(default)]
     pub stage_index: u32,
+    /// Local Euler rotation in degrees `[pitch_x, roll_y, yaw_z]` copied from blueprint.
+    #[serde(default)]
+    pub local_rotation_deg: [f32; 3],
+    /// True once a payload fairing module on this part has been jettisoned during staging.
+    #[serde(default)]
+    pub fairing_jettisoned: bool,
     /// Resource volumes (m^3) currently stored across this part's symmetry group.
     #[serde(default)]
     pub resources_m3: BTreeMap<String, f64>,
@@ -247,6 +253,8 @@ impl Vessel {
                 vessel_pos,
                 symmetry_count: inst.symmetry_count.max(1),
                 stage_index: inst.stage_index,
+                local_rotation_deg: inst.local_rotation_deg,
+                fairing_jettisoned: false,
                 resources_m3,
                 capacities_m3,
                 engine_active: false,
@@ -267,7 +275,7 @@ impl Vessel {
             .filter(|p| {
                 catalog
                     .part(&p.part_id)
-                    .map(|d| d.is_engine() || d.is_decoupler() || d.is_parachute())
+                    .map(|d| d.is_engine() || d.is_decoupler() || d.is_parachute() || d.is_fairing())
                     .unwrap_or(false)
             })
             .map(|p| p.stage_index)
@@ -321,12 +329,17 @@ impl Vessel {
         let mut prop_mass = 0.0;
         let mut weighted_com = DVec3::ZERO;
 
+        let dry_override_kg = if self.name.starts_with("EVA Astronaut") && self.parts.len() == 1 {
+            Some(97.0_f64)
+        } else {
+            None
+        };
         for p in &self.parts {
             let Some(def) = catalog.part(&p.part_id) else {
                 continue;
             };
             let sym = p.symmetry_count.max(1) as f64;
-            let p_dry = def.dry_mass_kg * sym;
+            let p_dry = dry_override_kg.unwrap_or(def.dry_mass_kg * sym);
             let mut p_prop = 0.0;
             for (res_id, &vol) in &p.resources_m3 {
                 if let Some(res) = catalog.resource(res_id) {
@@ -358,7 +371,7 @@ impl Vessel {
             };
             let sym_u8 = p.symmetry_count.max(1);
             let sym = sym_u8 as f64;
-            let mut m = def.dry_mass_kg * sym;
+            let mut m = dry_override_kg.unwrap_or(def.dry_mass_kg * sym);
             for (res_id, &vol) in &p.resources_m3 {
                 if let Some(res) = catalog.resource(res_id) {
                     m += vol.max(0.0) * res.density_kg_per_m3;
@@ -443,13 +456,43 @@ impl Vessel {
         let n_parts = self.parts.len();
         let mut part_masses = Vec::with_capacity(n_parts);
 
+        // Pre-scan intact (non-jettisoned) payload fairings for aerodynamic payload shielding.
+        let mut active_fairings: [(usize, DVec3, f64, f64); 8] = [(0, DVec3::ZERO, 0.0, 0.0); 8];
+        let mut fairing_count = 0usize;
+        for (fi, fp) in self.parts.iter().enumerate() {
+            if fp.fairing_jettisoned || fairing_count >= active_fairings.len() {
+                continue;
+            }
+            if let Some(fdef) = catalog.part(&fp.part_id) {
+                for m in &fdef.modules {
+                    if let PartModule::Fairing {
+                        fairing_radius_m,
+                        fairing_height_m,
+                        ..
+                    } = m
+                    {
+                        active_fairings[fairing_count] =
+                            (fi, fp.vessel_pos, *fairing_radius_m, *fairing_height_m);
+                        fairing_count += 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let eva_dry_override_kg = if self.name.starts_with("EVA Astronaut") && self.parts.len() == 1
+        {
+            Some(97.0_f64)
+        } else {
+            None
+        };
         for (i, p) in self.parts.iter().enumerate() {
             let Some(def) = catalog.part(&p.part_id) else {
                 part_masses.push(0.0);
                 continue;
             };
             let sym = p.symmetry_count.max(1) as f64;
-            let p_dry = def.dry_mass_kg * sym;
+            let p_dry = eva_dry_override_kg.unwrap_or(def.dry_mass_kg * sym);
             let mut p_prop = 0.0;
             for (res_id, &vol) in &p.resources_m3 {
                 if let Some(res) = catalog.resource(res_id) {
@@ -527,13 +570,30 @@ impl Vessel {
 
             let is_landing_leg = p.part_id.contains("landing_leg");
 
+            // Check if this part is aerodynamically shielded inside any intact payload fairing shell.
+            let mut fairing_drag_mult = 1.0_f64;
+            for &(fi, fpos, frad, fheight) in &active_fairings[..fairing_count] {
+                if fi == i {
+                    continue;
+                }
+                if p.vessel_pos.y >= fpos.y && p.vessel_pos.y <= fpos.y + fheight {
+                    let dx = p.vessel_pos.x - fpos.x;
+                    let dz = p.vessel_pos.z - fpos.z;
+                    let radial = (dx * dx + dz * dz).sqrt();
+                    if radial < frad {
+                        fairing_drag_mult = 0.22;
+                        break;
+                    }
+                }
+            }
+
             // Realistic vertical stack aerodynamic shielding:
             // Find the part immediately above this one in the same vertical column (or parent/child stack).
             let part_drag_contrib = if is_landing_leg {
                 // Retracted landing legs stow flush (0 extra drag); deployed legs add +0.35 m^2 below.
                 0.0
             } else if is_fin {
-                def.drag_cd * def.cross_section_m2 * sym * 0.65
+                def.drag_cd * fairing_drag_mult * def.cross_section_m2 * sym * 0.65
             } else {
                 let r_self = def.dimensions.max_radius().max(0.05);
                 let area_self = (PI * r_self * r_self).max(def.cross_section_m2 * 0.5);
@@ -600,13 +660,13 @@ impl Vessel {
                     0.92
                 };
 
-                let cd_eff = def.drag_cd * form_mult;
+                let cd_eff = def.drag_cd * fairing_drag_mult * form_mult;
                 (frontal_exposed * cd_eff + skin_friction_area) * sym
             };
 
             drag_area += part_drag_contrib;
-            weighted_cop += centroid * part_aero_weight;
-            cop_weight += part_aero_weight;
+            weighted_cop += centroid * (part_aero_weight * fairing_drag_mult);
+            cop_weight += part_aero_weight * fairing_drag_mult;
         }
 
         // Deployed landing legs protrude into the airstream and add +0.35 m^2 drag area (zero when retracted).
@@ -753,6 +813,7 @@ impl Vessel {
         };
 
         let mut decouplers_to_fire = Vec::new();
+        let mut fairings_to_jettison = Vec::new();
         for p in &mut self.parts {
             if p.stage_index != stage {
                 continue;
@@ -774,6 +835,22 @@ impl Vessel {
                             decouplers_to_fire.push((p.uid, *ejection_impulse_ns));
                         }
                     }
+                    PartModule::Fairing {
+                        fairing_radius_m,
+                        fairing_height_m,
+                        ejection_impulse_ns,
+                    } => {
+                        if !p.fairing_jettisoned {
+                            p.fairing_jettisoned = true;
+                            fairings_to_jettison.push((
+                                p.clone(),
+                                *fairing_radius_m,
+                                *fairing_height_m,
+                                *ejection_impulse_ns,
+                                def.dry_mass_kg,
+                            ));
+                        }
+                    }
                     PartModule::Parachute { .. } => {
                         // Staging arms/deploys the parachute; actual canopy inflation waits for
                         // safe ambient pressure >= min_pressure_pa and subsonic descent in `step_parachutes`.
@@ -787,6 +864,38 @@ impl Vessel {
 
         // Split detached subtrees below fired decouplers into independent DebrisBody entities
         let mut spawned_debris = Vec::new();
+        for (mut fpart, frad, fheight, impulse_ns, base_dry_mass) in fairings_to_jettison {
+            // Spawn 2 separating clamshell fairing halves with symmetric lateral ejection impulses.
+            let half_mass = (base_dry_mass * 0.35).max(18.0);
+            let lateral_dv = (impulse_ns / half_mass).clamp(2.5, 28.0);
+            let shell_drag = (0.85 * frad * fheight).max(0.6);
+            fpart.engine_active = false;
+            fpart.current_throttle = 0.0;
+            for (half_idx, side_sign) in [(1u8, 1.0_f64), (2u8, -1.0_f64)] {
+                let side_body = DVec3::new(side_sign, 0.15, 0.0).normalize();
+                let side_world = self.rot * side_body;
+                let half_local_pos =
+                    fpart.vessel_pos + DVec3::new(side_sign * frad * 0.55, fheight * 0.45, 0.0);
+                let half_world_pos =
+                    self.pos + self.rot * (half_local_pos - self.mass_props.com_body);
+                let mut half_part = fpart.clone();
+                half_part.vessel_pos = DVec3::ZERO;
+                *next_debris_id += 1;
+                spawned_debris.push(DebrisBody {
+                    id: *next_debris_id,
+                    name: format!("{} Fairing Half {}", self.name, half_idx),
+                    parts: vec![half_part],
+                    pos: half_world_pos,
+                    vel: self.vel + side_world * lateral_dv,
+                    rot: self.rot,
+                    ang_vel: self.ang_vel + DVec3::new(0.0, 0.0, -side_sign * 1.15),
+                    mass_kg: half_mass,
+                    drag_area: shell_drag,
+                    age_s: 0.0,
+                });
+            }
+            self.mark_mass_dirty();
+        }
         if !decouplers_to_fire.is_empty() {
             // Map parent -> children
             let mut children_map: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -883,7 +992,7 @@ impl Vessel {
             .filter(|p| {
                 catalog
                     .part(&p.part_id)
-                    .map(|d| d.is_engine() || d.is_decoupler() || d.is_parachute())
+                    .map(|d| d.is_engine() || d.is_decoupler() || d.is_parachute() || d.is_fairing())
                     .unwrap_or(false)
             })
             .map(|p| p.stage_index)
@@ -1146,6 +1255,7 @@ impl Vessel {
                         (d.is_engine() && !p.engine_active)
                             || (d.is_decoupler() && !p.decoupler_fired)
                             || (d.is_parachute() && !p.parachute_deployed)
+                            || (d.is_fairing() && !p.fairing_jettisoned)
                     })
                     .unwrap_or(false)
             })
@@ -1885,6 +1995,7 @@ mod tests {
                     parent_uid: None,
                     attach_mode: AttachMode::Root,
                     local_offset: [0.0, 0.0, 0.0],
+                    local_rotation_deg: [0.0, 0.0, 0.0],
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
@@ -1895,6 +2006,7 @@ mod tests {
                     parent_uid: Some(1),
                     attach_mode: AttachMode::Bottom,
                     local_offset: [0.0, -1.2, 0.0],
+                    local_rotation_deg: [0.0, 0.0, 0.0],
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
@@ -2058,6 +2170,7 @@ mod tests {
                 parent_uid: None,
                 attach_mode: AttachMode::Root,
                 local_offset: [0.0, 0.0, 0.0],
+                local_rotation_deg: [0.0, 0.0, 0.0],
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
@@ -2077,6 +2190,206 @@ mod tests {
             (probe.mass_props.mach_shoulders[0].radius_m - 0.50).abs() < 0.08,
             "fallback shoulder radius should match widest station (~0.50 m), got {}",
             probe.mass_props.mach_shoulders[0].radius_m
+        );
+    }
+
+    #[test]
+    fn part_local_rotation_and_fairing_shielding_and_jettison() {
+        let catalog = test_catalog();
+        let bp = VesselBlueprint {
+            name: "Fairing Payload Rocket".into(),
+            description: String::new(),
+            target_body_id: "terran".into(),
+            parts: vec![
+                PartInstance {
+                    uid: 1,
+                    part_id: "fairing_125".into(),
+                    parent_uid: None,
+                    attach_mode: AttachMode::Root,
+                    local_offset: [0.0, 0.0, 0.0],
+                    local_rotation_deg: [0.0, 45.0, 0.0],
+                    symmetry_count: 1,
+                    stage_index: 1,
+                    fuel_fill_ratio: 1.0,
+                },
+                PartInstance {
+                    uid: 2,
+                    part_id: "probe_octo".into(),
+                    parent_uid: Some(1),
+                    attach_mode: AttachMode::Top,
+                    local_offset: [0.0, 0.65, 0.0],
+                    local_rotation_deg: [15.0, 90.0, 0.0],
+                    symmetry_count: 1,
+                    stage_index: 0,
+                    fuel_fill_ratio: 1.0,
+                },
+                PartInstance {
+                    uid: 3,
+                    part_id: "sci_thermometer".into(),
+                    parent_uid: Some(2),
+                    attach_mode: AttachMode::Radial,
+                    local_offset: [0.52, 0.0, 0.0],
+                    local_rotation_deg: [0.0, 180.0, 0.0],
+                    symmetry_count: 1,
+                    stage_index: 0,
+                    fuel_fill_ratio: 1.0,
+                },
+            ],
+        };
+
+        let mut vessel = Vessel::from_blueprint(&bp, &catalog).expect("build fairing vessel");
+        assert_eq!(vessel.parts[0].local_rotation_deg, [0.0, 45.0, 0.0]);
+        assert_eq!(vessel.parts[1].local_rotation_deg, [15.0, 90.0, 0.0]);
+        assert!(!vessel.parts[0].fairing_jettisoned);
+        assert_eq!(vessel.next_stage, Some(1));
+
+        let shielded_drag = vessel.mass_props.effective_drag_area;
+
+        let mut next_debris_id = 0;
+        let debris = vessel.activate_next_stage(&catalog, 0.0, &mut next_debris_id);
+        assert!(vessel.parts[0].fairing_jettisoned);
+        assert_eq!(debris.len(), 2, "fairing staging must spawn 2 clamshell halves");
+        // Verify opposite lateral ejection velocities
+        let dv0 = debris[0].vel - vessel.vel;
+        let dv1 = debris[1].vel - vessel.vel;
+        assert!(dv0.length() > 2.0 && dv1.length() > 2.0);
+        assert!(
+            dv0.x * dv1.x < 0.0,
+            "fairing halves must separate laterally in opposite directions"
+        );
+
+        let exposed_drag = vessel.mass_props.effective_drag_area;
+        assert!(
+            exposed_drag > shielded_drag * 1.15,
+            "intact fairing must reduce payload drag: shielded={shielded_drag}, exposed={exposed_drag}"
+        );
+    }
+
+    #[test]
+    fn landed_on_rails_warp_warp_to_sun_dir_and_eva_jetpack() {
+        let catalog = test_catalog();
+        let starter_bp = catalog
+            .vessels
+            .get("orbital_starter")
+            .expect("orbital_starter blueprint");
+        let mut world = crate::SimWorld::new_on_launchpad(catalog.clone(), starter_bp)
+            .expect("launch world");
+
+        // 1. Landed on-rails warp is allowed when throttle == 0, blocked when throttle > 0
+        assert!(world.vessel.landed);
+        assert!(world.can_on_rails_warp());
+        assert_eq!(world.on_rails_block_reason(), None);
+
+        let pos0 = world.vessel.pos;
+        let rot0 = world.vessel.rot;
+        let r0 = pos0.length();
+        world.start_warp_to(1800.0).expect("warp on launchpad");
+        for _ in 0..400 {
+            world.step_frame(0.05);
+            if world.warp_target_met_s.is_none() {
+                break;
+            }
+        }
+        assert_eq!(world.warp_target_met_s, None);
+        assert_eq!(world.warp_index, 0);
+        assert!(
+            (world.mission_time_s - 1800.0).abs() <= 0.6,
+            "smart warp-to must stop at target MET without overshoot, got {}",
+            world.mission_time_s
+        );
+        assert!(
+            (world.vessel.pos.length() - r0).abs() < 1e-4,
+            "landed on-rails rotation must preserve exact surface radius"
+        );
+        let expected_q = DQuat::from_rotation_y(world.body().angular_velocity_rad_s() * world.mission_time_s);
+        assert!(
+            (world.vessel.pos - expected_q * pos0).length() < 1e-3,
+            "landed position must match exact planetary rotation"
+        );
+        assert!(
+            world.vessel.rot.dot((expected_q * rot0).normalize()).abs() > 0.999999,
+            "landed attitude must rotate cleanly with planet"
+        );
+
+        // Throttle blocks on-rails warp with Russian message
+        world.vessel.throttle = 0.5;
+        assert!(!world.can_on_rails_warp());
+        assert_eq!(
+            world.on_rails_block_reason(),
+            Some("Работает двигатель (X — сброс тяги)")
+        );
+        world.vessel.throttle = 0.0;
+
+        // 2. True heliocentric Sol direction (non-zero, normalized, matches -helio_pos + obliquity)
+        let sun_dir = world.sun_direction_world();
+        assert!((sun_dir.length() - 1.0).abs() < 1e-9);
+        assert!(sun_dir.y > 0.15 && sun_dir.y < 0.25);
+
+        // 3. EVA Astronaut Jetpack spawn & switch
+        let ship_id = world.universe.active_vessel_id;
+        let ship_pos = world.vessel.pos;
+        let eva_id = world.spawn_eva_astronaut().expect("spawn EVA");
+        assert_ne!(eva_id, ship_id);
+        assert_eq!(world.universe.active_vessel_id, eva_id);
+        assert!(world.vessel.rcs_enabled);
+        assert!(
+            (world.vessel.mass_props.total_mass_kg - 115.0).abs() < 1.5,
+            "EVA suit total mass should be ~115 kg, got {}",
+            world.vessel.mass_props.total_mass_kg
+        );
+        assert!((world.vessel.pos - ship_pos).length() > 3.0);
+        assert!((world.vessel.pos - ship_pos).length() < 4.0);
+        assert!(world.vessel.monoprop_remaining_kg(&catalog) > 15.0);
+
+        // Switch back to main spacecraft cleanly
+        world.switch_to_vessel(ship_id).expect("switch back to ship");
+        assert_eq!(world.universe.active_vessel_id, ship_id);
+
+        // 4. Warp-to-Apoapsis & Warp-to-Maneuver-Node in eccentric orbit
+        let body = world.body().clone();
+        let r_pe = body.radius_m + 100_000.0;
+        let r_ap = body.radius_m + 300_000.0;
+        let a = 0.5 * (r_pe + r_ap);
+        let v_pe = (body.mu_m3_s2 * (2.0 / r_pe - 1.0 / a)).sqrt();
+        world.vessel.landed = false;
+        world.vessel.pos = DVec3::new(r_pe, 0.0, 0.0);
+        world.vessel.vel = DVec3::new(0.0, 0.0, -v_pe);
+        world.orbit = crate::orbit::KeplerianElements::from_state(
+            world.vessel.pos,
+            world.vessel.vel,
+            body.mu_m3_s2,
+            body.radius_m,
+        );
+        assert!(world.orbit.time_to_apoapsis_s > 600.0);
+        world.warp_to_apoapsis().expect("warp to Ap");
+        let tgt_ap = world.warp_target_met_s.expect("target set");
+        for _ in 0..400 {
+            world.step_frame(0.05);
+            if world.warp_target_met_s.is_none() {
+                break;
+            }
+        }
+        assert!(
+            (world.mission_time_s - tgt_ap).abs() <= 0.6,
+            "warp_to_apoapsis stopped at {}, expected {}",
+            world.mission_time_s,
+            tgt_ap
+        );
+
+        let node_time = world.mission_time_s + 200.0;
+        world.set_maneuver_node(node_time, 120.0, 0.0, 0.0);
+        world.warp_to_maneuver_node().expect("warp to node");
+        for _ in 0..400 {
+            world.step_frame(0.05);
+            if world.warp_target_met_s.is_none() {
+                break;
+            }
+        }
+        assert!(
+            (world.mission_time_s - (node_time - 30.0)).abs() <= 0.6,
+            "warp_to_maneuver_node stopped at {}, expected {}",
+            world.mission_time_s,
+            node_time - 30.0
         );
     }
 }

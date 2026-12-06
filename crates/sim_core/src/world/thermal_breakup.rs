@@ -520,6 +520,7 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
                     uid: 2,
@@ -530,6 +531,7 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
                     uid: 3,
@@ -540,6 +542,7 @@ mod tests {
                     symmetry_count: 4,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    local_rotation_deg: [0.0; 3],
                 },
             ],
         };
@@ -624,6 +627,7 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 0.2,
+                    local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
                     uid: 2,
@@ -634,6 +638,7 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
                     uid: 3,
@@ -644,6 +649,7 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    local_rotation_deg: [0.0; 3],
                 },
             ],
         };

@@ -4,10 +4,11 @@ use super::mesh::{
     StarVertex,
 };
 use super::{
-    AtmoUniforms, EarthUniforms, PlanetRenderParams, SkyUniforms, StarUniforms, TerrainUniforms,
-    ATMO_FRAG_SRC, ATMO_VERT_SRC, CLIPMAP_MAX_ALT_M, CLIPMAP_RINGS, CLIPMAP_SECTORS,
-    EARTH_FRAG_SRC, EARTH_VERT_SRC, SKY_FRAG_SRC, SKY_VERT_SRC, SPHERE_LAT_SEGS, SPHERE_LON_SEGS,
-    STAR_FRAG_SRC, STAR_VERT_SRC, TERRAIN_FRAG_SRC, TERRAIN_VERT_SRC,
+    AtmoUniforms, EarthUniforms, PlanetRenderParams, RingUniforms, SkyUniforms, StarUniforms,
+    TerrainUniforms, ATMO_FRAG_SRC, ATMO_VERT_SRC, CLIPMAP_MAX_ALT_M, CLIPMAP_RINGS,
+    CLIPMAP_SECTORS, EARTH_FRAG_SRC, EARTH_VERT_SRC, RING_FRAG_SRC, RING_VERT_SRC, SKY_FRAG_SRC,
+    SKY_VERT_SRC, SPHERE_LAT_SEGS, SPHERE_LON_SEGS, STAR_FRAG_SRC, STAR_VERT_SRC,
+    TERRAIN_FRAG_SRC, TERRAIN_VERT_SRC,
 };
 use glam::{Mat4, Vec3};
 use glow::HasContext;
@@ -42,6 +43,11 @@ pub struct PlanetGfx {
     atmo_program: glow::Program,
     atmo_uniforms: AtmoUniforms,
 
+    ring_program: glow::Program,
+    ring_uniforms: RingUniforms,
+    ring_vao: glow::VertexArray,
+    ring_vbo: glow::Buffer,
+
     sphere_vao: glow::VertexArray,
     sphere_vbo: glow::Buffer,
     sphere_ebo: glow::Buffer,
@@ -67,62 +73,14 @@ impl PlanetGfx {
             let earth_program = super::compile_program(gl, EARTH_VERT_SRC, EARTH_FRAG_SRC)?;
             let terrain_program = super::compile_program(gl, TERRAIN_VERT_SRC, TERRAIN_FRAG_SRC)?;
             let atmo_program = super::compile_program(gl, ATMO_VERT_SRC, ATMO_FRAG_SRC)?;
+            let ring_program = super::compile_program(gl, RING_VERT_SRC, RING_FRAG_SRC)?;
 
-            let sky_uniforms = SkyUniforms {
-                inv_vp_centered: gl.get_uniform_location(sky_program, "u_inv_vp_centered"),
-                sun_dir: gl.get_uniform_location(sky_program, "u_sun_dir"),
-                local_up: gl.get_uniform_location(sky_program, "u_local_up"),
-                altitude_norm: gl.get_uniform_location(sky_program, "u_altitude_norm"),
-                planet_enabled: gl.get_uniform_location(sky_program, "u_planet_enabled"),
-                time_s: gl.get_uniform_location(sky_program, "u_time_s"),
-            };
-
-            let star_uniforms = StarUniforms {
-                view_proj: gl.get_uniform_location(star_program, "u_view_proj"),
-                time_s: gl.get_uniform_location(star_program, "u_time_s"),
-                star_vis: gl.get_uniform_location(star_program, "u_star_vis"),
-                twinkle_amt: gl.get_uniform_location(star_program, "u_twinkle_amt"),
-            };
-
-            let earth_uniforms = EarthUniforms {
-                view_proj: gl.get_uniform_location(earth_program, "u_view_proj"),
-                planet_center: gl.get_uniform_location(earth_program, "u_planet_center"),
-                radius: gl.get_uniform_location(earth_program, "u_radius"),
-                body_basis: gl.get_uniform_location(earth_program, "u_body_basis"),
-                albedo_tex: gl.get_uniform_location(earth_program, "u_albedo_tex"),
-                aux_tex: gl.get_uniform_location(earth_program, "u_aux_tex"),
-                camera_pos: gl.get_uniform_location(earth_program, "u_camera_pos"),
-                sun_dir: gl.get_uniform_location(earth_program, "u_sun_dir"),
-                time_s: gl.get_uniform_location(earth_program, "u_time_s"),
-                atmo_strength: gl.get_uniform_location(earth_program, "u_atmo_strength"),
-            };
-
-            let terrain_uniforms = TerrainUniforms {
-                view_proj: gl.get_uniform_location(terrain_program, "u_view_proj"),
-                planet_center: gl.get_uniform_location(terrain_program, "u_planet_center"),
-                radius: gl.get_uniform_location(terrain_program, "u_radius"),
-                anchor_up: gl.get_uniform_location(terrain_program, "u_anchor_up"),
-                anchor_east: gl.get_uniform_location(terrain_program, "u_anchor_east"),
-                anchor_north: gl.get_uniform_location(terrain_program, "u_anchor_north"),
-                ksc_offset: gl.get_uniform_location(terrain_program, "u_ksc_offset"),
-                alt_m: gl.get_uniform_location(terrain_program, "u_alt_m"),
-                camera_pos: gl.get_uniform_location(terrain_program, "u_camera_pos"),
-                sun_dir: gl.get_uniform_location(terrain_program, "u_sun_dir"),
-                time_s: gl.get_uniform_location(terrain_program, "u_time_s"),
-                fade_alpha: gl.get_uniform_location(terrain_program, "u_fade_alpha"),
-                engine_light_pos: gl.get_uniform_location(terrain_program, "u_engine_light_pos"),
-                engine_light_col: gl.get_uniform_location(terrain_program, "u_engine_light_col"),
-            };
-
-            let atmo_uniforms = AtmoUniforms {
-                view_proj: gl.get_uniform_location(atmo_program, "u_view_proj"),
-                planet_center: gl.get_uniform_location(atmo_program, "u_planet_center"),
-                radius: gl.get_uniform_location(atmo_program, "u_radius"),
-                atmo_radius: gl.get_uniform_location(atmo_program, "u_atmo_radius"),
-                camera_pos: gl.get_uniform_location(atmo_program, "u_camera_pos"),
-                sun_dir: gl.get_uniform_location(atmo_program, "u_sun_dir"),
-                altitude_norm: gl.get_uniform_location(atmo_program, "u_altitude_norm"),
-            };
+            let sky_uniforms = SkyUniforms::query(gl, sky_program);
+            let star_uniforms = StarUniforms::query(gl, star_program);
+            let earth_uniforms = EarthUniforms::query(gl, earth_program);
+            let terrain_uniforms = TerrainUniforms::query(gl, terrain_program);
+            let atmo_uniforms = AtmoUniforms::query(gl, atmo_program);
+            let ring_uniforms = RingUniforms::query(gl, ring_program);
 
             // 1. Empty VAO for fullscreen sky dome & texture bake triangles
             let sky_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
@@ -204,6 +162,28 @@ impl PlanetGfx {
             gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, star_stride, 28);
             gl.bind_vertex_array(None);
 
+            // 6. Static unit quad VAO/VBO for Jovian equatorial planetary rings (1 draw call)
+            let ring_quad: [[f32; 2]; 6] = [
+                [-1.0, -1.0],
+                [1.0, -1.0],
+                [1.0, 1.0],
+                [-1.0, -1.0],
+                [1.0, 1.0],
+                [-1.0, 1.0],
+            ];
+            let ring_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
+            let ring_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
+            gl.bind_vertex_array(Some(ring_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(ring_vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(&ring_quad),
+                glow::STATIC_DRAW,
+            );
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            gl.bind_vertex_array(None);
+
             Ok(Self {
                 sky_program,
                 sky_uniforms,
@@ -225,6 +205,10 @@ impl PlanetGfx {
                 clipmap_index_count: clip_indices.len() as i32,
                 atmo_program,
                 atmo_uniforms,
+                ring_program,
+                ring_uniforms,
+                ring_vao,
+                ring_vbo,
                 sphere_vao,
                 sphere_vbo,
                 sphere_ebo,
@@ -355,8 +339,8 @@ impl PlanetGfx {
         let sun_dir = safe_sun_dir(planet.sun_dir);
         let has_atmo = planet.atmo_top_radius > planet.radius * 1.0005;
 
-        // Check whether the local 160 km curved terrain clipmap is active (Flight mode in meters, alt < 75 km)
-        let clipmap_info = if planet.radius > 50_000.0 {
+        // Local 160 km KSC curved terrain clipmap is only active on Terran (body_style == 0) in meters
+        let clipmap_info = if planet.body_style == 0 && planet.radius > 50_000.0 {
             let alt_m = (planet.center.length() - planet.radius).max(0.0);
             if alt_m < CLIPMAP_MAX_ALT_M {
                 let fade_alpha = 1.0 - smoothstep_f32(30_000.0, 70_000.0, alt_m);
@@ -447,6 +431,21 @@ impl PlanetGfx {
             }
             if let Some(loc) = &self.earth_uniforms.atmo_strength {
                 gl.uniform_1_f32(Some(loc), if has_atmo { 1.0 } else { 0.0 });
+            }
+            if let Some(loc) = &self.earth_uniforms.body_style {
+                gl.uniform_1_i32(Some(loc), planet.body_style as i32);
+            }
+            if let Some(loc) = &self.earth_uniforms.primary_col {
+                let c = planet.primary_color;
+                gl.uniform_3_f32(Some(loc), c[0], c[1], c[2]);
+            }
+            if let Some(loc) = &self.earth_uniforms.secondary_col {
+                let c = planet.secondary_color;
+                gl.uniform_3_f32(Some(loc), c[0], c[1], c[2]);
+            }
+            if let Some(loc) = &self.earth_uniforms.atmo_tint {
+                let c = planet.atmo_tint;
+                gl.uniform_3_f32(Some(loc), c[0], c[1], c[2]);
             }
 
             gl.bind_vertex_array(Some(self.sphere_vao));
@@ -645,6 +644,10 @@ impl PlanetGfx {
             if let Some(loc) = &self.atmo_uniforms.altitude_norm {
                 gl.uniform_1_f32(Some(loc), planet.altitude_norm.clamp(0.0, 1.0));
             }
+            if let Some(loc) = &self.atmo_uniforms.atmo_tint {
+                let c = planet.atmo_tint;
+                gl.uniform_3_f32(Some(loc), c[0], c[1], c[2]);
+            }
 
             gl.bind_vertex_array(Some(self.sphere_vao));
             gl.draw_elements(
@@ -660,6 +663,64 @@ impl PlanetGfx {
         }
     }
 
+    /// Render translucent banded equatorial planetary rings (e.g. Jovian) with analytic planet shadow.
+    pub fn draw_rings(
+        &self,
+        gl: &glow::Context,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        planet: &PlanetRenderParams,
+    ) {
+        if !planet.enabled || !planet.has_rings || planet.radius <= 0.0 {
+            return;
+        }
+        let vp = view_proj.to_cols_array();
+        let basis = planet.body_basis.to_cols_array();
+        let sun_dir = safe_sun_dir(planet.sun_dir);
+        let p_col = planet.primary_color;
+        let s_col = planet.secondary_color;
+
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(false);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.disable(glow::CULL_FACE);
+
+            gl.use_program(Some(self.ring_program));
+            if let Some(loc) = &self.ring_uniforms.view_proj {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &vp);
+            }
+            if let Some(loc) = &self.ring_uniforms.planet_center {
+                gl.uniform_3_f32(Some(loc), planet.center.x, planet.center.y, planet.center.z);
+            }
+            if let Some(loc) = &self.ring_uniforms.radius {
+                gl.uniform_1_f32(Some(loc), planet.radius);
+            }
+            if let Some(loc) = &self.ring_uniforms.body_basis {
+                gl.uniform_matrix_3_f32_slice(Some(loc), false, &basis);
+            }
+            if let Some(loc) = &self.ring_uniforms.sun_dir {
+                gl.uniform_3_f32(Some(loc), sun_dir.x, sun_dir.y, sun_dir.z);
+            }
+            if let Some(loc) = &self.ring_uniforms.camera_pos {
+                gl.uniform_3_f32(Some(loc), camera_pos.x, camera_pos.y, camera_pos.z);
+            }
+            if let Some(loc) = &self.ring_uniforms.primary_col {
+                gl.uniform_3_f32(Some(loc), p_col[0], p_col[1], p_col[2]);
+            }
+            if let Some(loc) = &self.ring_uniforms.secondary_col {
+                gl.uniform_3_f32(Some(loc), s_col[0], s_col[1], s_col[2]);
+            }
+
+            gl.bind_vertex_array(Some(self.ring_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            gl.depth_mask(true);
+            gl.disable(glow::BLEND);
+        }
+    }
+
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
             gl.delete_program(self.sky_program);
@@ -667,6 +728,7 @@ impl PlanetGfx {
             gl.delete_program(self.earth_program);
             gl.delete_program(self.terrain_program);
             gl.delete_program(self.atmo_program);
+            gl.delete_program(self.ring_program);
             gl.delete_texture(self.earth_albedo_tex);
             gl.delete_texture(self.earth_aux_tex);
             gl.delete_vertex_array(self.sky_vao);
@@ -678,6 +740,8 @@ impl PlanetGfx {
             gl.delete_vertex_array(self.sphere_vao);
             gl.delete_buffer(self.sphere_vbo);
             gl.delete_buffer(self.sphere_ebo);
+            gl.delete_vertex_array(self.ring_vao);
+            gl.delete_buffer(self.ring_vbo);
         }
     }
 }

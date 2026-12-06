@@ -156,6 +156,8 @@ pub struct SimWorld {
     pub fixed_dt: f64,
     pub warp_levels: Vec<f64>,
     pub warp_index: usize,
+    /// Optional target mission elapsed time (s) for Smart Auto-Warp-To (Ap / Maneuver / Launch Window).
+    pub warp_target_met_s: Option<f64>,
     pub sas: SasPid,
     pub autopilot: GravityTurnAutopilot,
     pub manual_attitude_input: DVec3,
@@ -292,6 +294,7 @@ impl SimWorld {
             fixed_dt: 1.0 / 60.0,
             warp_levels: vec![1.0, 2.0, 4.0, 10.0, 50.0, 250.0, 1000.0, 10000.0],
             warp_index: 0,
+            warp_target_met_s: None,
             sas,
             autopilot: GravityTurnAutopilot::default(),
             manual_attitude_input: DVec3::ZERO,
@@ -636,10 +639,26 @@ impl SimWorld {
             .as_ref()
             .map(|a| a.max_altitude_m)
             .unwrap_or(0.0);
-        !self.vessel.landed
-            && alt > atmo_max
-            && self.vessel.current_thrust_n < 1.0
-            && self.vessel.throttle < 1e-4
+        let engines_off = self.vessel.current_thrust_n < 1.0 && self.vessel.throttle < 1e-4;
+        engines_off && (self.vessel.landed || alt > atmo_max)
+    }
+
+    /// Human-readable reason why On-Rails warp is currently blocked, or `None` if allowed.
+    pub fn on_rails_block_reason(&self) -> Option<&'static str> {
+        let body = self.body();
+        let alt = self.vessel.pos.length() - body.radius_m;
+        let atmo_max = body
+            .atmosphere
+            .as_ref()
+            .map(|a| a.max_altitude_m)
+            .unwrap_or(0.0);
+        if self.vessel.current_thrust_n >= 1.0 || self.vessel.throttle >= 1e-4 {
+            Some("Работает двигатель (X — сброс тяги)")
+        } else if !self.vessel.landed && alt <= atmo_max {
+            Some("В атмосфере (доступно выше границы атмосферы)")
+        } else {
+            None
+        }
     }
 
     pub fn effective_warp_mode(&self) -> WarpMode {
@@ -670,12 +689,14 @@ impl SimWorld {
     }
 
     pub fn decrease_warp(&mut self) {
+        self.warp_target_met_s = None;
         if self.warp_index > 0 {
             self.warp_index -= 1;
         }
     }
 
     pub fn reset_warp(&mut self) {
+        self.warp_target_met_s = None;
         self.warp_index = 0;
     }
 

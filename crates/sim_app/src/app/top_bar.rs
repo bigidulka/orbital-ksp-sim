@@ -1,9 +1,10 @@
 use super::{
-    AppScene, OrbitalSimApp, BEZEL_DARK, KSP_CYAN, KSP_GREEN, TEXT_BRIGHT, TILE_BG,
+    AppScene, OrbitalSimApp, BEZEL_DARK, KSP_AMBER, KSP_CYAN, KSP_GREEN, TEXT_BRIGHT, TILE_BG,
 };
 use eframe::egui;
 use egui::{Color32, CornerRadius, Stroke, Vec2};
 use sim_audio::SoundEvent;
+use sim_core::CareerMode;
 
 impl OrbitalSimApp {
     /// Compact KSP 1 Top Bar (~36 px) shared across VAB, Flight, and Map views.
@@ -158,6 +159,14 @@ impl OrbitalSimApp {
                         {
                             self.hot_reload_catalog();
                         }
+                        if ui
+                            .selectable_label(self.show_subassemblies, "Subasm")
+                            .on_hover_text("Open reusable VAB Subassemblies drawer")
+                            .clicked()
+                        {
+                            self.show_subassemblies = !self.show_subassemblies;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        }
                     } else if let Some(world) = &self.world {
                         ui.label(
                             egui::RichText::new(&world.vessel.name)
@@ -190,6 +199,44 @@ impl OrbitalSimApp {
                             if ui.add(launch_btn).clicked() {
                                 self.launch_current_vessel();
                             }
+                        }
+
+                        if ui
+                            .small_button("⚙")
+                            .on_hover_text("Simulation Settings (Graphics / Audio / Gameplay Mode)")
+                            .clicked()
+                        {
+                            self.ui_settings.audio_volume = self.audio_volume;
+                            self.ui_settings.audio_muted = self.audio_muted;
+                            self.ui_settings.career_mode = self.career.mode == CareerMode::Career;
+                            self.settings_open = !self.settings_open;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        }
+
+                        let sci_lbl = if self.career.mode == CareerMode::Career {
+                            format!("★ Sci: {:.0}", self.career.science_points)
+                        } else {
+                            format!("Sci: {:.0}", self.career.science_points)
+                        };
+                        let sci_col = if self.career.mode == CareerMode::Career {
+                            KSP_AMBER
+                        } else {
+                            KSP_CYAN
+                        };
+                        if ui
+                            .selectable_label(
+                                self.show_career_drawer,
+                                egui::RichText::new(sci_lbl)
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5)
+                                    .color(sci_col),
+                            )
+                            .on_hover_text("Open Science / Contracts / Tech Tree / Flags")
+                            .clicked()
+                        {
+                            self.show_career_drawer = !self.show_career_drawer;
+                            self.audio.trigger(SoundEvent::UiClick);
                         }
 
                         let sim_us = self.world.as_ref().map(|w| w.last_step_us).unwrap_or(0.0);

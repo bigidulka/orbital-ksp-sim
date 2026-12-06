@@ -104,7 +104,7 @@ eccentricity = 0.0
 inclination_deg = 0.0
 lan_deg = 0.0
 arg_periapsis_deg = 0.0
-mean_anomaly_epoch_deg = 0.0
+mean_anomaly_epoch_deg = 155.0
 
 [bodies.launch_site]
 name = "Terran Space Center (Pad 39A)"

@@ -238,12 +238,12 @@ pub fn build_hangar_scene_v2(
     geo
 }
 
-/// Render a list of `(part_id, world_pos, symmetry_count)` entries as glowing translucent VAB
-/// hologram ghosts (used for free-floating held subtrees AND parked mid-air KSP 1 ghost assemblies!).
-pub fn append_vab_floating_ghost_parts(
+/// Render a list of `(part_id, world_pos, rot_quat, symmetry_count)` entries as glowing translucent
+/// VAB hologram ghosts (supports live WASD/QE 3D part rotation for held parts & subtrees!).
+pub fn append_vab_floating_ghost_transforms(
     geo: &mut SceneGeometry,
     catalog: &GameCatalog,
-    parts: &[(String, Vec3, u8)],
+    parts: &[(String, Vec3, glam::Quat, u8)],
     valid: bool,
     hovered: bool,
 ) {
@@ -257,7 +257,7 @@ pub fn append_vab_floating_ghost_parts(
         [0.62, 0.16, 0.14, 1.0]
     };
 
-    for (part_id, base_pos, sym_u8) in parts {
+    for (part_id, base_pos, rot_q, sym_u8) in parts {
         let Some(def) = catalog.part(part_id) else {
             continue;
         };
@@ -277,7 +277,9 @@ pub fn append_vab_floating_ghost_parts(
             } else {
                 *base_pos
             };
-            let part_mat = Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
+            let part_mat = Mat4::from_translation(pos)
+                * Mat4::from_rotation_y(-angle)
+                * Mat4::from_quat(*rot_q);
             stamp_cached_mesh(&mut geo.solid_vertices, &cached, part_mat, ghost_tint);
             for v in &cached.vertices {
                 let wp = part_mat.transform_point3(Vec3::from_array(v.pos));
@@ -290,6 +292,80 @@ pub fn append_vab_floating_ghost_parts(
                 });
             }
         }
+    }
+}
+
+/// Render a list of `(part_id, world_pos, symmetry_count)` entries as glowing translucent VAB
+/// hologram ghosts (used for free-floating held subtrees AND parked mid-air KSP 1 ghost assemblies!).
+#[allow(dead_code)]
+pub fn append_vab_floating_ghost_parts(
+    geo: &mut SceneGeometry,
+    catalog: &GameCatalog,
+    parts: &[(String, Vec3, u8)],
+    valid: bool,
+    hovered: bool,
+) {
+    let lifted: Vec<(String, Vec3, glam::Quat, u8)> = parts
+        .iter()
+        .map(|(id, p, s)| (id.clone(), *p, glam::Quat::IDENTITY, *s))
+        .collect();
+    append_vab_floating_ghost_transforms(geo, catalog, &lifted, valid, hovered);
+}
+
+/// Render planted surface mission flags (`sim_core::SurfaceFlag`) on the current celestial body.
+pub fn append_surface_flags(
+    geo: &mut SceneGeometry,
+    world: &SimWorld,
+    flags: &[sim_core::SurfaceFlag],
+) {
+    if flags.is_empty() {
+        return;
+    }
+    let body = world.body();
+    let up_d = world.vessel.pos.normalize_or(glam::DVec3::X);
+    let east_d = glam::DVec3::Y.cross(up_d).normalize_or(glam::DVec3::NEG_Z);
+    let north_d = up_d.cross(east_d).normalize_or(glam::DVec3::Y);
+    let world_to_local = glam::DMat3::from_cols(east_d, up_d, -north_d).transpose();
+    let planet_rot = glam::DQuat::from_rotation_y(world.planet_rotation_rad());
+
+    for f in flags {
+        if f.body_id != world.body_id {
+            continue;
+        }
+        let dir_bf = glam::DVec3::from_array(f.body_fixed_dir).normalize_or(glam::DVec3::X);
+        let dir_w = planet_rot * dir_bf;
+        let flag_w = dir_w * (body.radius_m + f.altitude_m);
+        let rel_w = flag_w - world.vessel.pos;
+        if rel_w.length_squared() > 25_000.0 * 25_000.0 {
+            continue;
+        }
+        let base = (world_to_local * rel_w).as_vec3();
+        let up = (world_to_local * dir_w).as_vec3().normalize_or(Vec3::Y);
+        let q = glam::Quat::from_rotation_arc(Vec3::Y, up);
+        let m = Mat4::from_translation(base) * Mat4::from_quat(q);
+        // Metallic flagpole + aerospace banner
+        push_frustum(
+            &mut geo.solid_vertices,
+            m * Mat4::from_translation(Vec3::new(0.0, 1.35, 0.0)),
+            0.035,
+            0.045,
+            2.7,
+            8,
+            [0.86, 0.88, 0.92, 0.0],
+            [0.64, 0.68, 0.74, 0.0],
+        );
+        push_box(
+            &mut geo.solid_vertices,
+            m * Mat4::from_translation(Vec3::new(0.62, 2.28, 0.0)),
+            Vec3::new(1.22, 0.72, 0.05),
+            [0.14, 0.44, 0.88, 0.25],
+        );
+        push_box(
+            &mut geo.solid_vertices,
+            m * Mat4::from_translation(Vec3::new(0.62, 2.28, 0.0)),
+            Vec3::new(0.42, 0.42, 0.07),
+            [0.98, 0.76, 0.18, 0.35],
+        );
     }
 }
 
@@ -490,6 +566,23 @@ pub fn build_hangar_scene_v2_into(
     }
 }
 
+/// Map a celestial `BodyDef` to its procedural multi-world shader style (`0..=5`) & ring flag.
+pub fn planet_body_style(body: &BodyDef) -> (u32, bool) {
+    if body.launch_site.is_some() || body.id == "terran" {
+        (0, false) // 4K baked Earth/Terran
+    } else if body.id == "ares" {
+        (1, false) // Rusty desert + polar CO2 caps
+    } else if body.id == "cythera" {
+        (2, false) // Swirling Venusian violet-gold cloud bands
+    } else if body.id == "jovian" {
+        (3, true) // Banded gas giant + equatorial rings!
+    } else if body.id == "thalassa" {
+        (4, false) // Ocean moon with archipelagos & clouds
+    } else {
+        (5, false) // Cratered airless regolith/ice (Selene, Glacies, Pyros, Deimos, Cryon)
+    }
+}
+
 /// Build matching GPU `PlanetRenderParams` for the floating-origin Flight view.
 pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
     let body = world.body();
@@ -507,7 +600,7 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
     let local_to_world = glam::DMat3::from_cols(east_d, up_d, -north_d);
     let world_to_local = local_to_world.transpose();
 
-    let sun_world = glam::DVec3::new(0.75, 0.35, 0.56).normalize();
+    let sun_world = world.sun_direction_world();
     let sun_local = (world_to_local * sun_world).as_vec3().normalize();
 
     let planet_center_local = (world_to_local * (-world.vessel.pos)).as_vec3();
@@ -537,6 +630,7 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
         world_to_local.y_axis.as_vec3(),
         world_to_local.z_axis.as_vec3(),
     );
+    let (body_style, has_rings) = planet_body_style(body);
 
     PlanetRenderParams {
         enabled: true,
@@ -550,6 +644,15 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
         altitude_norm,
         draw_stars: true,
         is_map_mode: false,
+        body_style,
+        primary_color: body.surface_color,
+        secondary_color: body.land_color,
+        atmo_tint: if body.atmosphere.is_some() {
+            body.atmo_color
+        } else {
+            [0.0, 0.0, 0.0]
+        },
+        has_rings,
     }
 }
 
@@ -595,7 +698,8 @@ pub fn build_map_planet_params_focused(
     let body = world.catalog.body(focus_body_id).unwrap_or_else(|| world.body());
     let (scale_m, _, _, _) = map_scale_for_body(body);
     let r_u = (body.radius_m / scale_m) as f32;
-    let use_earth_shader = body.launch_site.is_some();
+    // Use procedural GPU `PlanetGfx` for ALL 10 planets & moons (only the star `sol` uses the emissive sphere + corona!)
+    let use_planet_shader = body.parent_id.is_some();
 
     let atmo_top_radius = if let Some(atmo) = &body.atmosphere {
         ((body.radius_m + atmo.max_altitude_m) / scale_m) as f32
@@ -608,23 +712,34 @@ pub fn build_map_planet_params_focused(
     } else {
         0.0
     };
+    let (body_style, has_rings) = planet_body_style(body);
+    let sun_dir = world.sun_direction_world().as_vec3().normalize();
 
     PlanetRenderParams {
-        enabled: use_earth_shader,
+        enabled: use_planet_shader,
         center: Vec3::ZERO,
-        radius: r_u.max(1.0),
-        atmo_top_radius: atmo_top_radius.max(if body.atmosphere.is_some() {
-            r_u * 1.045
+        radius: r_u.max(25.0),
+        atmo_top_radius: if body.atmosphere.is_some() {
+            atmo_top_radius.max(r_u * 1.045)
         } else {
-            r_u
-        }),
+            r_u.max(25.0)
+        },
         rotation_rad: rot_rad,
         body_basis: glam::Mat3::from_rotation_y(rot_rad),
-        sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize(),
+        sun_dir,
         time_s,
         altitude_norm: 1.0,
         draw_stars: true,
         is_map_mode: true,
+        body_style,
+        primary_color: body.surface_color,
+        secondary_color: body.land_color,
+        atmo_tint: if body.atmosphere.is_some() {
+            body.atmo_color
+        } else {
+            [0.0, 0.0, 0.0]
+        },
+        has_rings,
     }
 }
 
@@ -691,7 +806,7 @@ pub fn build_flight_scene_with_fx_into(
     let local_to_world = glam::DMat3::from_cols(east_d, up_d, -north_d);
     let world_to_local = local_to_world.transpose();
 
-    let sun_world = glam::DVec3::new(0.75, 0.35, 0.56).normalize();
+    let sun_world = world.sun_direction_world();
     let sun_local = (world_to_local * sun_world).as_vec3().normalize();
     geo.sun_dir = sun_local;
 
@@ -1159,7 +1274,7 @@ pub fn build_map_scene_focused_with_helio_into(
 ) {
     geo.clear();
     geo.clear_color = [0.015, 0.020, 0.038, 1.0];
-    geo.sun_dir = Vec3::new(0.75, 0.35, 0.56).normalize();
+    geo.sun_dir = world.sun_direction_world().as_vec3().normalize();
 
     let focus_body = world
         .catalog
@@ -1167,7 +1282,8 @@ pub fn build_map_scene_focused_with_helio_into(
         .unwrap_or_else(|| world.body());
     let (scale_m, _, _, _) = map_scale_for_body(focus_body);
     let is_star_focus = focus_body.parent_id.is_none();
-    let is_home_shader = focus_body.launch_site.is_some();
+    // All 10 planets & moons use GPU `PlanetGfx` multi-world procedural shaders; only the star `sol` uses the emissive sphere + corona!
+    let is_gpu_planet = !is_star_focus;
 
     let r_focus_u = (focus_body.radius_m / scale_m) as f32;
     let vis_focus_r = if is_star_focus {
@@ -1187,8 +1303,8 @@ pub fn build_map_scene_focused_with_helio_into(
     // 1. Shift heliocentric positions of all 11 celestial bodies relative to `focus_body`
     let focus_helio = helio.get(&focus_body.id).copied().unwrap_or(DVec3::ZERO);
 
-    // Focused body sphere (skip for homeworld where GPU `PlanetGfx` draws the textured Earth sphere!)
-    if !is_home_shader {
+    // Focused body sphere (only for the Star `sol`; planets & moons render via GPU `PlanetGfx`!)
+    if !is_gpu_planet {
         let fc = focus_body.surface_color;
         let emissive = if is_star_focus { 1.0 } else { 0.0 };
         push_uv_sphere(
@@ -1740,9 +1856,18 @@ fn append_runtime_part_instanced_with_fx<'a>(
         } else {
             Mat4::IDENTITY
         };
+        let user_rot = if part.local_rotation_deg != [0.0; 3] {
+            let rx = part.local_rotation_deg[0].to_radians();
+            let ry = part.local_rotation_deg[1].to_radians();
+            let rz = part.local_rotation_deg[2].to_radians();
+            Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::YXZ, ry, rx, rz))
+        } else {
+            Mat4::IDENTITY
+        };
         let part_mat = vessel_mat
             * Mat4::from_translation(pos)
             * Mat4::from_rotation_y(-angle)
+            * user_rot
             * leg_fold;
 
         inst_items.push((
@@ -1750,6 +1875,56 @@ fn append_runtime_part_instanced_with_fx<'a>(
             catalog_rev,
             PartInstanceGpu::with_tint(part_mat, tint_rgba),
         ));
+
+        // 3D Procedural Payload Fairing Clamshell Shroud (rendered until staged/jettisoned!)
+        if !part.fairing_jettisoned {
+            for m in &def.modules {
+                if let PartModule::Fairing {
+                    fairing_radius_m,
+                    fairing_height_m,
+                    ..
+                } = m
+                {
+                    let fr = *fairing_radius_m as f32;
+                    let fh = *fairing_height_m as f32;
+                    let base_y = (def.dimensions.height as f32) * 0.5;
+                    let cyl_h = fh * 0.62;
+                    let cone_h = fh * 0.38;
+                    let white_shell = [0.92, 0.93, 0.95, 0.0];
+                    let band_col = [0.22, 0.25, 0.30, 0.0];
+                    push_frustum(
+                        solid,
+                        part_mat * Mat4::from_translation(Vec3::new(0.0, base_y + cyl_h * 0.5, 0.0)),
+                        fr,
+                        fr,
+                        cyl_h,
+                        18,
+                        white_shell,
+                        white_shell,
+                    );
+                    push_frustum(
+                        solid,
+                        part_mat * Mat4::from_translation(Vec3::new(0.0, base_y + 0.08, 0.0)),
+                        fr * 1.01,
+                        fr * 1.01,
+                        0.12,
+                        18,
+                        band_col,
+                        band_col,
+                    );
+                    push_frustum(
+                        solid,
+                        part_mat * Mat4::from_translation(Vec3::new(0.0, base_y + cyl_h + cone_h * 0.5, 0.0)),
+                        0.08,
+                        fr,
+                        cone_h,
+                        18,
+                        white_shell,
+                        white_shell,
+                    );
+                }
+            }
+        }
 
         // Record active ablating parts for GPU heat-shield spark emission
         if part.ablation_rate_kg_s > 1e-4 {

@@ -15,6 +15,7 @@ pub mod action_groups;
 pub mod aero;
 pub mod atmosphere;
 pub mod autopilot;
+pub mod career;
 pub mod craft;
 pub mod electrical;
 pub mod maneuver;
@@ -33,14 +34,19 @@ pub use action_groups::{ActionGroupBank, ActionGroupBinding, ActionKind};
 pub use aero::{AeroForces, AeroState};
 pub use atmosphere::{sample_atmosphere, AtmoSample};
 pub use autopilot::{AscentPhase, AutopilotMode, ControlCommand, GravityTurnAutopilot, SasMode, SasPid};
+pub use career::{
+    body_science_multiplier, classify_situation, situation_multiplier, CareerMode, CareerState,
+    Contract, ScienceReport, ScienceSituation, SurfaceFlag, TechNode,
+};
 pub use craft::{DebrisBody, MassProperties, RuntimePart, Vessel};
 pub use electrical::{
     is_in_planet_shadow, step_asparagus_crossfeed, step_electrical_system, transfer_propellant,
     PowerState,
 };
 pub use maneuver::{
-    body_soi_radius_m, create_lunar_transfer_node, predict_maneuver, predict_soi_encounter,
-    ManeuverNode, ManeuverPrediction, SoiEncounter,
+    body_soi_radius_m, create_lunar_transfer_node, plan_interplanetary_transfer, predict_maneuver,
+    predict_soi_encounter, InterplanetaryTransferPlan, ManeuverNode, ManeuverPrediction,
+    SoiEncounter,
 };
 pub use nbody::{
     compute_lagrange_l1_l2_l4_l5, compute_suicide_burn, nbody_gravity_accel, step_yoshida4_nbody,

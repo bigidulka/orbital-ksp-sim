@@ -1,6 +1,7 @@
 use super::snapping::compute_snap_offset;
 use super::{
-    collect_subtree_preorder, sanitize_symmetry, DetachedSubtree, HangarState, SnapTarget,
+    collect_subtree_preorder, sanitize_symmetry, wrap_angle_deg, DetachedSubtree, HangarState,
+    SnapTarget,
 };
 use sim_data::{AttachMode, AttachNodeKind, GameCatalog, PartInstance};
 use std::collections::{HashMap, HashSet};
@@ -76,6 +77,7 @@ impl HangarState {
             parent_uid: Some(parent_uid),
             attach_mode: mode,
             local_offset: offset,
+            local_rotation_deg: self.held_rotation_deg,
             symmetry_count: sym,
             stage_index,
             fuel_fill_ratio: 1.0,
@@ -131,6 +133,7 @@ impl HangarState {
             parent_uid: Some(snap.parent_uid),
             attach_mode: snap.attach_mode,
             local_offset: snap.local_offset,
+            local_rotation_deg: self.held_rotation_deg,
             symmetry_count: sym,
             stage_index,
             fuel_fill_ratio: 1.0,
@@ -233,6 +236,7 @@ impl HangarState {
                     parent_uid: Some(clone_parent_uid),
                     attach_mode: clone_mode,
                     local_offset: clone_offset,
+                    local_rotation_deg: orig.local_rotation_deg,
                     symmetry_count: sym,
                     stage_index: orig.stage_index,
                     fuel_fill_ratio: orig.fuel_fill_ratio,
@@ -248,6 +252,7 @@ impl HangarState {
                     parent_uid: mapped_parent,
                     attach_mode: orig.attach_mode,
                     local_offset: orig.local_offset,
+                    local_rotation_deg: orig.local_rotation_deg,
                     symmetry_count: orig.symmetry_count,
                     stage_index: orig.stage_index,
                     fuel_fill_ratio: orig.fuel_fill_ratio,
@@ -509,6 +514,11 @@ impl HangarState {
         placed_parts[0].attach_mode = snap.attach_mode;
         placed_parts[0].local_offset = snap.local_offset;
         placed_parts[0].symmetry_count = sym;
+        for ax in 0..3 {
+            placed_parts[0].local_rotation_deg[ax] = wrap_angle_deg(
+                placed_parts[0].local_rotation_deg[ax] + self.held_rotation_deg[ax],
+            );
+        }
 
         self.push_undo_snapshot(subtree.original_blueprint.clone());
         self.blueprint.parts.extend(placed_parts);

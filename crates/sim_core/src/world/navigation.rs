@@ -247,6 +247,7 @@ impl SimWorld {
             fixed_dt: 1.0 / 60.0,
             warp_levels: vec![1.0, 2.0, 4.0, 10.0, 50.0, 250.0, 1000.0, 10000.0],
             warp_index: snap.warp_index.min(7),
+            warp_target_met_s: None,
             sas,
             autopilot,
             manual_attitude_input: DVec3::ZERO,
@@ -489,5 +490,169 @@ impl SimWorld {
             resolve(id, &self.catalog, self.mission_time_s, &mut cache, 0);
         }
         cache
+    }
+
+    /// True heliocentric direction vector from the current body (or vessel when orbiting `sol`)
+    /// toward the root star `sol` in planet-centered inertial world coordinates (zero allocation).
+    pub fn sun_direction_world(&self) -> DVec3 {
+        let mut cur_id = self.body_id.as_str();
+        let mut helio_pos = DVec3::ZERO;
+        let mut is_root_star = true;
+
+        for _ in 0..8 {
+            let Some(body) = self.catalog.body(cur_id) else {
+                break;
+            };
+            match (&body.parent_id, &body.orbit) {
+                (Some(parent_id), Some(orb)) => {
+                    is_root_star = false;
+                    let parent_mu = self
+                        .catalog
+                        .body(parent_id)
+                        .map(|p| p.mu_m3_s2)
+                        .unwrap_or(0.0);
+                    let (rel_pos, _) = body_orbit_state_at(orb, parent_mu, self.mission_time_s);
+                    helio_pos += rel_pos;
+                    cur_id = parent_id.as_str();
+                }
+                _ => break,
+            }
+        }
+
+        if is_root_star {
+            return (-self.vessel.pos).normalize_or(DVec3::X);
+        }
+
+        let to_sol = -helio_pos;
+        if to_sol.length_squared() > 1.0 {
+            let dir = to_sol.normalize();
+            // Subtle ~11.5 deg axial obliquity so polar caps & continents sculpt cleanly while
+            // preserving true sunrise, high noon, sunset, and starry night every rotation.
+            (dir + DVec3::Y * 0.20).normalize()
+        } else {
+            DVec3::new(1.0, 0.20, 0.0).normalize()
+        }
+    }
+
+    /// Spawn a compact 115 kg EVA astronaut jetpack beside the active vessel and switch control to it.
+    pub fn spawn_eva_astronaut(&mut self) -> Result<u64, String> {
+        if self.vessel.destroyed {
+            return Err("Cannot start EVA from a destroyed spacecraft".to_string());
+        }
+        let body_id = self.body_id.clone();
+        let parent_pos = self.vessel.pos;
+        let parent_vel = self.vessel.vel;
+        let parent_rot = self.vessel.rot;
+        let parent_landed = self.vessel.landed;
+        let parent_splashed = self.vessel.splashed;
+
+        let part_id = if self.catalog.part("probe_octo").is_some() {
+            "probe_octo"
+        } else if self.catalog.part("pod_mk1").is_some() {
+            "pod_mk1"
+        } else {
+            return Err("No base command part available in catalog for EVA suit".to_string());
+        };
+        let bp = sim_data::VesselBlueprint {
+            name: "EVA Astronaut (Jetpack)".to_string(),
+            description: "Compact 115 kg EVA pressure suit with 400 m/s monopropellant jetpack."
+                .to_string(),
+            target_body_id: body_id.clone(),
+            parts: vec![sim_data::PartInstance {
+                uid: 1,
+                part_id: part_id.to_string(),
+                parent_uid: None,
+                attach_mode: sim_data::AttachMode::Root,
+                local_offset: [0.0, 0.0, 0.0],
+                local_rotation_deg: [0.0, 0.0, 0.0],
+                symmetry_count: 1,
+                stage_index: 0,
+                fuel_fill_ratio: 1.0,
+            }],
+        };
+        let mut eva = crate::craft::Vessel::from_blueprint(&bp, &self.catalog)?;
+        let mono_density = self
+            .catalog
+            .resource("monoprop")
+            .map(|r| r.density_kg_per_m3)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(1004.0);
+        let target_prop_kg = 115.0 * (1.0 - (-400.0 / (crate::craft::RCS_ISP_S * crate::G0)).exp());
+        let mono_vol_m3 = target_prop_kg / mono_density;
+        if let Some(root) = eva.parts.first_mut() {
+            root.capacities_m3.insert("monoprop".to_string(), mono_vol_m3);
+            root.resources_m3.insert("monoprop".to_string(), mono_vol_m3);
+        }
+        let side_dir = if parent_landed {
+            let up = parent_pos.normalize_or(DVec3::Y);
+            DVec3::Y.cross(up).normalize_or(DVec3::X)
+        } else {
+            (parent_rot * DVec3::X).normalize_or(DVec3::X)
+        };
+        eva.pos = parent_pos + side_dir * 3.5;
+        eva.vel = if parent_landed {
+            DVec3::new(0.0, self.body().angular_velocity_rad_s(), 0.0).cross(eva.pos)
+        } else {
+            parent_vel
+        };
+        eva.rot = parent_rot;
+        eva.ang_vel = DVec3::ZERO;
+        eva.landed = parent_landed;
+        eva.splashed = parent_splashed;
+        eva.rcs_enabled = true;
+        eva.recompute_mass_properties(&self.catalog);
+
+        self.sync_active_to_universe();
+        let eva_id = self.universe.spawn_background_vessel(body_id, eva, false);
+        self.switch_to_vessel(eva_id)?;
+        self.record_event(
+            FlightEventKind::Stage,
+            format!("EVA started! Astronaut #{eva_id} ready (U + H/N/I/J/K/L jetpack)"),
+        );
+        Ok(eva_id)
+    }
+
+    /// Start smart auto-warp to a future mission elapsed time `target_met_s` (smooth ramp-down, zero overshoot).
+    pub fn start_warp_to(&mut self, target_met_s: f64) -> Result<(), String> {
+        if let Some(reason) = self.on_rails_block_reason() {
+            return Err(reason.to_string());
+        }
+        if !target_met_s.is_finite() || target_met_s <= self.mission_time_s + 2.0 {
+            return Err("Целевое время варпа уже достигнуто или слишком близко".to_string());
+        }
+        self.warp_target_met_s = Some(target_met_s);
+        Ok(())
+    }
+
+    /// Auto-warp to 15 s before Apoapsis (requires valid elliptic orbit with T-Ap > 20 s).
+    pub fn warp_to_apoapsis(&mut self) -> Result<(), String> {
+        if !self.orbit.valid || self.orbit.is_hyperbolic || !self.orbit.time_to_apoapsis_s.is_finite()
+        {
+            return Err("Нет замкнутой эллиптической орбиты для варпа к апоцентру".to_string());
+        }
+        if self.orbit.time_to_apoapsis_s <= 20.0 {
+            return Err("Апоцентр уже ближе 20 с".to_string());
+        }
+        let target = self.mission_time_s + self.orbit.time_to_apoapsis_s - 15.0;
+        self.start_warp_to(target)
+    }
+
+    /// Auto-warp to 30 s before the active maneuver node (requires node > 35 s away).
+    pub fn warp_to_maneuver_node(&mut self) -> Result<(), String> {
+        let Some(node) = &self.maneuver_node else {
+            return Err("Нет активного узла манёвра".to_string());
+        };
+        let t_to_node = node.burn_time_s - self.mission_time_s;
+        if t_to_node <= 35.0 {
+            return Err("Узел манёвра уже ближе 35 с".to_string());
+        }
+        let target = node.burn_time_s - 30.0;
+        self.start_warp_to(target)
+    }
+
+    /// Cancel any active smart auto-warp and return immediately to 1× real-time.
+    pub fn cancel_warp_to(&mut self) {
+        self.warp_target_met_s = None;
+        self.warp_index = 0;
     }
 }

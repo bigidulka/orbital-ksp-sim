@@ -99,6 +99,8 @@ impl OrbitalSimApp {
         let mut revert_to_pad = false;
         let mut go_to_vab = false;
         let mut toggle_map = false;
+        let mut plant_flag_req = false;
+        let mut run_science_req = false;
         let mut new_toast: Option<String> = None;
 
         // 1. Top-Center: Mechanical Altimeter + Atmosphere Strip + V/S Analog Dial
@@ -108,14 +110,14 @@ impl OrbitalSimApp {
                 draw_ksp_altimeter(ui, &telem, atmo_max);
             });
 
-        // 2. Top-Left: Compact MET + Clickable Warp Chevrons + Pause Pill
+        // 2. Top-Left: Compact MET + Clickable Warp Chevrons + Smart Warp-To + Pause Pill
         let can_rails = world.can_on_rails_warp();
+        let rails_reason = world.on_rails_block_reason().unwrap_or("Недоступно");
         let cur_warp_idx = world.warp_index;
         let warp_mode = world.effective_warp_mode();
+        let warp_factor = world.effective_warp_factor();
         let met_s = telem.mission_time_s.max(0.0) as u64;
-        let hrs = met_s / 3600;
-        let mins = (met_s % 3600) / 60;
-        let secs = met_s % 60;
+        let (hrs, mins, secs) = (met_s / 3600, (met_s % 3600) / 60, met_s % 60);
 
         egui::Area::new(egui::Id::new("ksp_flight_met_warp"))
             .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 42.0))
@@ -128,21 +130,11 @@ impl OrbitalSimApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
-                            ui.label(
-                                egui::RichText::new(format!("T+{hrs:02}:{mins:02}:{secs:02}"))
-                                    .monospace()
-                                    .strong()
-                                    .size(11.5)
-                                    .color(KSP_GREEN),
-                            );
+                            ui.label(egui::RichText::new(format!("T+{hrs:02}:{mins:02}:{secs:02}")).monospace().strong().size(11.5).color(KSP_GREEN));
                             ui.separator();
 
                             let pause_lbl = if self.flight_paused { "▶" } else { "⏸" };
-                            if ui
-                                .selectable_label(self.flight_paused, pause_lbl)
-                                .on_hover_text("Pause / Resume [P]")
-                                .clicked()
-                            {
+                            if ui.selectable_label(self.flight_paused, pause_lbl).on_hover_text("Pause / Resume [P]").clicked() {
                                 self.flight_paused = !self.flight_paused;
                                 ui_clicked = true;
                             }
@@ -151,35 +143,77 @@ impl OrbitalSimApp {
                                 let allowed = idx <= 2 || can_rails;
                                 let active = cur_warp_idx == idx;
                                 let active_col = if active {
-                                    if warp_mode == WarpMode::OnRails {
-                                        KSP_CYAN
-                                    } else {
-                                        KSP_GREEN
-                                    }
-                                } else {
-                                    TEXT_MUTED
-                                };
+                                    if warp_mode == WarpMode::OnRails { KSP_CYAN } else { KSP_GREEN }
+                                } else { TEXT_MUTED };
                                 let btn = egui::Button::new(
-                                    egui::RichText::new(lbl)
-                                        .monospace()
-                                        .size(9.5)
-                                        .color(if allowed { active_col } else { BEZEL_DARK }),
+                                    egui::RichText::new(lbl).monospace().size(9.5).color(if allowed { active_col } else { BEZEL_DARK }),
                                 )
-                                .fill(if active {
-                                    Color32::from_rgb(36, 48, 62)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
+                                .fill(if active { Color32::from_rgb(36, 48, 62) } else { Color32::TRANSPARENT })
                                 .min_size(Vec2::new(22.0, 18.0));
 
-                                if ui.add_enabled(allowed, btn).clicked() {
+                                let r = ui.add_enabled(allowed, btn);
+                                if idx > 2 && !can_rails {
+                                    r.on_disabled_hover_text(rails_reason);
+                                } else if r.clicked() {
+                                    world.warp_target_met_s = None;
                                     world.warp_index = idx;
+                                    ui_clicked = true;
+                                }
+                            }
+
+                            ui.separator();
+                            let can_ap = can_rails
+                                && world.orbit.valid
+                                && !world.orbit.is_hyperbolic
+                                && !world.vessel.landed
+                                && world.orbit.time_to_apoapsis_s > 20.0;
+                            let ap_btn = egui::Button::new(egui::RichText::new("→Ap").monospace().size(9.2)).min_size(Vec2::new(28.0, 18.0));
+                            if ui.add_enabled(can_ap, ap_btn).on_hover_text("Auto-warp to 15s before Apoapsis").on_disabled_hover_text(if !can_rails { rails_reason } else { "Нужна замкнутая орбита (T-Ap > 20s)" }).clicked() {
+                                if let Err(e) = world.warp_to_apoapsis() { new_toast = Some(e); }
+                                ui_clicked = true;
+                            }
+                            let can_node = can_rails && world.maneuver_node.is_some();
+                            let nd_btn = egui::Button::new(egui::RichText::new("→Node").monospace().size(9.2)).min_size(Vec2::new(38.0, 18.0));
+                            if ui.add_enabled(can_node, nd_btn).on_hover_text("Auto-warp to 30s before Maneuver Node").on_disabled_hover_text(if !can_rails { rails_reason } else { "Нет активного узла манёвра" }).clicked() {
+                                if let Err(e) = world.warp_to_maneuver_node() { new_toast = Some(e); }
+                                ui_clicked = true;
+                            }
+                            if world.warp_target_met_s.is_some() {
+                                let stop_btn = egui::Button::new(egui::RichText::new("STOP").monospace().strong().size(9.2).color(Color32::from_rgb(16, 18, 22))).fill(KSP_AMBER).min_size(Vec2::new(34.0, 18.0));
+                                if ui.add(stop_btn).on_hover_text("Cancel smart warp -> 1×").clicked() {
+                                    world.cancel_warp_to();
                                     ui_clicked = true;
                                 }
                             }
                         });
                     });
             });
+
+        // On-Rails cyan banner so player ALWAYS sees why attitude/throttle are frozen & how to drop to 1×
+        if warp_mode == WarpMode::OnRails {
+            egui::Area::new(egui::Id::new("ksp_on_rails_banner"))
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 88.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(12, 30, 44, 232))
+                        .stroke(Stroke::new(1.2_f32, KSP_CYAN))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "ON RAILS · {:.0}×  (управление заморожено — [,] или WASD для 1×)",
+                                    warp_factor
+                                ))
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(KSP_CYAN),
+                            );
+                        });
+                });
+        }
 
         // 3. Left Edge: Slim Orange-Tabbed KSP 1 Staging Column (zero-alloc scratch + cached `flight_dv`!)
         let next_stage = world.vessel.next_stage.unwrap_or(0);
@@ -299,76 +333,30 @@ impl OrbitalSimApp {
                                 world.toggle_solar_panels();
                                 ui_clicked = true;
                             }
-                            if draw_toolbar_icon(
-                                ui,
-                                "DCK",
-                                self.show_fleet_docking || telem.tracked_vessel_count > 1,
-                                KSP_GREEN,
-                                "Fleet, Rendezvous & Docking Control",
-                            )
-                            .clicked()
-                            {
+                            if draw_toolbar_icon(ui, "DCK", self.show_fleet_docking || telem.tracked_vessel_count > 1, KSP_GREEN, "Fleet, Rendezvous, EVA & Docking Control").clicked() {
                                 self.show_fleet_docking = !self.show_fleet_docking;
                                 ui_clicked = true;
                             }
+                            if draw_toolbar_icon(ui, "SCI", self.show_career_drawer, KSP_CYAN, "Science, Contracts, Tech Tree & Surface Flags").clicked() {
+                                self.show_career_drawer = !self.show_career_drawer;
+                                ui_clicked = true;
+                            }
                             if telem.has_landing_legs {
-                                if draw_toolbar_icon(
-                                    ui,
-                                    "LEG",
-                                    telem.landing_legs_deployed,
-                                    KSP_AMBER,
-                                    if telem.landing_legs_deployed {
-                                        "Landing Legs DEPLOYED — click or [L] to retract"
-                                    } else {
-                                        "Landing Legs RETRACTED — click or [L] to deploy"
-                                    },
-                                )
-                                .clicked()
-                                {
+                                let leg_tip = if telem.landing_legs_deployed { "Landing Legs DEPLOYED — click or [L] to retract" } else { "Landing Legs RETRACTED — click or [L] to deploy" };
+                                if draw_toolbar_icon(ui, "LEG", telem.landing_legs_deployed, KSP_AMBER, leg_tip).clicked() {
                                     world.toggle_landing_legs();
                                     ui_clicked = true;
                                 }
                             }
                             ui.separator();
-                            if draw_toolbar_icon(
-                                ui,
-                                "F5",
-                                false,
-                                KSP_GREEN,
-                                "Quicksave Flight State [F5]",
-                            )
-                            .clicked()
-                            {
+                            if draw_toolbar_icon(ui, "F5", false, KSP_GREEN, "Quicksave Flight State [F5]").clicked() {
                                 if world.quicksave_to_path(&self.quicksave_path).is_ok() {
-                                    world.record_event(
-                                        FlightEventKind::Stage,
-                                        format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s),
-                                    );
+                                    world.record_event(FlightEventKind::Stage, format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s));
                                     ui_clicked = true;
                                 }
                             }
-                            if draw_toolbar_icon(
-                                ui,
-                                "PAD",
-                                false,
-                                KSP_ORANGE_BRIGHT,
-                                "Revert to Launchpad",
-                            )
-                            .clicked()
-                            {
-                                revert_to_pad = true;
-                            }
-                            if draw_toolbar_icon(
-                                ui,
-                                "VAB",
-                                false,
-                                TEXT_BRIGHT,
-                                "Return to VAB [Esc]",
-                            )
-                            .clicked()
-                            {
-                                go_to_vab = true;
-                            }
+                            if draw_toolbar_icon(ui, "PAD", false, KSP_ORANGE_BRIGHT, "Revert to Launchpad").clicked() { revert_to_pad = true; }
+                            if draw_toolbar_icon(ui, "VAB", false, TEXT_BRIGHT, "Return to VAB").clicked() { go_to_vab = true; }
                         });
                     });
             });
@@ -449,7 +437,9 @@ impl OrbitalSimApp {
                 toolbar_w,
                 right_drawer_bottom,
                 &mut self.show_maneuver_planner,
+                &mut self.interplanetary_plan,
                 &mut ui_clicked,
+                &mut new_toast,
             );
         }
 
@@ -459,7 +449,10 @@ impl OrbitalSimApp {
                 world,
                 &telem,
                 &mut self.show_fleet_docking,
+                &mut plant_flag_req,
+                &mut run_science_req,
                 &mut ui_clicked,
+                &mut new_toast,
             );
         }
 
@@ -704,20 +697,13 @@ impl OrbitalSimApp {
         );
 
         // Apply deferred actions outside mutable `world` borrow
-        if staged_now {
-            self.refresh_flight_dv_cache();
-        }
-        if let Some(msg) = new_toast {
-            self.toast_message = msg;
-        }
-        if let Some(dir) = cycle_focus_dir {
-            self.cycle_map_focus(dir);
-        } else if let Some(target_opt) = focus_change {
-            self.set_map_focus(target_opt);
-        }
-        if staged_now || ui_clicked {
-            self.audio.trigger(SoundEvent::UiClick);
-        }
+        if staged_now { self.refresh_flight_dv_cache(); }
+        if let Some(msg) = new_toast { self.toast_message = msg; }
+        if plant_flag_req { self.plant_surface_flag_now(); }
+        if run_science_req { self.run_all_onboard_science(); }
+        if let Some(dir) = cycle_focus_dir { self.cycle_map_focus(dir); }
+        else if let Some(target_opt) = focus_change { self.set_map_focus(target_opt); }
+        if staged_now || ui_clicked { self.audio.trigger(SoundEvent::UiClick); }
         if toggle_map {
             self.scene = match self.scene {
                 AppScene::Flight => AppScene::Map,
@@ -726,9 +712,7 @@ impl OrbitalSimApp {
             };
             self.audio.trigger(SoundEvent::UiClick);
         }
-        if revert_to_pad {
-            self.launch_current_vessel();
-        }
+        if revert_to_pad { self.launch_current_vessel(); }
         if go_to_vab {
             self.scene = AppScene::Hangar;
             self.audio.trigger(SoundEvent::UiClick);

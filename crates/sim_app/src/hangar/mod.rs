@@ -13,14 +13,17 @@ mod tweakables;
 #[allow(unused_imports)]
 pub use checks::{CheckSeverity, EngineeringCheck};
 #[allow(unused_imports)]
-pub use snapping::{compute_subtree_part_poses, project_ray_to_vab_plane};
+pub use snapping::{
+    compute_subtree_part_poses, compute_subtree_part_transforms, project_ray_to_vab_plane,
+};
 
-use glam::Vec3;
+use glam::{EulerRot, Quat, Vec3};
 use sim_core::{analyze_staging, Vessel, VesselDeltaVSummary};
 use sim_data::{AttachMode, GameCatalog, PartCategory, PartInstance, VesselBlueprint};
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) const MAX_UNDO_HISTORY: usize = 40;
 pub(super) const ALLOWED_SYMMETRY: [u8; 6] = [1, 2, 3, 4, 6, 8];
@@ -65,6 +68,53 @@ pub struct ParkedSubtree {
     pub world_pos: Vec3,
 }
 
+/// Reusable VAB subassembly file saved under `<data_dir>/subassemblies/<slug>.toml`.
+/// Serializes via `sim_data::VesselBlueprint` TOML representation (without needing extra
+/// `serde`/`toml` deps in `sim_app`).
+#[derive(Debug, Clone)]
+pub struct SubassemblyFile {
+    pub name: String,
+    pub root_part_id: String,
+    pub parts: Vec<PartInstance>,
+}
+
+impl SubassemblyFile {
+    /// Convert to a `VesselBlueprint` envelope for TOML persistence.
+    pub fn to_toml_string(&self) -> Result<String, String> {
+        let envelope = VesselBlueprint {
+            name: self.name.clone(),
+            description: format!("subassembly_root={}", self.root_part_id),
+            target_body_id: "terran".to_string(),
+            parts: self.parts.clone(),
+        };
+        envelope
+            .to_toml_string()
+            .map_err(|e| format!("Failed to serialize subassembly '{}': {e}", self.name))
+    }
+
+    /// Parse a saved subassembly TOML file (accepts both our `VesselBlueprint` envelope and
+    /// plain `[name, root_part_id, [[parts]]]` format).
+    pub fn from_toml_str(s: &str) -> Result<Self, String> {
+        let bp = VesselBlueprint::from_toml_str(s)
+            .map_err(|e| format!("Failed to parse subassembly TOML: {e}"))?;
+        if bp.parts.is_empty() {
+            return Err("Subassembly contains no parts.".to_string());
+        }
+        let root_part_id = bp
+            .description
+            .strip_prefix("subassembly_root=")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| bp.parts[0].part_id.clone());
+        Ok(Self {
+            name: bp.name,
+            root_part_id,
+            parts: bp.parts,
+        })
+    }
+}
+
 struct HangarAnalysisCache {
     fingerprint: u64,
     catalog_rev: u64,
@@ -82,6 +132,8 @@ pub struct HangarState {
     pub selected_uid: Option<u64>,
     pub attach_mode: AttachMode,
     pub symmetry_count: u8,
+    /// Active WASD/QE Euler rotation in degrees `[pitch_x, roll_y, yaw_z]` applied to held parts/subtrees.
+    pub held_rotation_deg: [f32; 3],
     pub show_com_cop: bool,
     pub save_slug: String,
     pub status_message: String,
@@ -113,6 +165,7 @@ impl HangarState {
             selected_uid,
             attach_mode: AttachMode::Bottom,
             symmetry_count: 1,
+            held_rotation_deg: [0.0, 0.0, 0.0],
             show_com_cop: true,
             status_message: "Ready in VAB. Select a part to attach or click LAUNCH.".into(),
             search_query: String::new(),
@@ -145,8 +198,41 @@ impl HangarState {
             p.local_offset[0].to_bits().hash(&mut h);
             p.local_offset[1].to_bits().hash(&mut h);
             p.local_offset[2].to_bits().hash(&mut h);
+            p.local_rotation_deg[0].to_bits().hash(&mut h);
+            p.local_rotation_deg[1].to_bits().hash(&mut h);
+            p.local_rotation_deg[2].to_bits().hash(&mut h);
         }
         h.finish()
+    }
+
+    // -------------------------------------------------------------------------
+    // VAB Part Rotation (WASD / QE)
+    // -------------------------------------------------------------------------
+
+    /// Increment one axis (`0 = X pitch, 1 = Y roll, 2 = Z yaw`) of `held_rotation_deg` by
+    /// `delta_deg`, wrapping cleanly into `(-180.0, 180.0]`, snapping tiny float drift, and
+    /// updating `status_message` to show the live `Rot X/Y/Z°` readout.
+    pub fn rotate_held_axis(&mut self, axis: usize, delta_deg: f32) {
+        if axis >= 3 || !delta_deg.is_finite() {
+            return;
+        }
+        self.held_rotation_deg[axis] = wrap_angle_deg(self.held_rotation_deg[axis] + delta_deg);
+        let [rx, ry, rz] = self.held_rotation_deg;
+        self.status_message = format!("Rot X:{rx:+.0}° Y:{ry:+.0}° Z:{rz:+.0}°");
+    }
+
+    /// Reset `held_rotation_deg` back to `[0.0, 0.0, 0.0]`.
+    pub fn reset_held_rotation(&mut self) {
+        self.held_rotation_deg = [0.0, 0.0, 0.0];
+        self.status_message = "Rot X:+0° Y:+0° Z:+0° (reset)".into();
+    }
+
+    /// Convert Euler degrees `[pitch_x, roll_y, yaw_z]` to a unit `glam::Quat` using YXZ order.
+    pub fn euler_deg_to_quat(deg: [f32; 3]) -> Quat {
+        let rx = if deg[0].is_finite() { deg[0].to_radians() } else { 0.0 };
+        let ry = if deg[1].is_finite() { deg[1].to_radians() } else { 0.0 };
+        let rz = if deg[2].is_finite() { deg[2].to_radians() } else { 0.0 };
+        Quat::from_euler(EulerRot::YXZ, ry, rx, rz)
     }
 
     /// Refresh the cached analysis if the blueprint or catalog changed, then read via immutable `&self`.
@@ -317,195 +403,6 @@ impl HangarState {
         self.status_message = format!("Started new blank rocket with '{}'.", preferred_pod);
     }
 
-    // -------------------------------------------------------------------------
-    // Parked Floating Ghost Subtrees & Root Pod Vertical Lift (KSP 1 Sandbox)
-    // -------------------------------------------------------------------------
-
-    /// Park a held detached subtree hovering in mid-air at `world_pos` as a translucent ghost.
-    /// Commits 1 atomic undo step for detaching it from `subtree.original_blueprint` (if the
-    /// blueprint actually changed), so `Ctrl+Z` cleanly restores the vessel.
-    pub fn park_subtree(&mut self, subtree: DetachedSubtree, world_pos: Vec3) -> u64 {
-        let world_pos = if world_pos.is_finite() {
-            world_pos
-        } else {
-            Vec3::ZERO
-        };
-        let count = subtree.parts.len();
-        let blueprint_changed = subtree.original_blueprint.parts.len()
-            != self.blueprint.parts.len()
-            || subtree
-                .original_blueprint
-                .parts
-                .iter()
-                .zip(self.blueprint.parts.iter())
-                .any(|(a, b)| {
-                    a.uid != b.uid
-                        || a.part_id != b.part_id
-                        || a.parent_uid != b.parent_uid
-                        || a.attach_mode != b.attach_mode
-                        || a.symmetry_count != b.symmetry_count
-                        || a.stage_index != b.stage_index
-                        || a.local_offset != b.local_offset
-                });
-        if blueprint_changed {
-            self.push_undo_snapshot(subtree.original_blueprint.clone());
-        } else {
-            self.revision = self.revision.wrapping_add(1);
-        }
-        self.ensure_valid_selection();
-
-        let id = self.next_parked_id;
-        self.next_parked_id = self.next_parked_id.wrapping_add(1).max(1);
-        self.parked_subtrees.push(ParkedSubtree {
-            id,
-            subtree,
-            world_pos,
-        });
-        self.status_message = format!(
-            "Parked ghost subassembly #{id} ({count} part(s)) — click it again to pick up."
-        );
-        id
-    }
-
-    /// Drop a fresh catalog part directly into mid-air as a parked translucent ghost subtree.
-    pub fn park_new_part(
-        &mut self,
-        part_id: &str,
-        symmetry_count: u8,
-        world_pos: Vec3,
-        catalog: &GameCatalog,
-    ) -> Option<u64> {
-        let def = catalog.part(part_id)?;
-        let world_pos = if world_pos.is_finite() {
-            world_pos
-        } else {
-            Vec3::ZERO
-        };
-        let sym = sanitize_symmetry(symmetry_count.max(1));
-        let max_parked_uid = self
-            .parked_subtrees
-            .iter()
-            .flat_map(|ps| ps.subtree.parts.iter().map(|p| p.uid))
-            .max()
-            .unwrap_or(0);
-        let root_uid = self.blueprint.next_uid().max(max_parked_uid + 1);
-        let part = PartInstance {
-            uid: root_uid,
-            part_id: part_id.to_string(),
-            parent_uid: None,
-            attach_mode: AttachMode::Bottom,
-            local_offset: [0.0; 3],
-            symmetry_count: sym,
-            stage_index: if def.is_parachute() { 0 } else { 1 },
-            fuel_fill_ratio: 1.0,
-        };
-        let subtree = DetachedSubtree {
-            root_uid,
-            root_part_id: part_id.to_string(),
-            parts: vec![part],
-            original_blueprint: self.blueprint.clone(),
-        };
-        let id = self.next_parked_id;
-        self.next_parked_id = self.next_parked_id.wrapping_add(1).max(1);
-        self.parked_subtrees.push(ParkedSubtree {
-            id,
-            subtree,
-            world_pos,
-        });
-        self.revision = self.revision.wrapping_add(1);
-        self.status_message = format!("Parked {} ghost #{id} in VAB.", def.name);
-        Some(id)
-    }
-
-    /// Pick a hovering parked ghost subtree back up into the cursor hand, refreshing
-    /// `original_blueprint` to the current live vessel blueprint.
-    pub fn unpark_subtree(&mut self, parked_id: u64) -> Option<DetachedSubtree> {
-        let idx = self.parked_subtrees.iter().position(|p| p.id == parked_id)?;
-        let mut parked = self.parked_subtrees.remove(idx);
-        parked.subtree.original_blueprint = self.blueprint.clone();
-        self.revision = self.revision.wrapping_add(1);
-        self.status_message = format!(
-            "Picked up parked ghost #{parked_id} ({} part(s)).",
-            parked.subtree.parts.len()
-        );
-        Some(parked.subtree)
-    }
-
-    /// Permanently remove a hovering parked ghost subtree from the VAB floor/air.
-    pub fn delete_parked_subtree(&mut self, parked_id: u64) -> bool {
-        let Some(idx) = self.parked_subtrees.iter().position(|p| p.id == parked_id) else {
-            return false;
-        };
-        self.parked_subtrees.remove(idx);
-        self.revision = self.revision.wrapping_add(1);
-        self.status_message = format!("Deleted parked ghost #{parked_id}.");
-        true
-    }
-
-    /// Current root part's world-space offset in the VAB (`[0.0, y, 0.0]`).
-    pub fn root_world_offset(&self) -> Vec3 {
-        self.blueprint
-            .parts
-            .iter()
-            .find(|p| p.parent_uid.is_none())
-            .map(|p| {
-                Vec3::new(
-                    p.local_offset[0] as f32,
-                    p.local_offset[1] as f32,
-                    p.local_offset[2] as f32,
-                )
-            })
-            .unwrap_or(Vec3::ZERO)
-    }
-
-    /// Lift or lower the root part (and therefore the entire attached rocket) vertically in the
-    /// VAB bay. Clamps `x = 0.0, z = 0.0` (so the launched rocket always stays centered on the
-    /// thrust axis / launchpad) and `y in [-4.0, 24.0]`, coalescing consecutive drags into a
-    /// single undo entry.
-    pub fn shift_root_offset(&mut self, delta_xyz: [f64; 3], _catalog: &GameCatalog) {
-        if !delta_xyz.iter().all(|v| v.is_finite()) {
-            return;
-        }
-        let Some(idx) = self
-            .blueprint
-            .parts
-            .iter()
-            .position(|p| p.parent_uid.is_none())
-        else {
-            return;
-        };
-        let root_uid = self.blueprint.parts[idx].uid;
-        let current = self.blueprint.parts[idx].local_offset;
-        let next = [
-            0.0,
-            (current[1] + delta_xyz[1]).clamp(ROOT_Y_MIN_M, ROOT_Y_MAX_M),
-            0.0,
-        ];
-        if (next[0] - current[0]).abs() <= 1e-9
-            && (next[1] - current[1]).abs() <= 1e-9
-            && (next[2] - current[2]).abs() <= 1e-9
-        {
-            return;
-        }
-
-        if self.last_nudge_uid != Some(root_uid) {
-            self.push_undo();
-            self.last_nudge_uid = Some(root_uid);
-        } else {
-            self.dirty = true;
-            self.redo_stack.clear();
-            self.revision = self.revision.wrapping_add(1);
-        }
-
-        self.blueprint.parts[idx].local_offset = next;
-        self.status_message = format!("Lifted vessel root to Y = {:+.2} m.", next[1]);
-    }
-
-    /// Convenience wrapper for lifting/lowering the root part strictly along VAB vertical Y.
-    pub fn move_root_vertical(&mut self, delta_y: f64, catalog: &GameCatalog) {
-        self.shift_root_offset([0.0, delta_y, 0.0], catalog);
-    }
-
     /// Save the current blueprint to `data/vessels/<save_slug>.toml`.
     pub fn save_current(&mut self, catalog: &GameCatalog) -> Result<PathBuf, String> {
         match catalog.save_vessel_blueprint(&self.save_slug, &self.blueprint) {
@@ -519,6 +416,187 @@ impl HangarState {
                 Err(msg)
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Subassemblies Save / List / Load
+    // -------------------------------------------------------------------------
+
+    /// Save a `DetachedSubtree` atomically to `<data_dir>/subassemblies/<slug>.toml`.
+    pub fn save_subassembly(
+        &self,
+        name: &str,
+        subtree: &DetachedSubtree,
+        data_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        if subtree.parts.is_empty() {
+            return Err("Cannot save an empty subassembly.".into());
+        }
+        let clean_name = name.trim();
+        let display_name = if clean_name.is_empty() {
+            subtree.root_part_id.clone()
+        } else {
+            clean_name.to_string()
+        };
+        let slug = sanitize_slug(&display_name);
+        let dir = data_dir.join("subassemblies");
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create '{}': {e}", dir.display()))?;
+
+        let mut parts = subtree.parts.clone();
+        parts[0].parent_uid = None;
+        parts[0].attach_mode = AttachMode::Root;
+        parts[0].local_offset = [0.0, 0.0, 0.0];
+
+        let file = SubassemblyFile {
+            name: display_name,
+            root_part_id: subtree.root_part_id.clone(),
+            parts,
+        };
+        let toml_text = file.to_toml_string()?;
+        let target = dir.join(format!("{slug}.toml"));
+        let tmp_path = dir.join(format!(".{slug}.toml.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, toml_text)
+            .map_err(|e| format!("Failed to write '{}': {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &target).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed to commit '{}': {e}", target.display())
+        })?;
+        Ok(target)
+    }
+
+    /// Extract the subtree rooted at `selected_uid` (or the entire vessel if root/nothing is
+    /// selected) and save it under `<data_dir>/subassemblies/<slug>.toml`.
+    pub fn save_selected_as_subassembly(
+        &self,
+        name: &str,
+        data_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let root_uid = self
+            .selected_uid
+            .filter(|u| self.blueprint.parts.iter().any(|p| p.uid == *u))
+            .or_else(|| {
+                self.blueprint
+                    .parts
+                    .iter()
+                    .find(|p| p.parent_uid.is_none())
+                    .map(|p| p.uid)
+            })
+            .or_else(|| self.blueprint.parts.first().map(|p| p.uid))
+            .ok_or_else(|| "Vessel has no parts to save as subassembly.".to_string())?;
+
+        let ordered_uids = collect_subtree_preorder(&self.blueprint, root_uid);
+        if ordered_uids.is_empty() {
+            return Err("Selected part subtree is empty.".into());
+        }
+        let by_uid: HashMap<u64, &PartInstance> =
+            self.blueprint.parts.iter().map(|p| (p.uid, p)).collect();
+        let mut parts = Vec::with_capacity(ordered_uids.len());
+        for (idx, uid) in ordered_uids.iter().enumerate() {
+            if let Some(inst) = by_uid.get(uid) {
+                let mut cloned = (*inst).clone();
+                if idx == 0 {
+                    cloned.parent_uid = None;
+                    cloned.attach_mode = AttachMode::Root;
+                    cloned.local_offset = [0.0, 0.0, 0.0];
+                }
+                parts.push(cloned);
+            }
+        }
+        let root_part_id = parts[0].part_id.clone();
+        let subtree = DetachedSubtree {
+            root_uid,
+            root_part_id,
+            parts,
+            original_blueprint: self.blueprint.clone(),
+        };
+        self.save_subassembly(name, &subtree, data_dir)
+    }
+
+    /// List all saved subassemblies in `<data_dir>/subassemblies/` as `(slug, name, part_count)`,
+    /// sorted alphabetically by slug.
+    pub fn list_subassemblies(data_dir: &Path) -> Vec<(String, String, usize)> {
+        let dir = data_dir.join("subassemblies");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let Some(slug) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.starts_with('.'))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(file) = SubassemblyFile::from_toml_str(&text) {
+                    out.push((slug, file.name, file.parts.len()));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Load `<data_dir>/subassemblies/<slug>.toml` into a ready-to-place `DetachedSubtree`
+    /// with `original_blueprint = self.blueprint.clone()` and fresh unique UIDs.
+    pub fn load_subassembly(
+        &self,
+        slug: &str,
+        data_dir: &Path,
+    ) -> Result<DetachedSubtree, String> {
+        let safe_slug = sanitize_slug(slug);
+        let path = data_dir
+            .join("subassemblies")
+            .join(format!("{safe_slug}.toml"));
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read subassembly '{}': {e}", path.display()))?;
+        let file = SubassemblyFile::from_toml_str(&text)?;
+        if file.parts.is_empty() {
+            return Err(format!("Subassembly '{safe_slug}' has no parts."));
+        }
+
+        let max_parked = self
+            .parked_subtrees
+            .iter()
+            .flat_map(|ps| ps.subtree.parts.iter().map(|p| p.uid))
+            .max()
+            .unwrap_or(0);
+        let mut next_uid = self.blueprint.next_uid().max(max_parked + 1);
+        let mut uid_map: HashMap<u64, u64> = HashMap::with_capacity(file.parts.len());
+        for p in &file.parts {
+            uid_map.insert(p.uid, next_uid);
+            next_uid += 1;
+        }
+
+        let mut parts = file.parts;
+        for (idx, p) in parts.iter_mut().enumerate() {
+            p.uid = uid_map[&p.uid];
+            if idx == 0 {
+                p.parent_uid = None;
+            } else if let Some(pid) = p.parent_uid {
+                p.parent_uid = uid_map.get(&pid).copied();
+            }
+        }
+        let root_uid = parts[0].uid;
+        let root_part_id = if !file.root_part_id.is_empty() {
+            file.root_part_id
+        } else {
+            parts[0].part_id.clone()
+        };
+
+        Ok(DetachedSubtree {
+            root_uid,
+            root_part_id,
+            parts,
+            original_blueprint: self.blueprint.clone(),
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -589,10 +667,51 @@ pub(super) fn blank_blueprint_for_pod(pod_id: &str, catalog: &GameCatalog) -> Ve
             parent_uid: None,
             attach_mode: AttachMode::Root,
             local_offset: [0.0; 3],
+            local_rotation_deg: [0.0; 3],
             symmetry_count: 1,
             stage_index: 0,
             fuel_fill_ratio: 1.0,
         }],
+    }
+}
+
+pub(super) fn wrap_angle_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut a = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if (a + 180.0).abs() < 1e-3 {
+        a = 180.0;
+    }
+    // Snap tiny floating-point drift near whole/quarter-degree values and zero
+    let rounded = (a * 100.0).round() * 0.01;
+    if (a - rounded).abs() < 1e-3 {
+        a = rounded;
+    }
+    if a.abs() < 1e-3 {
+        0.0
+    } else {
+        a
+    }
+}
+
+fn sanitize_slug(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_us = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "subassembly".to_string()
+    } else {
+        trimmed
     }
 }
 

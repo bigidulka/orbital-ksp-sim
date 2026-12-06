@@ -15,9 +15,36 @@ impl SimWorld {
     /// Advance the world by one real-time frame `real_dt_s` respecting current time warp.
     pub fn step_frame(&mut self, real_dt_s: f64) {
         let clamped_dt = real_dt_s.clamp(0.0, 0.05);
+        let mut warp_clamp_rem = None;
+        if let Some(tgt) = self.warp_target_met_s {
+            let rem = tgt - self.mission_time_s;
+            if rem <= 0.5 || !self.can_on_rails_warp() {
+                self.warp_target_met_s = None;
+                self.warp_index = 0;
+            } else {
+                let ideal_idx = if rem > 600.0 {
+                    6
+                } else if rem > 120.0 {
+                    5
+                } else if rem > 25.0 {
+                    4
+                } else if rem > 5.0 {
+                    3
+                } else if rem > 1.0 {
+                    2
+                } else {
+                    0
+                };
+                self.warp_index = ideal_idx.min(self.warp_levels.len().saturating_sub(1));
+                warp_clamp_rem = Some(rem);
+            }
+        }
         let mode = self.effective_warp_mode();
         let warp = self.effective_warp_factor();
-        let total_sim_dt = clamped_dt * warp;
+        let mut total_sim_dt = clamped_dt * warp;
+        if let Some(rem) = warp_clamp_rem {
+            total_sim_dt = total_sim_dt.min(rem);
+        }
 
         if mode == WarpMode::OnRails {
             self.step_on_rails(total_sim_dt);
@@ -27,6 +54,13 @@ impl SimWorld {
             let dt = total_sim_dt / (substeps as f64);
             for _ in 0..substeps {
                 self.step_physics_tick(dt);
+            }
+        }
+
+        if let Some(tgt) = self.warp_target_met_s {
+            if tgt - self.mission_time_s <= 0.5 {
+                self.warp_target_met_s = None;
+                self.warp_index = 0;
             }
         }
 
@@ -55,6 +89,30 @@ impl SimWorld {
             .body(&self.body_id)
             .or_else(|| catalog.home_body())
             .expect("catalog validated to contain at least one body");
+
+        if self.vessel.landed {
+            // Exact landed on-rails planetary rotation: fast-forward day/night & launch windows cleanly.
+            let omega_rad_s = body.angular_velocity_rad_s();
+            let omega_vec = DVec3::new(0.0, omega_rad_s, 0.0);
+            let rot_step = DQuat::from_rotation_y(omega_rad_s * dt);
+            self.vessel.pos = rot_step * self.vessel.pos;
+            self.vessel.rot = (rot_step * self.vessel.rot).normalize();
+            self.vessel.vel = omega_vec.cross(self.vessel.pos);
+            self.vessel.ang_vel = DVec3::ZERO;
+            self.mission_time_s += dt;
+            self.universe.step_background_vessels(&self.catalog, dt);
+            self.sync_active_kinematics_to_universe();
+            let alt = self.vessel.pos.length() - body.radius_m;
+            self.last_atmo = sample_atmosphere(body.atmosphere.as_ref(), alt);
+            self.orbit = KeplerianElements::from_state(
+                self.vessel.pos,
+                self.vessel.vel,
+                body.mu_m3_s2,
+                body.radius_m,
+            );
+            self.prune_explosions();
+            return;
+        }
 
         // Guard 1: Auto-drop warp smoothly 25s before a planned maneuver node burn
         if let Some(node) = &self.maneuver_node {
@@ -306,7 +364,7 @@ impl SimWorld {
                 .step_propulsion(&self.catalog, atmo.pressure_ratio, pilot_cmd_body, dt);
 
         // 2-elec. Electrical system (solar arrays in sunlight vs Earth umbral eclipse + reaction wheel drain)
-        let sun_world = DVec3::new(0.75, 0.35, 0.56).normalize();
+        let sun_world = self.sun_direction_world();
         let sas_active =
             self.sas.mode != SasMode::Off || self.autopilot.enabled || self.maneuver_auto_execute;
         self.power_state = step_electrical_system(

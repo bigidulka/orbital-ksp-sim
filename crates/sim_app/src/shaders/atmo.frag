@@ -7,6 +7,7 @@ uniform float u_radius;
 uniform float u_atmo_radius;
 uniform vec3 u_sun_dir;
 uniform float u_altitude_norm;
+uniform vec3 u_atmo_tint;
 
 out vec4 frag_color;
 
@@ -52,6 +53,20 @@ void main() {
     vec3 mie_acc = vec3(0.0);
     float airglow_acc = 0.0;
 
+    // Derive planet-specific Rayleigh/Mie scattering palette from u_atmo_tint.
+    // Terran default [0.35, 0.64, 0.98] preserves the exact original Rayleigh blue + golden sunset curve,
+    // while Ares [0.84, 0.48, 0.32] gets rusty salmon-amber twilight, Cythera [0.86, 0.64, 0.88] gets
+    // violet-gold scattering, and Jovian [0.68, 0.74, 0.56] gets golden-amber haze!
+    const vec3 TERRAN_REF = vec3(0.35, 0.64, 0.98);
+    vec3 tint_in = (dot(u_atmo_tint, u_atmo_tint) > 1e-4) ? u_atmo_tint : TERRAN_REF;
+    float terran_delta = clamp(length(tint_in - TERRAN_REF) * 2.2, 0.0, 1.0);
+    vec3 tint_norm = tint_in / max(max(tint_in.r, max(tint_in.g, tint_in.b)), 1e-4);
+
+    vec3 rayleigh_base = mix(vec3(0.20, 0.58, 1.00), tint_norm, terran_delta * 0.92);
+    vec3 mie_base = mix(vec3(1.00, 0.84, 0.62), mix(vec3(1.00, 0.84, 0.62), tint_norm, 0.48), terran_delta);
+    vec3 ext_coeff = mix(vec3(0.20, 0.46, 0.96), mix(vec3(0.28), vec3(0.96) - tint_norm * 0.62, 0.85), terran_delta);
+    vec3 airglow_col = mix(vec3(0.06, 0.22, 0.26), tint_norm * 0.28, terran_delta * 0.80);
+
     for (int i = 0; i < STEPS; ++i) {
         float t = t0 + (float(i) + jitter) * dt;
         vec3 p = ro + rd * t;
@@ -71,7 +86,7 @@ void main() {
         float shadow = mix(shadow_cyl, 1.0, smoothstep(-0.08, 0.06, sun_dot));
 
         float sun_airmass = 1.0 / max(sun_dot + 0.16, 0.045);
-        vec3 sun_trans = exp(-vec3(0.20, 0.46, 0.96) * clamp(sun_airmass * 0.20 * exp(-h_frac * 3.2), 0.0, 5.2));
+        vec3 sun_trans = exp(-ext_coeff * clamp(sun_airmass * 0.20 * exp(-h_frac * 3.2), 0.0, 5.2));
 
         rayleigh_acc += dens_r * sun_trans * shadow * step_w;
         mie_acc += dens_m * sun_trans * shadow * step_w;
@@ -80,9 +95,9 @@ void main() {
         airglow_acc += glow_layer * (1.0 - shadow) * step_w;
     }
 
-    vec3 col = rayleigh_acc * vec3(0.20, 0.58, 1.00) * phase_r * 2.15
-             + mie_acc * vec3(1.00, 0.84, 0.62) * phase_m * 0.12
-             + vec3(0.06, 0.22, 0.26) * airglow_acc * 0.16;
+    vec3 col = rayleigh_acc * rayleigh_base * phase_r * 2.15
+             + mie_acc * mie_base * phase_m * 0.12
+             + airglow_col * airglow_acc * 0.16;
 
     float cam_dist = length(ro);
     float inside_fade = mix(smoothstep(0.04, 0.38, u_altitude_norm), 1.0, smoothstep(r_a * 0.985, r_a * 1.01, cam_dist));

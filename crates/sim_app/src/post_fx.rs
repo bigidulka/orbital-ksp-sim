@@ -338,9 +338,12 @@ void main() {
         }
     }
 
-    vec3 bloom_tight = max(texture(u_bloom_half_tex, v_uv).rgb, vec3(0.0));
-    vec3 bloom_wide  = max(texture(u_bloom_quarter_tex, v_uv).rgb, vec3(0.0));
-    vec3 bloom = bloom_tight * 0.56 + bloom_wide * 0.44;
+    vec3 bloom = vec3(0.0);
+    if (u_bloom_strength > 0.001) {
+        vec3 bloom_tight = max(texture(u_bloom_half_tex, v_uv).rgb, vec3(0.0));
+        vec3 bloom_wide  = max(texture(u_bloom_quarter_tex, v_uv).rgb, vec3(0.0));
+        bloom = bloom_tight * 0.56 + bloom_wide * 0.44;
+    }
 
     // Combine linear/HDR scene with multi-scale photographic bloom
     vec3 combined = max(hdr + bloom * u_bloom_strength, vec3(0.0));
@@ -622,9 +625,79 @@ struct SharpenAaUniforms {
 }
 
 struct MsaaTarget {
+    samples: i32,
     fbo: glow::Framebuffer,
     color_rbo: glow::Renderbuffer,
     depth_rbo: glow::Renderbuffer,
+}
+
+impl MsaaTarget {
+    unsafe fn create(gl: &glow::Context, width: i32, height: i32, samples: i32) -> Option<Self> {
+        let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(1, 4);
+        let eff_samples = samples.clamp(1, max_samples);
+        if eff_samples < 2 {
+            return None;
+        }
+        let (Ok(fbo), Ok(color_rbo), Ok(depth_rbo)) = (
+            gl.create_framebuffer(),
+            gl.create_renderbuffer(),
+            gl.create_renderbuffer(),
+        ) else {
+            return None;
+        };
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(color_rbo));
+        gl.renderbuffer_storage_multisample(
+            glow::RENDERBUFFER,
+            eff_samples,
+            glow::RGBA16F,
+            width,
+            height,
+        );
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rbo));
+        gl.renderbuffer_storage_multisample(
+            glow::RENDERBUFFER,
+            eff_samples,
+            glow::DEPTH_COMPONENT24,
+            width,
+            height,
+        );
+        gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::RENDERBUFFER,
+            Some(color_rbo),
+        );
+        gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::DEPTH_ATTACHMENT,
+            glow::RENDERBUFFER,
+            Some(depth_rbo),
+        );
+        gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+
+        if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+            Some(Self {
+                samples: eff_samples,
+                fbo,
+                color_rbo,
+                depth_rbo,
+            })
+        } else {
+            gl.delete_framebuffer(fbo);
+            gl.delete_renderbuffer(color_rbo);
+            gl.delete_renderbuffer(depth_rbo);
+            None
+        }
+    }
+
+    unsafe fn destroy(self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_renderbuffer(self.color_rbo);
+        gl.delete_renderbuffer(self.depth_rbo);
+    }
 }
 
 struct PostTargets {
@@ -634,8 +707,9 @@ struct PostTargets {
     half_h: i32,
     quarter_w: i32,
     quarter_h: i32,
+    requested_msaa_samples: i32,
 
-    /// Optional hardware 4× MSAA HDR render target (blitted into `hdr_fbo` before SSAO/Bloom).
+    /// Optional hardware 2×/4× MSAA HDR render target (blitted into `hdr_fbo` before SSAO/Bloom).
     msaa: Option<MsaaTarget>,
 
     hdr_fbo: glow::Framebuffer,
@@ -658,9 +732,15 @@ struct PostTargets {
 }
 
 impl PostTargets {
-    unsafe fn create(gl: &glow::Context, width: i32, height: i32) -> Result<Self, String> {
+    unsafe fn create(
+        gl: &glow::Context,
+        width: i32,
+        height: i32,
+        requested_msaa_samples: i32,
+    ) -> Result<Self, String> {
         let width = width.max(1);
         let height = height.max(1);
+        let requested_msaa_samples = requested_msaa_samples.clamp(1, 4);
         let half_w = (width / 2).max(1);
         let half_h = (height / 2).max(1);
         let quarter_w = (width / 4).max(1);
@@ -820,76 +900,15 @@ impl PostTargets {
             return Err(format!("HDR scene FBO incomplete: 0x{hdr_status:x}"));
         }
 
-        // Optional hardware 4× MSAA HDR renderbuffer FBO (gracefully skipped if unsupported or incomplete)
-        let msaa = {
-            let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(1, 4);
-            if max_samples >= 2 {
-                let mut built: Option<MsaaTarget> = None;
-                if let (Ok(fbo), Ok(color_rbo), Ok(depth_rbo)) = (
-                    gl.create_framebuffer(),
-                    gl.create_renderbuffer(),
-                    gl.create_renderbuffer(),
-                ) {
-                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(color_rbo));
-                    gl.renderbuffer_storage_multisample(
-                        glow::RENDERBUFFER,
-                        max_samples,
-                        glow::RGBA16F,
-                        width,
-                        height,
-                    );
-                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rbo));
-                    gl.renderbuffer_storage_multisample(
-                        glow::RENDERBUFFER,
-                        max_samples,
-                        glow::DEPTH_COMPONENT24,
-                        width,
-                        height,
-                    );
-                    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                    gl.framebuffer_renderbuffer(
-                        glow::FRAMEBUFFER,
-                        glow::COLOR_ATTACHMENT0,
-                        glow::RENDERBUFFER,
-                        Some(color_rbo),
-                    );
-                    gl.framebuffer_renderbuffer(
-                        glow::FRAMEBUFFER,
-                        glow::DEPTH_ATTACHMENT,
-                        glow::RENDERBUFFER,
-                        Some(depth_rbo),
-                    );
-                    gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
-
-                    if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
-                    {
-                        built = Some(MsaaTarget {
-                            fbo,
-                            color_rbo,
-                            depth_rbo,
-                        });
-                    } else {
-                        gl.delete_framebuffer(fbo);
-                        gl.delete_renderbuffer(color_rbo);
-                        gl.delete_renderbuffer(depth_rbo);
-                    }
-                }
-                built
-            } else {
-                None
-            }
-        };
+        // Optional hardware 2×/4× MSAA HDR renderbuffer FBO (gracefully skipped if unsupported or incomplete)
+        let msaa = MsaaTarget::create(gl, width, height, requested_msaa_samples);
 
         // Full-res LDR RGBA8 target for COMPOSITE -> SHARPEN_AA (FXAA + FidelityFX CAS)
         let ldr_tex = match create_rgba8_tex(width, height) {
             Ok(t) => t,
             Err(e) => {
                 if let Some(m) = msaa {
-                    gl.delete_framebuffer(m.fbo);
-                    gl.delete_renderbuffer(m.color_rbo);
-                    gl.delete_renderbuffer(m.depth_rbo);
+                    m.destroy(gl);
                 }
                 gl.delete_framebuffer(hdr_fbo);
                 gl.delete_texture(hdr_depth_tex);
@@ -902,9 +921,7 @@ impl PostTargets {
             Err(e) => {
                 gl.delete_texture(ldr_tex);
                 if let Some(m) = msaa {
-                    gl.delete_framebuffer(m.fbo);
-                    gl.delete_renderbuffer(m.color_rbo);
-                    gl.delete_renderbuffer(m.depth_rbo);
+                    m.destroy(gl);
                 }
                 gl.delete_framebuffer(hdr_fbo);
                 gl.delete_texture(hdr_depth_tex);
@@ -975,9 +992,7 @@ impl PostTargets {
                 gl.delete_framebuffer(ldr_fbo);
                 gl.delete_texture(ldr_tex);
                 if let Some(m) = msaa {
-                    gl.delete_framebuffer(m.fbo);
-                    gl.delete_renderbuffer(m.color_rbo);
-                    gl.delete_renderbuffer(m.depth_rbo);
+                    m.destroy(gl);
                 }
                 gl.delete_framebuffer(hdr_fbo);
                 gl.delete_texture(hdr_depth_tex);
@@ -995,6 +1010,7 @@ impl PostTargets {
             half_h,
             quarter_w,
             quarter_h,
+            requested_msaa_samples,
             msaa,
             hdr_fbo,
             hdr_color_tex,
@@ -1010,11 +1026,29 @@ impl PostTargets {
         })
     }
 
+    /// Cleanly rebuild ONLY the MSAA renderbuffer FBO when `requested_msaa_samples` changes (e.g. 2× <-> 4×),
+    /// leaving HDR, depth, SSAO, and bloom textures untouched with zero GPU resource leaks!
+    unsafe fn update_msaa(&mut self, gl: &glow::Context, requested_msaa_samples: i32) {
+        let req = requested_msaa_samples.clamp(1, 4);
+        if self.requested_msaa_samples == req {
+            return;
+        }
+        let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(1, 4);
+        let target_samples = req.clamp(1, max_samples);
+        let cur_samples = self.msaa.as_ref().map(|m| m.samples).unwrap_or(1);
+        self.requested_msaa_samples = req;
+        if target_samples == cur_samples {
+            return;
+        }
+        if let Some(old) = self.msaa.take() {
+            old.destroy(gl);
+        }
+        self.msaa = MsaaTarget::create(gl, self.width, self.height, target_samples);
+    }
+
     unsafe fn destroy(self, gl: &glow::Context) {
         if let Some(m) = self.msaa {
-            gl.delete_framebuffer(m.fbo);
-            gl.delete_renderbuffer(m.color_rbo);
-            gl.delete_renderbuffer(m.depth_rbo);
+            m.destroy(gl);
         }
         gl.delete_framebuffer(self.hdr_fbo);
         gl.delete_texture(self.hdr_color_tex);
@@ -1144,6 +1178,47 @@ impl PostFxPipeline {
         }
     }
 
+    /// Lazily allocate, resize, or update the MSAA sample count (2× / 4×) of all post-FX FBOs.
+    /// If only `requested_msaa_samples` changes while `w x h` stays identical, cleanly destroys and
+    /// re-creates only the MSAA renderbuffers with zero GPU resource leaks.
+    pub unsafe fn ensure_size(
+        &self,
+        gl: &glow::Context,
+        w: i32,
+        h: i32,
+        requested_msaa_samples: i32,
+    ) -> Result<(), String> {
+        if self.disabled_on_error.get() || w <= 0 || h <= 0 {
+            return Err("PostFxPipeline disabled or empty viewport".into());
+        }
+        let req_msaa = requested_msaa_samples.clamp(1, 4);
+        let mut targets_slot = self.targets.borrow_mut();
+        let needs_realloc = match targets_slot.as_ref() {
+            Some(t) => t.width != w || t.height != h,
+            None => true,
+        };
+        if needs_realloc {
+            if let Some(old) = targets_slot.take() {
+                old.destroy(gl);
+            }
+            match PostTargets::create(gl, w, h, req_msaa) {
+                Ok(t) => {
+                    *targets_slot = Some(t);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.disabled_on_error.set(true);
+                    Err(e)
+                }
+            }
+        } else {
+            if let Some(t) = targets_slot.as_mut() {
+                t.update_msaa(gl, req_msaa);
+            }
+            Ok(())
+        }
+    }
+
     /// Capture caller (`egui_glow`) FBO/viewport/scissor state and bind the HDR `RGBA16F` FBO.
     /// When `viewport_override` is `Some((vp_rect, clip_rect, scissor_enabled))`, skips the 3
     /// synchronous `glGetIntegerv(VIEWPORT/SCISSOR_BOX)` + `glIsEnabled(SCISSOR_TEST)` queries!
@@ -1152,6 +1227,7 @@ impl PostFxPipeline {
         &self,
         gl: &glow::Context,
         viewport_override: Option<([i32; 4], [i32; 4], bool)>,
+        requested_msaa_samples: i32,
     ) -> SavedFrameState {
         let prev_fbo = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
         let (prev_viewport, prev_scissor, scissor_was_enabled) =
@@ -1179,48 +1255,38 @@ impl PostFxPipeline {
             };
         }
 
-        // Lazily allocate or resize HDR, depth, SSAO & bloom targets to match exact 3D viewport dimensions
-        let mut targets_slot = self.targets.borrow_mut();
-        let needs_alloc = match targets_slot.as_ref() {
-            Some(t) => t.width != vp_w || t.height != vp_h,
-            None => true,
-        };
-        if needs_alloc {
-            if let Some(old) = targets_slot.take() {
-                old.destroy(gl);
+        // Lazily allocate, resize, or reconfigure MSAA sample count to match viewport & GraphicsSettings
+        if self
+            .ensure_size(gl, vp_w, vp_h, requested_msaa_samples)
+            .is_err()
+        {
+            // Graceful fallback: never crash or show black on drivers without RGBA16F FBOs
+            gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
+            gl.viewport(
+                prev_viewport[0],
+                prev_viewport[1],
+                prev_viewport[2],
+                prev_viewport[3],
+            );
+            if scissor_was_enabled {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    prev_scissor[0],
+                    prev_scissor[1],
+                    prev_scissor[2],
+                    prev_scissor[3],
+                );
             }
-            match PostTargets::create(gl, vp_w, vp_h) {
-                Ok(t) => *targets_slot = Some(t),
-                Err(_) => {
-                    // Graceful fallback: never crash or show black on drivers without RGBA16F FBOs
-                    self.disabled_on_error.set(true);
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
-                    gl.viewport(
-                        prev_viewport[0],
-                        prev_viewport[1],
-                        prev_viewport[2],
-                        prev_viewport[3],
-                    );
-                    if scissor_was_enabled {
-                        gl.enable(glow::SCISSOR_TEST);
-                        gl.scissor(
-                            prev_scissor[0],
-                            prev_scissor[1],
-                            prev_scissor[2],
-                            prev_scissor[3],
-                        );
-                    }
-                    return SavedFrameState {
-                        prev_fbo,
-                        prev_viewport,
-                        prev_scissor,
-                        scissor_was_enabled,
-                        hdr_active: false,
-                    };
-                }
-            }
+            return SavedFrameState {
+                prev_fbo,
+                prev_viewport,
+                prev_scissor,
+                scissor_was_enabled,
+                hdr_active: false,
+            };
         }
 
+        let targets_slot = self.targets.borrow();
         if let Some(t) = targets_slot.as_ref() {
             if let Some(m) = t.msaa.as_ref() {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(m.fbo));
@@ -1392,77 +1458,80 @@ impl PostFxPipeline {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
 
-        // 1. Bright-pass prefilter + 4-tap Karis downsample: HDR full -> bloom_half[0]
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_half_fbo[0]));
-        gl.viewport(0, 0, t.half_w, t.half_h);
-        gl.use_program(Some(self.bright_program));
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.hdr_color_tex));
-        if let Some(loc) = &self.bright_uniforms.scene_tex {
-            gl.uniform_1_i32(Some(loc), 0);
-        }
-        if let Some(loc) = &self.bright_uniforms.texel_size {
-            gl.uniform_2_f32(Some(loc), inv_w, inv_h);
-        }
-        if let Some(loc) = &self.bright_uniforms.threshold {
-            gl.uniform_1_f32(Some(loc), 1.05);
-        }
-        if let Some(loc) = &self.bright_uniforms.knee {
-            gl.uniform_1_f32(Some(loc), 0.45);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        // 1. Bright-pass prefilter + 4-tap Karis downsample + 2-level separable Gaussian bloom
+        //    (skipped completely when bloom_strength == 0.0 via GraphicsSettings::bloom_scale = 0.0!)
+        if bloom_strength > 0.001 {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_half_fbo[0]));
+            gl.viewport(0, 0, t.half_w, t.half_h);
+            gl.use_program(Some(self.bright_program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.hdr_color_tex));
+            if let Some(loc) = &self.bright_uniforms.scene_tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            if let Some(loc) = &self.bright_uniforms.texel_size {
+                gl.uniform_2_f32(Some(loc), inv_w, inv_h);
+            }
+            if let Some(loc) = &self.bright_uniforms.threshold {
+                gl.uniform_1_f32(Some(loc), 1.05);
+            }
+            if let Some(loc) = &self.bright_uniforms.knee {
+                gl.uniform_1_f32(Some(loc), 0.45);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-        // 2. Half-res separable Gaussian blur: H (half[0] -> half[1]) then V (half[1] -> half[0])
-        gl.use_program(Some(self.blur_program));
-        if let Some(loc) = &self.blur_uniforms.tex {
-            gl.uniform_1_i32(Some(loc), 0);
-        }
-        // Horizontal pass
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_half_fbo[1]));
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_half_tex[0]));
-        if let Some(loc) = &self.blur_uniforms.dir_step {
-            gl.uniform_2_f32(Some(loc), 1.15 / t.half_w as f32, 0.0);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
-        // Vertical pass
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_half_fbo[0]));
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_half_tex[1]));
-        if let Some(loc) = &self.blur_uniforms.dir_step {
-            gl.uniform_2_f32(Some(loc), 0.0, 1.15 / t.half_h as f32);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            // 2. Half-res separable Gaussian blur: H (half[0] -> half[1]) then V (half[1] -> half[0])
+            gl.use_program(Some(self.blur_program));
+            if let Some(loc) = &self.blur_uniforms.tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            // Horizontal pass
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_half_fbo[1]));
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_half_tex[0]));
+            if let Some(loc) = &self.blur_uniforms.dir_step {
+                gl.uniform_2_f32(Some(loc), 1.15 / t.half_w as f32, 0.0);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            // Vertical pass
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_half_fbo[0]));
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_half_tex[1]));
+            if let Some(loc) = &self.blur_uniforms.dir_step {
+                gl.uniform_2_f32(Some(loc), 0.0, 1.15 / t.half_h as f32);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-        // 3. Downsample 1/2-res -> 1/4-res: half[0] -> quarter[0]
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_quarter_fbo[0]));
-        gl.viewport(0, 0, t.quarter_w, t.quarter_h);
-        gl.use_program(Some(self.downsample_program));
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_half_tex[0]));
-        if let Some(loc) = &self.downsample_uniforms.tex {
-            gl.uniform_1_i32(Some(loc), 0);
-        }
-        if let Some(loc) = &self.downsample_uniforms.texel_size {
-            gl.uniform_2_f32(Some(loc), 1.0 / t.half_w as f32, 1.0 / t.half_h as f32);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            // 3. Downsample 1/2-res -> 1/4-res: half[0] -> quarter[0]
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_quarter_fbo[0]));
+            gl.viewport(0, 0, t.quarter_w, t.quarter_h);
+            gl.use_program(Some(self.downsample_program));
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_half_tex[0]));
+            if let Some(loc) = &self.downsample_uniforms.tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            if let Some(loc) = &self.downsample_uniforms.texel_size {
+                gl.uniform_2_f32(Some(loc), 1.0 / t.half_w as f32, 1.0 / t.half_h as f32);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-        // 4. Quarter-res separable Gaussian blur (wider halo): H (quarter[0] -> quarter[1]) then V (quarter[1] -> quarter[0])
-        gl.use_program(Some(self.blur_program));
-        if let Some(loc) = &self.blur_uniforms.tex {
-            gl.uniform_1_i32(Some(loc), 0);
-        }
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_quarter_fbo[1]));
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_quarter_tex[0]));
-        if let Some(loc) = &self.blur_uniforms.dir_step {
-            gl.uniform_2_f32(Some(loc), 1.35 / t.quarter_w as f32, 0.0);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            // 4. Quarter-res separable Gaussian blur (wider halo): H (quarter[0] -> quarter[1]) then V (quarter[1] -> quarter[0])
+            gl.use_program(Some(self.blur_program));
+            if let Some(loc) = &self.blur_uniforms.tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_quarter_fbo[1]));
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_quarter_tex[0]));
+            if let Some(loc) = &self.blur_uniforms.dir_step {
+                gl.uniform_2_f32(Some(loc), 1.35 / t.quarter_w as f32, 0.0);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_quarter_fbo[0]));
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_quarter_tex[1]));
-        if let Some(loc) = &self.blur_uniforms.dir_step {
-            gl.uniform_2_f32(Some(loc), 0.0, 1.35 / t.quarter_h as f32);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.bloom_quarter_fbo[0]));
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.bloom_quarter_tex[1]));
+            if let Some(loc) = &self.blur_uniforms.dir_step {
+                gl.uniform_2_f32(Some(loc), 0.0, 1.35 / t.quarter_h as f32);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
         // 5. ACES Filmic + SSAO + Bloom Composite
         // In Map mode (`skip_fxaa_cas`), composite directly into the caller's framebuffer and skip

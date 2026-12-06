@@ -290,3 +290,177 @@ fn reroot_to_part_preserves_3d_world_positions_of_all_parts() {
     assert_eq!(restored_root.attach_mode, AttachMode::Root);
     catalog.validate_vessel(&hangar.blueprint).unwrap();
 }
+
+#[test]
+fn held_rotation_deg_wraps_applies_to_attached_and_rotates_subtree_preview() {
+    let catalog = test_catalog();
+    let mut hangar = HangarState::new(&catalog);
+    hangar.load_preset("orbital_starter", &catalog);
+
+    assert_eq!(hangar.held_rotation_deg, [0.0, 0.0, 0.0]);
+
+    // Wrap cleanly into (-180.0, 180.0] across positive & negative revolutions
+    hangar.rotate_held_axis(0, 90.0);
+    hangar.rotate_held_axis(0, 90.0);
+    assert!((hangar.held_rotation_deg[0] - 180.0).abs() < 1e-4);
+    hangar.rotate_held_axis(0, 45.0);
+    assert!((hangar.held_rotation_deg[0] - (-135.0)).abs() < 1e-4);
+    hangar.rotate_held_axis(1, -180.0);
+    assert!((hangar.held_rotation_deg[1] - 180.0).abs() < 1e-4);
+    hangar.rotate_held_axis(2, 360.0 + 15.0);
+    assert!((hangar.held_rotation_deg[2] - 15.0).abs() < 1e-4);
+    assert!(hangar.status_message.contains("Rot X:"));
+
+    // Reset returns to zero cleanly
+    hangar.reset_held_rotation();
+    assert_eq!(hangar.held_rotation_deg, [0.0, 0.0, 0.0]);
+
+    // Set a known 90° Y-roll and 15° X-pitch and attach a new part at a snap target
+    hangar.rotate_held_axis(0, 15.0);
+    hangar.rotate_held_axis(1, 90.0);
+    let q = HangarState::euler_deg_to_quat([0.0, 90.0, 0.0]);
+    let rotated_x = q * Vec3::X;
+    assert!((rotated_x - Vec3::NEG_Z).length() < 1e-4);
+
+    let open = hangar.open_stack_nodes(&catalog);
+    let (parent_uid, attach_mode, world_pos) = open
+        .iter()
+        .copied()
+        .find(|&(_, m, _)| m == AttachMode::Bottom)
+        .expect("should have an open bottom stack node");
+    let snap = SnapTarget {
+        parent_uid,
+        attach_mode,
+        local_offset: [0.0, -2.0, 0.0],
+        symmetry_count: 1,
+        world_pos,
+        is_stack_node: true,
+    };
+    hangar.attach_at_snap("tank_methalox_small", &snap, &catalog);
+    let placed_uid = hangar.selected_uid.unwrap();
+    let placed = hangar
+        .blueprint
+        .parts
+        .iter()
+        .find(|p| p.uid == placed_uid)
+        .unwrap();
+    assert_eq!(placed.local_rotation_deg, [15.0, 90.0, 0.0]);
+
+    // Verify compute_subtree_part_transforms rotates multi-part subtree live around root
+    hangar.load_preset("orbital_starter", &catalog);
+    let subtree = hangar
+        .grab_subtree(7, &catalog)
+        .expect("lower stage #7 should grab");
+    let root_pos = Vec3::new(1.0, 2.0, 3.0);
+    let base_xf = compute_subtree_part_transforms(&subtree, root_pos, [0.0, 0.0, 0.0]);
+    let rot_xf = compute_subtree_part_transforms(&subtree, root_pos, [0.0, 0.0, 90.0]);
+    assert_eq!(base_xf.len(), subtree.parts.len());
+    // Child engine (#8) hangs below #7 along -Y; rotating +90° about Z maps -Y -> +X
+    let base_rel = base_xf[1].1 - root_pos;
+    let rot_rel = rot_xf[1].1 - root_pos;
+    let expected_rot = HangarState::euler_deg_to_quat([0.0, 0.0, 90.0]) * base_rel;
+    assert!((rot_rel - expected_rot).length() < 1e-4);
+
+    // Placing the subtree with held_rotation_deg applies rotation to the subtree root
+    hangar.reset_held_rotation();
+    hangar.rotate_held_axis(1, 45.0);
+    let dec_snap = SnapTarget {
+        parent_uid: 6,
+        attach_mode: AttachMode::Bottom,
+        local_offset: [0.0, -2.2, 0.0],
+        symmetry_count: 1,
+        world_pos: Vec3::ZERO,
+        is_stack_node: true,
+    };
+    assert!(hangar.place_subtree_at_snap(&subtree, &dec_snap, &catalog));
+    let reattached_uid = hangar.selected_uid.unwrap();
+    let reattached = hangar
+        .blueprint
+        .parts
+        .iter()
+        .find(|p| p.uid == reattached_uid)
+        .unwrap();
+    assert_eq!(reattached.local_rotation_deg, [0.0, 45.0, 0.0]);
+}
+
+#[test]
+fn subassembly_save_load_roundtrip() {
+    let catalog = test_catalog();
+    let mut hangar = HangarState::new(&catalog);
+    hangar.load_preset("orbital_starter", &catalog);
+
+    // Use scratch dir under ~/Projects/_tmp/v11-subasm-test/ and clean it up before & after
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/fsdf1234".into());
+    let temp_dir = PathBuf::from(home).join("Projects/_tmp/v11-subasm-test");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create temp subassembly test dir");
+
+    // Select lower booster tank (#7: 3-part subtree with engine #8 and 4x fins #9) & give it a rotation
+    let expected_root_part_id = hangar
+        .blueprint
+        .parts
+        .iter_mut()
+        .find(|p| p.uid == 7)
+        .map(|p| {
+            p.local_rotation_deg = [0.0, 30.0, 0.0];
+            p.part_id.clone()
+        })
+        .expect("orbital_starter should have part #7");
+    hangar.selected_uid = Some(7);
+
+    let saved_path = hangar
+        .save_selected_as_subassembly("Booster Stage Alpha", &temp_dir)
+        .expect("save_selected_as_subassembly should write TOML atomically");
+    assert!(saved_path.exists());
+    assert_eq!(
+        saved_path.file_name().and_then(|n| n.to_str()),
+        Some("booster_stage_alpha.toml")
+    );
+
+    // Listing should report exact slug, display name, and part count
+    let list = HangarState::list_subassemblies(&temp_dir);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].0, "booster_stage_alpha");
+    assert_eq!(list[0].1, "Booster Stage Alpha");
+    assert_eq!(list[0].2, 3);
+
+    // Load back into a ready-to-place DetachedSubtree with fresh non-colliding UIDs
+    let existing_uids: std::collections::HashSet<u64> =
+        hangar.blueprint.parts.iter().map(|p| p.uid).collect();
+    let loaded = hangar
+        .load_subassembly("booster_stage_alpha", &temp_dir)
+        .expect("load_subassembly should parse saved TOML");
+    assert_eq!(loaded.parts.len(), 3);
+    assert_eq!(loaded.root_part_id, expected_root_part_id);
+    assert_eq!(loaded.parts[0].local_rotation_deg, [0.0, 30.0, 0.0]);
+    for p in &loaded.parts {
+        assert!(
+            !existing_uids.contains(&p.uid),
+            "Loaded subassembly part UID {} must not collide with live vessel",
+            p.uid
+        );
+    }
+
+    // Attach loaded subassembly cleanly onto the vessel and validate with catalog
+    let count_before = hangar.blueprint.parts.len();
+    let open = hangar.open_stack_nodes(&catalog);
+    let (parent_uid, attach_mode, world_pos) = open
+        .iter()
+        .copied()
+        .find(|&(_, m, _)| m == AttachMode::Bottom)
+        .expect("vessel should have an open bottom node");
+    let snap = SnapTarget {
+        parent_uid,
+        attach_mode,
+        local_offset: [0.0, -3.5, 0.0],
+        symmetry_count: 1,
+        world_pos,
+        is_stack_node: true,
+    };
+    assert!(hangar.place_subtree_at_snap(&loaded, &snap, &catalog));
+    assert_eq!(hangar.blueprint.parts.len(), count_before + 3);
+    catalog.validate_vessel(&hangar.blueprint).unwrap();
+
+    // Clean up temporary directory
+    std::fs::remove_dir_all(&temp_dir).expect("clean up temp subassembly test dir");
+}
