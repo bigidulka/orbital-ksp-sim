@@ -1,0 +1,50 @@
+# Propellants & vessel resources (100% declarative; zero hardcoded densities in Rust)
+
+[[resources]]
+id = "lox"
+name = "Liquid Oxygen (LOX)"
+density_kg_per_m3 = 1141.0
+specific_heat_j_kg_k = 1700.0
+color_rgb = [0.42, 0.76, 0.98]
+
+[[resources]]
+id = "ch4"
+name = "Liquid Methane (LCH4)"
+density_kg_per_m3 = 422.6
+specific_heat_j_kg_k = 3480.0
+color_rgb = [0.35, 0.90, 0.72]
+
+[[resources]]
+id = "rp1"
+name = "Rocket Propellant-1 (RP-1)"
+density_kg_per_m3 = 810.0
+specific_heat_j_kg_k = 2010.0
+color_rgb = [0.95, 0.65, 0.25]
+
+[[resources]]
+id = "lh2"
+name = "Liquid Hydrogen (LH2)"
+density_kg_per_m3 = 70.85
+specific_heat_j_kg_k = 9690.0
+color_rgb = [0.65, 0.85, 1.0]
+
+[[resources]]
+id = "monoprop"
+name = "Hydrazine Monopropellant"
+density_kg_per_m3 = 1004.0
+specific_heat_j_kg_k = 3070.0
+color_rgb = [0.88, 0.88, 0.40]
+
+[[resources]]
+id = "ec"
+name = "Electric Charge"
+density_kg_per_m3 = 0.0
+specific_heat_j_kg_k = 1000.0
+color_rgb = [0.98, 0.90, 0.20]
+
+[[resources]]
+id = "ablator"
+name = "Phenolic Ablator"
+density_kg_per_m3 = 1400.0
+specific_heat_j_kg_k = 1600.0
+color_rgb = [0.42, 0.35, 0.30]

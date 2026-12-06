@@ -1,0 +1,114 @@
+# Heavy 3-stage lunar-capable launcher with 2.5m Methalox core and 1.25m upper stage
+
+name = "Heavy Lunar Lifter Mk-III"
+description = "3-stage heavy-lift orbital & cislunar rocket (~6,000+ m/s vacuum dV)."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "pod_heavy_orbital"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "nosecone_aero"
+parent_uid = 1
+attach_mode = "Top"
+local_offset = [0.0, 1.285, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "tank_methalox_small"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -1.85, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "eng_terrier_micro"
+parent_uid = 3
+attach_mode = "Bottom"
+local_offset = [0.0, -1.315, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "decoupler_125"
+parent_uid = 4
+attach_mode = "Bottom"
+local_offset = [0.0, -0.63, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "tank_methalox_med"
+parent_uid = 5
+attach_mode = "Bottom"
+local_offset = [0.0, -1.94, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "eng_raptor_vac"
+parent_uid = 6
+attach_mode = "Bottom"
+local_offset = [0.0, -2.30, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 8
+part_id = "decoupler_250"
+parent_uid = 7
+attach_mode = "Bottom"
+local_offset = [0.0, -0.875, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 9
+part_id = "tank_methalox_heavy"
+parent_uid = 8
+attach_mode = "Bottom"
+local_offset = [0.0, -4.025, 0.0]
+symmetry_count = 1
+stage_index = 3
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 10
+part_id = "eng_titan_heavy"
+parent_uid = 9
+attach_mode = "Bottom"
+local_offset = [0.0, -4.625, 0.0]
+symmetry_count = 1
+stage_index = 3
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 11
+part_id = "fin_delta"
+parent_uid = 9
+attach_mode = "Radial"
+local_offset = [1.25, -2.90, 0.0]
+symmetry_count = 4
+stage_index = 3
+fuel_fill_ratio = 1.0

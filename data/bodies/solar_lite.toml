@@ -1,0 +1,60 @@
+# Solar-Lite celestial system: Kerbin/Earth-like homeworld + Moon
+# All orbital mechanics & atmosphere parameters are read dynamically from this file.
+
+[[bodies]]
+id = "terran"
+name = "Terran"
+radius_m = 600000.0
+mu_m3_s2 = 3.5316e12
+j2 = 0.00108263
+rotation_period_s = 21600.0
+surface_color = [0.16, 0.42, 0.68]
+land_color = [0.24, 0.52, 0.28]
+atmo_color = [0.35, 0.64, 0.98]
+
+[bodies.launch_site]
+name = "Terran Space Center (Pad 39A)"
+latitude_deg = 0.0
+longitude_deg = 0.0
+altitude_m = 10.0
+
+[bodies.atmosphere]
+sea_level_pressure_pa = 101325.0
+max_altitude_m = 70000.0
+scale_height_m = 5600.0
+molar_mass_kg_mol = 0.0289644
+adiabatic_index = 1.4
+# Piecewise tabular atmospheric profile (altitude_m, pressure_pa, density_kg_m3, temperature_k)
+# Interpolated log-linearly in pressure/density and linearly in temperature.
+layers = [
+    { altitude_m = 0.0,     pressure_pa = 101325.0,  density_kg_m3 = 1.2250,    temperature_k = 288.15 },
+    { altitude_m = 5000.0,  pressure_pa = 41600.0,   density_kg_m3 = 0.5620,    temperature_k = 258.0 },
+    { altitude_m = 10000.0, pressure_pa = 17100.0,   density_kg_m3 = 0.2580,    temperature_k = 230.0 },
+    { altitude_m = 15000.0, pressure_pa = 7050.0,    density_kg_m3 = 0.1140,    temperature_k = 216.65 },
+    { altitude_m = 20000.0, pressure_pa = 2900.0,    density_kg_m3 = 0.0470,    temperature_k = 216.65 },
+    { altitude_m = 30000.0, pressure_pa = 485.0,     density_kg_m3 = 0.0076,    temperature_k = 226.5 },
+    { altitude_m = 40000.0, pressure_pa = 81.0,      density_kg_m3 = 0.00118,   temperature_k = 248.0 },
+    { altitude_m = 50000.0, pressure_pa = 13.5,      density_kg_m3 = 0.00018,   temperature_k = 265.0 },
+    { altitude_m = 60000.0, pressure_pa = 2.0,       density_kg_m3 = 0.000028,  temperature_k = 240.0 },
+    { altitude_m = 70000.0, pressure_pa = 0.0,       density_kg_m3 = 0.0,       temperature_k = 200.0 },
+]
+
+[[bodies]]
+id = "selene"
+name = "Selene"
+radius_m = 200000.0
+mu_m3_s2 = 6.5138e10
+j2 = 0.0002
+rotation_period_s = 138984.0
+surface_color = [0.62, 0.62, 0.65]
+land_color = [0.50, 0.50, 0.54]
+atmo_color = [0.0, 0.0, 0.0]
+parent_id = "terran"
+
+[bodies.orbit]
+semi_major_axis_m = 12000000.0
+eccentricity = 0.01
+inclination_deg = 2.5
+lan_deg = 30.0
+arg_periapsis_deg = 0.0
+mean_anomaly_epoch_deg = 45.0

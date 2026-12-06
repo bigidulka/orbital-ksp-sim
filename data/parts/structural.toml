@@ -1,0 +1,241 @@
+# Structural, staging, aerodynamic, thermal, and recovery parts
+
+[[parts]]
+id = "decoupler_125"
+name = "TR-18A Stack Decoupler"
+category = "Decoupler"
+description = "Pyrotechnic interstage decoupler for 1.25m to 1.8m stacks."
+dry_mass_kg = 95.0
+drag_cd = 0.18
+cross_section_m2 = 1.40
+max_temp_k = 2000.0
+color_rgb = [0.26, 0.28, 0.30]
+accent_rgb = [0.92, 0.72, 0.14]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.625
+radius_bottom = 0.90
+height = 0.48
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.24, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.24, 0.0]
+
+[[parts.modules]]
+type = "Decoupler"
+ejection_impulse_ns = 3200.0
+
+[[parts]]
+id = "decoupler_250"
+name = "TR-38D Heavy Decoupler"
+category = "Decoupler"
+description = "Reinforced 2.5m pyrotechnic stage separator."
+dry_mass_kg = 240.0
+drag_cd = 0.20
+cross_section_m2 = 4.91
+max_temp_k = 2100.0
+color_rgb = [0.24, 0.26, 0.30]
+accent_rgb = [0.92, 0.70, 0.16]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 0.55
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.275, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.275, 0.0]
+
+[[parts.modules]]
+type = "Decoupler"
+ejection_impulse_ns = 8500.0
+
+[[parts]]
+id = "nosecone_aero"
+name = "AE-1 Aerodynamic Nosecone"
+category = "Aero"
+description = "Low-drag ogive fairing cone reducing transonic wave drag."
+dry_mass_kg = 65.0
+drag_cd = 0.08
+cross_section_m2 = 0.55
+max_temp_k = 2300.0
+color_rgb = [0.94, 0.94, 0.96]
+accent_rgb = [0.82, 0.22, 0.18]
+
+[parts.dimensions]
+kind = "Cone"
+radius_top = 0.02
+radius_bottom = 0.34
+height = 0.72
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.36, 0.0]
+
+[[parts.modules]]
+type = "AeroSurface"
+lift_coeff = 0.12
+drag_coeff = 0.08
+control_authority = 0.0
+
+[[parts]]
+id = "fin_delta"
+name = "AV-R8 Delta Stabilizer Fin"
+category = "Aero"
+description = "Swept control fin providing pitch/yaw aerodynamic restoring torque."
+dry_mass_kg = 48.0
+drag_cd = 0.10
+cross_section_m2 = 0.42
+max_temp_k = 2200.0
+color_rgb = [0.85, 0.87, 0.90]
+accent_rgb = [0.84, 0.26, 0.18]
+
+[parts.dimensions]
+kind = "Fin"
+radius_top = 0.18
+radius_bottom = 0.95
+height = 1.25
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.0, 0.0, 0.0]
+
+[[parts.modules]]
+type = "AeroSurface"
+lift_coeff = 2.40
+drag_coeff = 0.12
+control_authority = 0.35
+
+[[parts]]
+id = "reaction_wheel_med"
+name = "SAS-400 Reaction Wheel"
+category = "Utility"
+description = "High-torque momentum wheel array for crisp attitude slews."
+dry_mass_kg = 140.0
+drag_cd = 0.16
+cross_section_m2 = 1.23
+max_temp_k = 1900.0
+color_rgb = [0.34, 0.38, 0.44]
+accent_rgb = [0.22, 0.72, 0.88]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 0.36
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.18, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.18, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 14000.0
+sas_capable = true
+
+[[parts]]
+id = "heat_shield_125"
+name = "HS-125 Ablative Heat Shield"
+category = "Utility"
+description = "Phenolic ablator shield for high-energy orbital reentry."
+dry_mass_kg = 135.0
+drag_cd = 0.30
+cross_section_m2 = 1.25
+max_temp_k = 3400.0
+color_rgb = [0.28, 0.24, 0.22]
+accent_rgb = [0.65, 0.42, 0.24]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.64
+height = 0.22
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.11, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.11, 0.0]
+
+[[parts.modules]]
+type = "HeatShield"
+ablator_kg = 120.0
+emissivity = 0.90
+
+[[parts]]
+id = "parachute_mk16"
+name = "Mk16 Recovery Parachute"
+category = "Utility"
+description = "Nose-mounted drogue and main canopy for safe capsule splashdown."
+dry_mass_kg = 85.0
+drag_cd = 0.14
+cross_section_m2 = 0.36
+max_temp_k = 2100.0
+color_rgb = [0.92, 0.92, 0.94]
+accent_rgb = [0.90, 0.36, 0.14]
+
+[parts.dimensions]
+kind = "Cone"
+radius_top = 0.06
+radius_bottom = 0.34
+height = 0.46
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.23, 0.0]
+
+[[parts.modules]]
+type = "Parachute"
+deployed_cd = 1.75
+deploy_area_m2 = 52.0
+min_pressure_pa = 4000.0
+
+[[parts]]
+id = "landing_leg_lt1"
+name = "LT-1 Telescopic Landing Leg"
+category = "Utility"
+description = "Lightweight radial landing strut for planetary touchdown."
+dry_mass_kg = 55.0
+drag_cd = 0.14
+cross_section_m2 = 0.20
+max_temp_k = 2000.0
+color_rgb = [0.45, 0.48, 0.52]
+accent_rgb = [0.85, 0.68, 0.20]
+
+[parts.dimensions]
+kind = "Fin"
+radius_top = 0.10
+radius_bottom = 0.30
+height = 1.15
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.0, 0.0, 0.0]

@@ -1,0 +1,163 @@
+mod app;
+mod hangar;
+mod navball;
+mod renderer;
+mod scene;
+
+use crate::app::OrbitalSimApp;
+use crate::hangar::HangarState;
+use crate::scene::{build_flight_scene, build_hangar_scene, build_map_scene, OrbitCamera};
+use sim_core::{analyze_staging, AscentPhase, SimWorld};
+use sim_data::GameCatalog;
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn locate_data_dir() -> PathBuf {
+    let cwd_data = PathBuf::from("data");
+    if cwd_data.join("resources.toml").exists() {
+        return cwd_data;
+    }
+    let manifest_data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("data"))
+        .unwrap_or(cwd_data);
+    manifest_data
+}
+
+/// Headless end-to-end verification exercising TOML load, hot-reload, Hangar VAB + 3D mesh buffers,
+/// Launchpad-to-Orbit flight simulation, and Orbital Map vertex generation without needing a display.
+fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
+    let t_start = Instant::now();
+    let catalog = GameCatalog::load_from_dir(&data_dir).map_err(|e| e.to_string())?;
+    let reloaded = catalog.reload().map_err(|e| e.to_string())?;
+    let body = reloaded.home_body().ok_or("No home body")?;
+
+    // 1. Exercise Hangar/VAB state & 3D vertex buffer construction
+    let hangar = HangarState::new(&reloaded);
+    let dv = analyze_staging(&hangar.blueprint, &reloaded, body.surface_gravity_m_s2());
+    let hangar_geo = build_hangar_scene(
+        &hangar.blueprint,
+        &reloaded,
+        hangar.selected_uid,
+        true,
+        &OrbitCamera::hangar_default(),
+        16.0 / 9.0,
+    );
+    if hangar_geo.solid_vertices.is_empty() || hangar_geo.line_vertices.is_empty() {
+        return Err("Hangar 3D scene produced empty vertex buffers".into());
+    }
+
+    // 2. Launch default orbital_starter and fly full automated ascent to stable orbit
+    let mut world = SimWorld::new_on_launchpad(reloaded.clone(), &hangar.blueprint)?;
+    world.autopilot.enabled = true;
+    world.autopilot.target_orbit_alt_m = 135_000.0;
+
+    let dt = 1.0 / 60.0;
+    let mut ticks = 0usize;
+    let t_sim = Instant::now();
+    while ticks < 54_000 {
+        world.step_physics_tick(dt);
+        ticks += 1;
+        if world.autopilot.phase == AscentPhase::OrbitAchieved {
+            break;
+        }
+    }
+    let sim_elapsed = t_sim.elapsed();
+    let us_per_tick = (sim_elapsed.as_secs_f64() * 1e6) / (ticks as f64);
+
+    // Refresh orbital curve and generate Flight + Orbital Map 3D vertex buffers
+    world.step_frame(1.0 / 60.0);
+    let flight_geo = build_flight_scene(&world, &OrbitCamera::flight_default(), 16.0 / 9.0, 1.0);
+    let map_geo = build_map_scene(&world, &OrbitCamera::map_default(body.radius_m), 16.0 / 9.0);
+    if flight_geo.solid_vertices.is_empty() || map_geo.solid_vertices.is_empty() || map_geo.line_vertices.is_empty() {
+        return Err("Flight or Orbital Map 3D scene produced empty vertex buffers".into());
+    }
+
+    let telem = world.telemetry();
+    if telem.autopilot_phase != AscentPhase::OrbitAchieved
+        || telem.orbit.periapsis_alt_m <= 100_000.0
+        || telem.orbit.apoapsis_alt_m <= 100_000.0
+        || telem.orbit.eccentricity >= 0.05
+    {
+        return Err(format!(
+            "Smoke test orbit assertion failed: phase={:?} Ap={:.1}km Pe={:.1}km ecc={:.5}",
+            telem.autopilot_phase,
+            telem.orbit.apoapsis_alt_m / 1000.0,
+            telem.orbit.periapsis_alt_m / 1000.0,
+            telem.orbit.eccentricity
+        ));
+    }
+
+    println!("=== orbital-ksp-sim --smoke-test PASS ===");
+    println!(
+        "Catalog: rev={} | {} bodies | {} resources | {} parts | {} vessels",
+        reloaded.revision,
+        reloaded.bodies.len(),
+        reloaded.resources.len(),
+        reloaded.parts.len(),
+        reloaded.vessels.len()
+    );
+    println!(
+        "VAB Blueprint '{}': {:.0} m/s vac dV | {:.2} t wet | {} stages",
+        hangar.blueprint.name,
+        dv.total_dv_vac_m_s,
+        dv.total_wet_mass_kg / 1000.0,
+        dv.stages.len()
+    );
+    println!(
+        "Orbit Achieved at T+{:.1}s ({} ticks, {:.2} us/tick): Ap={:.2} km | Pe={:.2} km | Ecc={:.5} | MaxQ={:.2} kPa | Rem dV={:.1} m/s | Debris={}",
+        telem.mission_time_s,
+        ticks,
+        us_per_tick,
+        telem.orbit.apoapsis_alt_m / 1000.0,
+        telem.orbit.periapsis_alt_m / 1000.0,
+        telem.orbit.eccentricity,
+        telem.aero.max_q_pa / 1000.0,
+        telem.remaining_dv_vac_m_s,
+        telem.debris_count,
+    );
+    println!(
+        "3D Geometry Buffers: Hangar={} tris | Flight={} tris + {} additive | Map={} tris + {} lines",
+        hangar_geo.solid_vertices.len() / 3,
+        flight_geo.solid_vertices.len() / 3,
+        flight_geo.additive_vertices.len() / 3,
+        map_geo.solid_vertices.len() / 3,
+        map_geo.line_vertices.len() / 2,
+    );
+    println!("Total smoke-test wall time: {:.3}s", t_start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let data_dir = locate_data_dir();
+
+    if args.iter().any(|a| a == "--smoke-test" || a == "--smoke") {
+        run_smoke_test(data_dir).map_err(|e| format!("Smoke test failed: {e}"))?;
+        return Ok(());
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("orbital-ksp-sim — Clean-Room Spaceflight Simulator")
+            .with_inner_size([1360.0, 840.0])
+            .with_min_inner_size([960.0, 620.0]),
+        depth_buffer: 24,
+        multisampling: 4,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "orbital-ksp-sim",
+        native_options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(
+                OrbitalSimApp::new(cc, data_dir.clone()).expect("Failed to initialize orbital-ksp-sim"),
+            ))
+        }),
+    )?;
+
+    Ok(())
+}

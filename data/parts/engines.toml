@@ -1,0 +1,161 @@
+# Liquid rocket engines (SL/Vac thrust & Isp interpolated strictly by ambient pressure)
+
+[[parts]]
+id = "eng_kestrel_sl"
+name = "KR-1 Kestrel Booster"
+category = "Engine"
+description = "High-thrust RP-1/LOX sea-level booster with crisp 5-deg TVG gimbal."
+dry_mass_kg = 680.0
+drag_cd = 0.25
+cross_section_m2 = 1.50
+max_temp_k = 2500.0
+color_rgb = [0.32, 0.34, 0.38]
+accent_rgb = [0.78, 0.45, 0.22]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.72
+radius_bottom = 0.56
+height = 1.35
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.675, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.675, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 365000.0
+thrust_sl_n = 325000.0
+isp_vac_s = 322.0
+isp_sl_s = 288.0
+gimbal_deg = 5.0
+min_throttle = 0.0
+mixture = { lox = 0.722, rp1 = 0.278 }
+plume_color_rgb = [1.0, 0.68, 0.24]
+plume_core_rgb = [1.0, 0.96, 0.85]
+
+[[parts]]
+id = "eng_raptor_vac"
+name = "MV-2 Vesper Vacuum"
+category = "Engine"
+description = "High-efficiency Methalox vacuum upper-stage engine with wide bell nozzle."
+dry_mass_kg = 320.0
+drag_cd = 0.24
+cross_section_m2 = 1.10
+max_temp_k = 2600.0
+color_rgb = [0.28, 0.30, 0.34]
+accent_rgb = [0.32, 0.66, 0.88]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.55
+radius_bottom = 0.60
+height = 1.20
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.60, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.60, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 96000.0
+thrust_sl_n = 42000.0
+isp_vac_s = 368.0
+isp_sl_s = 175.0
+gimbal_deg = 4.0
+min_throttle = 0.0
+mixture = { lox = 0.7826, ch4 = 0.2174 }
+plume_color_rgb = [0.42, 0.72, 1.0]
+plume_core_rgb = [0.92, 0.96, 1.0]
+
+[[parts]]
+id = "eng_titan_heavy"
+name = "TM-9 Titan Heavy Core"
+category = "Engine"
+description = "Staged-combustion Methalox heavy-lift engine cluster for 2.5m cores."
+dry_mass_kg = 1850.0
+drag_cd = 0.28
+cross_section_m2 = 4.20
+max_temp_k = 2700.0
+color_rgb = [0.26, 0.28, 0.32]
+accent_rgb = [0.35, 0.58, 0.90]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 1.12
+radius_bottom = 0.95
+height = 1.75
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.875, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.875, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 1150000.0
+thrust_sl_n = 1020000.0
+isp_vac_s = 352.0
+isp_sl_s = 315.0
+gimbal_deg = 5.5
+min_throttle = 0.0
+mixture = { lox = 0.7826, ch4 = 0.2174 }
+plume_color_rgb = [0.48, 0.76, 1.0]
+plume_core_rgb = [0.95, 0.98, 1.0]
+
+[[parts]]
+id = "eng_terrier_micro"
+name = "LV-12 Spark Orbital"
+category = "Engine"
+description = "Ultra-light Methalox orbital maneuvering & lunar insertion engine."
+dry_mass_kg = 140.0
+drag_cd = 0.20
+cross_section_m2 = 0.65
+max_temp_k = 2400.0
+color_rgb = [0.36, 0.38, 0.42]
+accent_rgb = [0.40, 0.78, 0.64]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.42
+radius_bottom = 0.36
+height = 0.78
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.39, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.39, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 36000.0
+thrust_sl_n = 14000.0
+isp_vac_s = 358.0
+isp_sl_s = 145.0
+gimbal_deg = 3.5
+min_throttle = 0.0
+mixture = { lox = 0.7826, ch4 = 0.2174 }
+plume_color_rgb = [0.55, 0.80, 1.0]
+plume_core_rgb = [0.95, 0.98, 1.0]

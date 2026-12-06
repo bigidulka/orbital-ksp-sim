@@ -1,0 +1,153 @@
+# Propellant tanks (volumes in m^3; wet mass = dry_mass_kg + sum(volume * resource.density))
+
+[[parts]]
+id = "tank_methalox_small"
+name = "FL-M200 Methalox Tank"
+category = "Tank"
+description = "Compact 1.25m cryogenic Methalox upper-stage tank."
+dry_mass_kg = 240.0
+drag_cd = 0.16
+cross_section_m2 = 1.23
+max_temp_k = 2000.0
+color_rgb = [0.90, 0.91, 0.93]
+accent_rgb = [0.20, 0.55, 0.48]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 1.85
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.925, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.925, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 3.6:1 O/F mass ratio -> 1.38 m3 LOX (1574.6 kg) + 1.035 m3 CH4 (437.4 kg) = 2012 kg prop
+capacities = { lox = 1.38, ch4 = 1.035 }
+
+[[parts]]
+id = "tank_methalox_med"
+name = "FL-M400 Methalox Tank"
+category = "Tank"
+description = "Standard 1.25m Methalox core tank for orbital upper stages."
+dry_mass_kg = 420.0
+drag_cd = 0.16
+cross_section_m2 = 1.23
+max_temp_k = 2000.0
+color_rgb = [0.92, 0.92, 0.94]
+accent_rgb = [0.16, 0.48, 0.68]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 3.40
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 1.70, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -1.70, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 2.52 m3 LOX (2875.3 kg) + 1.89 m3 CH4 (798.7 kg) = 3674 kg prop
+capacities = { lox = 2.52, ch4 = 1.89 }
+
+[[parts]]
+id = "tank_rp1_large"
+name = "RK-1200 Kerolox Booster Tank"
+category = "Tank"
+description = "High-density 1.8m RP-1/LOX first-stage booster tank."
+dry_mass_kg = 1150.0
+drag_cd = 0.18
+cross_section_m2 = 2.54
+max_temp_k = 2000.0
+color_rgb = [0.94, 0.93, 0.90]
+accent_rgb = [0.82, 0.42, 0.16]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.90
+radius_bottom = 0.90
+height = 6.20
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 3.10, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -3.10, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.90, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 2.6:1 O/F mass ratio -> 7.60 m3 LOX (8671.6 kg) + 4.12 m3 RP-1 (3337.2 kg) = 12008.8 kg prop
+capacities = { lox = 7.60, rp1 = 4.12 }
+
+[[parts]]
+id = "tank_methalox_heavy"
+name = "HM-2800 Heavy Core Tank"
+category = "Tank"
+description = "Heavy-lift 2.5m Methalox core tank for multi-stage lunar missions."
+dry_mass_kg = 2400.0
+drag_cd = 0.19
+cross_section_m2 = 4.91
+max_temp_k = 2100.0
+color_rgb = [0.88, 0.90, 0.93]
+accent_rgb = [0.22, 0.36, 0.62]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 7.50
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 3.75, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -3.75, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [1.25, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 17.6 m3 LOX (20081.6 kg) + 13.2 m3 CH4 (5578.3 kg) = 25660 kg prop
+capacities = { lox = 17.6, ch4 = 13.2 }

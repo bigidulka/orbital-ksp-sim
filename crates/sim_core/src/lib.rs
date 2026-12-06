@@ -1,0 +1,32 @@
+//! Zero-UI, deterministic `f64` orbital & atmospheric rocket flight kernel.
+//!
+//! Coordinate convention (planet-centered inertial frame):
+//! - Origin at primary body center (`f64` meters).
+//! - `+Y` = North spin axis (body rotates around `+Y` at `+omega` rad/s, so at `(R, 0, 0)` the
+//!   local surface velocity is `(0, 0, -R*omega)` or wait — right-handed `+Y` rotation moves `+X` toward `-Z`!).
+//!   Specifically, for right-handed axes `(X, Y, Z)` with spin `omega = (0, +w, 0)`:
+//!   `v_surface = omega × r = (0, w, 0) × (x, y, z) = (w*z, 0, -w*x)`.
+//!   Therefore local East at any position `r` is `east = (omega_hat × up).normalize()`,
+//!   local North is `(east × up)`? Let's verify: `up = +X`, `omega_hat = +Y` -> `omega_hat × up = (0,1,0)×(1,0,0) = (0,0,-1)` = East!
+//!   Then `up × east = (1,0,0)×(0,0,-1) = (0,1,0)` = North!
+//!   Every module in `sim_core` uses this exact right-handed `(up, north, east)` triad consistently.
+
+pub mod aero;
+pub mod atmosphere;
+pub mod autopilot;
+pub mod craft;
+pub mod orbit;
+pub mod staging;
+pub mod world;
+
+pub const G0: f64 = 9.80665;
+pub const R_UNIVERSAL: f64 = 8.314462618;
+pub const STEFAN_BOLTZMANN: f64 = 5.670374419e-8;
+
+pub use aero::{AeroForces, AeroState};
+pub use atmosphere::{sample_atmosphere, AtmoSample};
+pub use autopilot::{AscentPhase, AutopilotMode, ControlCommand, GravityTurnAutopilot, SasMode, SasPid};
+pub use craft::{DebrisBody, MassProperties, RuntimePart, Vessel};
+pub use orbit::{KeplerianElements, OrbitPoint};
+pub use staging::{analyze_staging, StageDeltaV, VesselDeltaVSummary};
+pub use world::{FlightTelemetry, SimWorld, WarpMode};

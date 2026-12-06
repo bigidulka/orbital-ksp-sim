@@ -1,0 +1,9 @@
+[package]
+name = "sim_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sim_data = { path = "../sim_data" }
+glam.workspace = true

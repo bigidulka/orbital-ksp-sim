@@ -1,0 +1,112 @@
+# Command pods & autonomous probe cores
+
+[[parts]]
+id = "pod_mk1"
+name = "Mk1 Command Pod"
+category = "Pod"
+description = "Compact single-crew capsule with integrated reaction wheels and SAS."
+dry_mass_kg = 840.0
+drag_cd = 0.22
+cross_section_m2 = 1.23
+max_temp_k = 2400.0
+color_rgb = [0.76, 0.78, 0.82]
+accent_rgb = [0.22, 0.24, 0.28]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.34
+radius_bottom = 0.625
+height = 1.15
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.575, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.575, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 6500.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 150.0, monoprop = 0.015 }
+
+[[parts]]
+id = "pod_heavy_orbital"
+name = "Mk2 Heavy Orbital Pod"
+category = "Pod"
+description = "Three-crew deep-space capsule with high reaction torque and thermal protection."
+dry_mass_kg = 2450.0
+drag_cd = 0.24
+cross_section_m2 = 4.91
+max_temp_k = 2800.0
+color_rgb = [0.84, 0.86, 0.88]
+accent_rgb = [0.18, 0.22, 0.30]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.625
+radius_bottom = 1.25
+height = 1.85
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.925, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.925, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 18000.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 450.0, monoprop = 0.04 }
+
+[[parts]]
+id = "probe_octo"
+name = "OCTO-9 Avionics Probe"
+category = "Pod"
+description = "Lightweight autonomous flight computer with full SAS capability."
+dry_mass_kg = 180.0
+drag_cd = 0.28
+cross_section_m2 = 0.78
+max_temp_k = 1900.0
+color_rgb = [0.82, 0.68, 0.28]
+accent_rgb = [0.20, 0.22, 0.25]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.50
+radius_bottom = 0.50
+height = 0.42
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.21, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.21, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 2500.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 200.0 }
