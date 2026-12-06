@@ -5,10 +5,16 @@ use crate::aero::{
 use crate::atmosphere::{sample_atmosphere, AtmoSample};
 use crate::autopilot::{AscentPhase, GravityTurnAutopilot, SasMode, SasPid};
 use crate::craft::{DebrisBody, Vessel};
+use crate::maneuver::{
+    body_soi_radius_m, create_lunar_transfer_node, predict_maneuver, predict_soi_encounter,
+    ManeuverNode, ManeuverPrediction, SoiEncounter,
+};
 use crate::orbit::{body_orbit_state_at, KeplerianElements, OrbitPoint};
+use crate::persistence::WorldSnapshot;
 use crate::staging::{analyze_staging, VesselDeltaVSummary};
 use glam::{DQuat, DVec3};
 use sim_data::{BodyDef, GameCatalog, PartModule, VesselBlueprint};
+use std::path::Path;
 use std::sync::Arc;
 
 /// Maximum number of recent structured flight events retained on `SimWorld::events`.
@@ -29,6 +35,8 @@ pub enum FlightEventKind {
     Liftoff,
     ParachuteDeployed,
     LandingGear,
+    SoiTransition,
+    ManeuverComplete,
     StructuralFailure,
     PartDestroyed,
     Overheat,
@@ -108,11 +116,22 @@ pub struct FlightTelemetry {
     pub splashed: bool,
     pub landing_legs_deployed: bool,
     pub has_landing_legs: bool,
+    pub rcs_enabled: bool,
+    pub rcs_activity: f64,
+    pub monoprop_kg: f64,
     pub aero_stress_ratio: f64,
     pub debris_count: usize,
     pub parachute_deploy_frac: f64,
     pub ablator_remaining_kg: f64,
     pub vessel_destroyed: bool,
+    pub body_id: String,
+    pub body_name: String,
+    /// Optional active maneuver node guidance on Navball & HUD.
+    pub maneuver_remaining_dv_m_s: Option<f64>,
+    pub maneuver_time_to_node_s: Option<f64>,
+    pub maneuver_burn_time_s: Option<f64>,
+    pub maneuver_pitch_deg: Option<f64>,
+    pub maneuver_heading_deg: Option<f64>,
 }
 
 /// Complete deterministic `f64` orbital + atmospheric simulation world.
@@ -137,6 +156,20 @@ pub struct SimWorld {
     pub sas: SasPid,
     pub autopilot: GravityTurnAutopilot,
     pub manual_attitude_input: DVec3,
+    /// Pilot 6DOF RCS linear translation command in body frame (`+Y=H, -Y=N, +X=L, -X=J, +Z=I, -Z=K`).
+    pub manual_rcs_translation: DVec3,
+    /// Last computed RCS thruster activity `[0..1]` for visual jets & DSP hiss.
+    pub last_rcs_activity: f64,
+    /// Optional active planned maneuver node + cached Patched Conics prediction.
+    pub maneuver_node: Option<ManeuverNode>,
+    pub maneuver_prediction: Option<ManeuverPrediction>,
+    /// True while auto-executing the active maneuver node (align + timed burn + cutoff).
+    pub maneuver_auto_execute: bool,
+    /// Live SOI encounter predicted along the CURRENT coasting trajectory (for map preview & auto-warp-drop!).
+    pub current_encounter: Option<SoiEncounter>,
+    pub current_closest_moon: Option<(String, f64, f64)>,
+    next_maneuver_id: u64,
+    encounter_check_accum_s: f64,
     pub aero_state: AeroState,
     pub last_atmo: AtmoSample,
     pub orbit: KeplerianElements,
@@ -238,6 +271,15 @@ impl SimWorld {
             sas,
             autopilot: GravityTurnAutopilot::default(),
             manual_attitude_input: DVec3::ZERO,
+            manual_rcs_translation: DVec3::ZERO,
+            last_rcs_activity: 0.0,
+            maneuver_node: None,
+            maneuver_prediction: None,
+            maneuver_auto_execute: false,
+            current_encounter: None,
+            current_closest_moon: None,
+            next_maneuver_id: 0,
+            encounter_check_accum_s: 0.0,
             aero_state: AeroState::default(),
             last_atmo,
             orbit,
@@ -296,6 +338,392 @@ impl SimWorld {
         };
         self.record_event(FlightEventKind::LandingGear, msg);
         next_state
+    }
+
+    /// Toggle 6DOF RCS thruster system (`K` / HUD button).
+    pub fn toggle_rcs(&mut self) -> bool {
+        if self.vessel.destroyed {
+            return self.vessel.rcs_enabled;
+        }
+        self.vessel.rcs_enabled = !self.vessel.rcs_enabled;
+        let msg = if self.vessel.rcs_enabled {
+            "RCS thrusters ARMED (H/N/I/J/K/L)"
+        } else {
+            "RCS thrusters OFF"
+        };
+        self.record_event(FlightEventKind::Stage, msg);
+        self.vessel.rcs_enabled
+    }
+
+    /// Create or replace the active maneuver node and immediately refresh its Patched Conics forecast.
+    pub fn set_maneuver_node(
+        &mut self,
+        burn_time_s: f64,
+        dv_prograde_m_s: f64,
+        dv_normal_m_s: f64,
+        dv_radial_m_s: f64,
+    ) {
+        self.next_maneuver_id = self.next_maneuver_id.saturating_add(1);
+        self.maneuver_node = Some(ManeuverNode {
+            id: self.next_maneuver_id,
+            body_id: self.body_id.clone(),
+            burn_time_s: burn_time_s.max(self.mission_time_s),
+            dv_prograde_m_s,
+            dv_normal_m_s,
+            dv_radial_m_s,
+        });
+        self.maneuver_auto_execute = false;
+        self.refresh_maneuver_prediction();
+    }
+
+    /// Adjust the active maneuver node's 6 axes & burn time cleanly.
+    pub fn adjust_maneuver_node(
+        &mut self,
+        delta_time_s: f64,
+        delta_prograde: f64,
+        delta_normal: f64,
+        delta_radial: f64,
+    ) {
+        if let Some(node) = &mut self.maneuver_node {
+            node.burn_time_s = (node.burn_time_s + delta_time_s).max(self.mission_time_s + 5.0);
+            node.dv_prograde_m_s += delta_prograde;
+            node.dv_normal_m_s += delta_normal;
+            node.dv_radial_m_s += delta_radial;
+            self.refresh_maneuver_prediction();
+        }
+    }
+
+    /// Clear active maneuver node and stop any auto-execution.
+    pub fn clear_maneuver_node(&mut self) {
+        self.maneuver_node = None;
+        self.maneuver_prediction = None;
+        self.maneuver_auto_execute = false;
+        if self.sas.mode == SasMode::Maneuver {
+            let nose = (self.vessel.rot * DVec3::Y).normalize();
+            self.sas.set_mode(SasMode::Hold, nose);
+        }
+    }
+
+    /// One-click Hohmann transfer planner to a child moon (e.g. `"selene"`).
+    pub fn plan_lunar_transfer(&mut self, target_body_id: &str) -> Result<ManeuverNode, String> {
+        let body = self.body().clone();
+        let target = self
+            .catalog
+            .body(target_body_id)
+            .ok_or_else(|| format!("Target body '{target_body_id}' not found"))?
+            .clone();
+        if target.parent_id.as_deref() != Some(body.id.as_str()) {
+            return Err(format!(
+                "'{}' is not orbiting current primary '{}'",
+                target.name, body.name
+            ));
+        }
+        self.next_maneuver_id = self.next_maneuver_id.saturating_add(1);
+        let node = create_lunar_transfer_node(
+            self.vessel.pos,
+            self.vessel.vel,
+            self.mission_time_s,
+            &body,
+            &target,
+            self.next_maneuver_id,
+        )
+        .ok_or_else(|| "Unable to compute transfer trajectory from current orbit".to_string())?;
+        self.maneuver_node = Some(node.clone());
+        self.maneuver_auto_execute = false;
+        self.refresh_maneuver_prediction();
+        self.record_event(
+            FlightEventKind::Stage,
+            format!(
+                "Planned transfer to {}: Δv {:.0} m/s in T-{:.0}s",
+                target.name,
+                node.total_dv_m_s(),
+                (node.burn_time_s - self.mission_time_s).max(0.0)
+            ),
+        );
+        Ok(node)
+    }
+
+    /// Recompute `maneuver_prediction` and current-orbit `current_encounter` (Patched Conics).
+    pub fn refresh_maneuver_prediction(&mut self) {
+        let body = self.body().clone();
+        if let Some(node) = &self.maneuver_node {
+            if node.body_id != self.body_id {
+                self.maneuver_prediction = None;
+            } else {
+                self.maneuver_prediction = predict_maneuver(
+                    self.vessel.pos,
+                    self.vessel.vel,
+                    self.mission_time_s,
+                    &body,
+                    &self.catalog,
+                    node,
+                );
+            }
+        } else {
+            self.maneuver_prediction = None;
+        }
+
+        if !self.vessel.landed && self.orbit.valid {
+            let lookahead = if self.orbit.is_hyperbolic || !self.orbit.period_s.is_finite() {
+                120_000.0
+            } else {
+                (self.orbit.period_s * 1.15).clamp(1_200.0, 180_000.0)
+            };
+            let (enc, closest) = predict_soi_encounter(
+                self.vessel.pos,
+                self.vessel.vel,
+                self.mission_time_s,
+                &body,
+                &self.catalog,
+                lookahead,
+            );
+            self.current_encounter = enc;
+            self.current_closest_moon = closest;
+        } else {
+            self.current_encounter = None;
+            self.current_closest_moon = None;
+        }
+    }
+
+    /// Build a full serializable `WorldSnapshot` for `F5` Quicksave.
+    pub fn to_snapshot(&self) -> WorldSnapshot {
+        let (m_time, m_dv, m_body) = match &self.maneuver_node {
+            Some(n) => (
+                Some(n.burn_time_s),
+                [n.dv_prograde_m_s, n.dv_normal_m_s, n.dv_radial_m_s],
+                Some(n.body_id.clone()),
+            ),
+            None => (None, [0.0, 0.0, 0.0], None),
+        };
+        WorldSnapshot {
+            format_version: 1,
+            saved_at_mission_time_s: self.mission_time_s,
+            body_id: self.body_id.clone(),
+            vessel: self.vessel.clone(),
+            debris: self.debris.clone(),
+            mission_time_s: self.mission_time_s,
+            warp_index: self.warp_index,
+            sas_mode_tag: self.sas.mode.to_tag().to_string(),
+            sas_hold_dir: self.sas.hold_dir_world.unwrap_or(DVec3::Y),
+            autopilot_enabled: self.autopilot.enabled,
+            target_orbit_alt_m: self.autopilot.target_orbit_alt_m,
+            launchpad_pos_body_fixed: self.launchpad_pos_body_fixed,
+            launchpad_up_body_fixed: self.launchpad_up_body_fixed,
+            mission_max_altitude_m: self.mission_stats.max_altitude_m,
+            mission_max_speed_m_s: self.mission_stats.max_speed_m_s,
+            mission_max_gee: self.mission_stats.max_gee,
+            mission_max_q_pa: self.mission_stats.max_q_pa,
+            mission_max_temp_k: self.mission_stats.max_temp_k,
+            mission_stages_fired: self.mission_stats.stages_fired,
+            mission_parts_lost: self.mission_stats.parts_lost,
+            mission_reached_space: self.mission_stats.reached_space,
+            mission_achieved_orbit: self.mission_stats.achieved_orbit,
+            maneuver_burn_time_s: m_time,
+            maneuver_dv_rtn: m_dv,
+            maneuver_body_id: m_body,
+        }
+    }
+
+    /// Restore a live `SimWorld` from a `WorldSnapshot` (`F9` Quickload).
+    pub fn from_snapshot(catalog: Arc<GameCatalog>, snap: WorldSnapshot) -> Result<Self, String> {
+        snap.validate()?;
+        let body = catalog
+            .body(&snap.body_id)
+            .ok_or_else(|| format!("Saved body '{}' not found in catalog", snap.body_id))?
+            .clone();
+
+        let mut vessel = snap.vessel;
+        vessel.mark_mass_dirty();
+        vessel.recompute_mass_properties(&catalog);
+
+        let orbit = KeplerianElements::from_state(vessel.pos, vessel.vel, body.mu_m3_s2, body.radius_m);
+        let alt = (vessel.pos.length() - body.radius_m).max(0.0);
+        let last_atmo = sample_atmosphere(body.atmosphere.as_ref(), alt);
+
+        let mut sas = SasPid::default();
+        sas.mode = SasMode::from_tag(&snap.sas_mode_tag);
+        if sas.mode == SasMode::Hold {
+            sas.hold_dir_world = Some(snap.sas_hold_dir.normalize_or(DVec3::Y));
+        }
+
+        let mut autopilot = GravityTurnAutopilot::default();
+        autopilot.enabled = snap.autopilot_enabled;
+        autopilot.target_orbit_alt_m = snap.target_orbit_alt_m.max(80_000.0);
+
+        let maneuver_node = snap.maneuver_burn_time_s.map(|t| ManeuverNode {
+            id: 1,
+            body_id: snap.maneuver_body_id.unwrap_or_else(|| snap.body_id.clone()),
+            burn_time_s: t,
+            dv_prograde_m_s: snap.maneuver_dv_rtn[0],
+            dv_normal_m_s: snap.maneuver_dv_rtn[1],
+            dv_radial_m_s: snap.maneuver_dv_rtn[2],
+        });
+
+        let mut world = Self {
+            catalog,
+            body_id: snap.body_id,
+            vessel,
+            debris: snap.debris,
+            events: Vec::new(),
+            event_seq: 0,
+            mission_stats: MissionStats {
+                max_altitude_m: snap.mission_max_altitude_m,
+                max_speed_m_s: snap.mission_max_speed_m_s,
+                max_gee: snap.mission_max_gee,
+                max_q_pa: snap.mission_max_q_pa,
+                max_temp_k: snap.mission_max_temp_k,
+                stages_fired: snap.mission_stages_fired,
+                parts_lost: snap.mission_parts_lost,
+                reached_space: snap.mission_reached_space,
+                achieved_orbit: snap.mission_achieved_orbit,
+            },
+            explosions: Vec::new(),
+            last_aero_stress_ratio: 0.0,
+            mission_time_s: snap.mission_time_s,
+            fixed_dt: 1.0 / 60.0,
+            warp_levels: vec![1.0, 2.0, 4.0, 10.0, 50.0, 250.0, 1000.0, 10000.0],
+            warp_index: snap.warp_index.min(7),
+            sas,
+            autopilot,
+            manual_attitude_input: DVec3::ZERO,
+            manual_rcs_translation: DVec3::ZERO,
+            last_rcs_activity: 0.0,
+            maneuver_node,
+            maneuver_prediction: None,
+            maneuver_auto_execute: false,
+            current_encounter: None,
+            current_closest_moon: None,
+            next_maneuver_id: 2,
+            encounter_check_accum_s: 0.0,
+            aero_state: AeroState::default(),
+            last_atmo,
+            orbit,
+            orbit_points: Vec::new(),
+            launchpad_pos_body_fixed: snap.launchpad_pos_body_fixed,
+            launchpad_up_body_fixed: snap.launchpad_up_body_fixed,
+            next_debris_id: 100,
+            next_explosion_id: 0,
+            aero_overstress_timer_s: 0.0,
+            orbit_sample_accum_s: 0.0,
+            last_step_us: 0.0,
+        };
+        world.orbit_points = world.orbit.sample_trajectory(192);
+        world.refresh_maneuver_prediction();
+        world.record_event(
+            FlightEventKind::Stage,
+            format!("Quickloaded state at T+{:.0}s ({})", world.mission_time_s, world.body().name),
+        );
+        Ok(world)
+    }
+
+    /// Convenience helper: save current world state atomically to `path` (`F5`).
+    pub fn quicksave_to_path(&self, path: &Path) -> Result<(), String> {
+        self.to_snapshot().save_to_path(path)
+    }
+
+    /// Convenience helper: load world state from `path` (`F9`).
+    pub fn quickload_from_path(catalog: Arc<GameCatalog>, path: &Path) -> Result<Self, String> {
+        let snap = WorldSnapshot::load_from_path(path)?;
+        Self::from_snapshot(catalog, snap)
+    }
+
+    /// Check & perform Patched Conics Sphere-of-Influence (SOI) transition:
+    /// - Entering a child moon's SOI (e.g., Terran -> Selene)
+    /// - Exiting a moon's SOI back into its parent body (e.g., Selene -> Terran)
+    /// Automatically drops Time Warp to 1× at every SOI crossing so periapsis is never skipped!
+    pub fn check_and_apply_soi_transition(&mut self) -> bool {
+        if self.vessel.landed || self.vessel.destroyed {
+            return false;
+        }
+        let cur_body = self.body().clone();
+
+        // 1. Check entry into any child body's SOI (e.g., Terran -> Selene)
+        let children: Vec<BodyDef> = self
+            .catalog
+            .bodies
+            .values()
+            .filter(|b| b.parent_id.as_deref() == Some(cur_body.id.as_str()))
+            .cloned()
+            .collect();
+
+        for child in &children {
+            let Some(child_orb) = &child.orbit else {
+                continue;
+            };
+            let soi_r = body_soi_radius_m(child, &cur_body);
+            let (c_pos, c_vel) = body_orbit_state_at(child_orb, cur_body.mu_m3_s2, self.mission_time_s);
+            let rel_pos = self.vessel.pos - c_pos;
+            let rel_vel = self.vessel.vel - c_vel;
+            let dist = rel_pos.length();
+            if dist < soi_r * 0.995 && (rel_pos.dot(rel_vel) < 0.0 || dist < soi_r * 0.97) {
+                self.body_id = child.id.clone();
+                self.vessel.pos = rel_pos;
+                self.vessel.vel = rel_vel;
+                self.vessel.ang_vel = DVec3::ZERO;
+                self.debris.clear();
+                self.warp_index = 0; // Anti-SOI-overshoot invariant!
+                self.orbit = KeplerianElements::from_state(
+                    self.vessel.pos,
+                    self.vessel.vel,
+                    child.mu_m3_s2,
+                    child.radius_m,
+                );
+                self.orbit_points = self.orbit.sample_trajectory(192);
+                self.last_atmo =
+                    sample_atmosphere(child.atmosphere.as_ref(), self.vessel.pos.length() - child.radius_m);
+                self.clear_maneuver_node();
+                self.refresh_maneuver_prediction();
+                self.record_event(
+                    FlightEventKind::SoiTransition,
+                    format!(
+                        "Entered {} SOI! Pe {:.1} km",
+                        child.name,
+                        self.orbit.periapsis_alt_m / 1000.0
+                    ),
+                );
+                return true;
+            }
+        }
+
+        // 2. Check exit from current child body back to its parent body (e.g., Selene -> Terran)
+        if let Some(parent_id) = &cur_body.parent_id {
+            if let Some(parent) = self.catalog.body(parent_id).cloned() {
+                if let Some(cur_orb) = &cur_body.orbit {
+                    let soi_r = body_soi_radius_m(&cur_body, &parent);
+                    let dist = self.vessel.pos.length();
+                    if dist > soi_r * 1.005 && self.vessel.pos.dot(self.vessel.vel) > 0.0 {
+                        let (b_pos, b_vel) =
+                            body_orbit_state_at(cur_orb, parent.mu_m3_s2, self.mission_time_s);
+                        self.body_id = parent.id.clone();
+                        self.vessel.pos += b_pos;
+                        self.vessel.vel += b_vel;
+                        self.vessel.ang_vel = DVec3::ZERO;
+                        self.debris.clear();
+                        self.warp_index = 0;
+                        self.orbit = KeplerianElements::from_state(
+                            self.vessel.pos,
+                            self.vessel.vel,
+                            parent.mu_m3_s2,
+                            parent.radius_m,
+                        );
+                        self.orbit_points = self.orbit.sample_trajectory(192);
+                        self.last_atmo = sample_atmosphere(
+                            parent.atmosphere.as_ref(),
+                            self.vessel.pos.length() - parent.radius_m,
+                        );
+                        self.clear_maneuver_node();
+                        self.refresh_maneuver_prediction();
+                        self.record_event(
+                            FlightEventKind::SoiTransition,
+                            format!("Exited {} SOI -> returned to {}", cur_body.name, parent.name),
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
     }
 
     /// Borrow the bounded slice of recent flight events.
@@ -460,17 +888,43 @@ impl SimWorld {
             }
         }
 
-        // Refresh sampled orbital trajectory line cleanly
+        // Refresh sampled orbital trajectory line & Patched Conics prediction cleanly
         self.orbit_sample_accum_s += clamped_dt;
+        self.encounter_check_accum_s += clamped_dt;
         if self.orbit_points.is_empty() || self.orbit_sample_accum_s >= 0.05 {
             self.orbit_sample_accum_s = 0.0;
             self.orbit_points = self.orbit.sample_trajectory(192);
         }
+        if self.encounter_check_accum_s >= 0.20 {
+            self.encounter_check_accum_s = 0.0;
+            self.refresh_maneuver_prediction();
+        }
     }
 
     /// Analytical Keplerian on-rails warp (exact two-body propagation, zero numerical drift!).
-    pub fn step_on_rails(&mut self, dt: f64) {
+    /// Automatically clamps step & drops warp to 1× right before an SOI crossing or maneuver burn!
+    pub fn step_on_rails(&mut self, mut dt: f64) {
         let body = self.body().clone();
+
+        // Guard 1: Auto-drop warp smoothly 25s before a planned maneuver node burn
+        if let Some(node) = &self.maneuver_node {
+            let t_to_node = node.burn_time_s - self.mission_time_s;
+            let lead_s = 25.0;
+            if t_to_node > lead_s && dt > (t_to_node - lead_s) {
+                dt = (t_to_node - lead_s).max(0.0);
+                self.warp_index = 0;
+            }
+        }
+
+        // Guard 2: Auto-drop warp right before predicted child SOI entry so high warp NEVER overshoots Selene!
+        if let Some(enc) = &self.current_encounter {
+            let t_to_soi = enc.enter_time_s - self.mission_time_s;
+            if t_to_soi > 2.0 && dt > t_to_soi {
+                dt = t_to_soi + 1.0;
+                self.warp_index = 0;
+            }
+        }
+
         let (new_pos, new_vel) =
             KeplerianElements::propagate_two_body(self.vessel.pos, self.vessel.vel, body.mu_m3_s2, dt);
         self.vessel.pos = new_pos;
@@ -491,6 +945,11 @@ impl SimWorld {
         self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, body.mu_m3_s2, body.radius_m);
         self.update_mission_stats(&body, alt, self.vessel.vel.length(), 0.0);
         self.prune_explosions();
+
+        // Apply Patched Conics SOI entry/exit cleanly if crossed during warp
+        if self.check_and_apply_soi_transition() {
+            return;
+        }
 
         // Drop back to 1x physics if entering atmosphere!
         let atmo_max = body.atmosphere.as_ref().map(|a| a.max_altitude_m).unwrap_or(0.0);
@@ -520,7 +979,7 @@ impl SimWorld {
         // Update osculating elements before autopilot decision
         self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
 
-        // 1. Autopilot or SAS attitude/throttle computation
+        // 1. Autopilot, Maneuver Node Auto-Executor, or SAS attitude/throttle computation
         let next_stage_recovery_only = self.next_stage_is_recovery_only();
         let est_accel = if self.vessel.current_thrust_n > 1.0 {
             self.vessel.current_thrust_n / self.vessel.mass_props.total_mass_kg
@@ -528,7 +987,65 @@ impl SimWorld {
             self.estimate_active_stage_max_accel(atmo.pressure_ratio)
         };
 
-        let pilot_cmd_body = if self.autopilot.enabled {
+        // Compute current maneuver burn direction if a maneuver node is active
+        let maneuver_dir_world = self.maneuver_node.as_ref().and_then(|node| {
+            if node.body_id != self.body_id || node.total_dv_m_s() < 0.05 {
+                return None;
+            }
+            if let Some(pred) = &self.maneuver_prediction {
+                pred.burn_dir_inertial.try_normalize()
+            } else {
+                node.dv_vector_inertial(self.vessel.pos, self.vessel.vel)
+                    .try_normalize()
+            }
+        });
+
+        let pilot_cmd_body = if self.maneuver_auto_execute && self.maneuver_node.is_some() {
+            let node = self.maneuver_node.clone().unwrap();
+            let rem_dv = node.total_dv_m_s();
+            if rem_dv <= 0.6 {
+                self.vessel.throttle = 0.0;
+                self.maneuver_auto_execute = false;
+                self.clear_maneuver_node();
+                self.record_event(
+                    FlightEventKind::ManeuverComplete,
+                    "Maneuver burn complete!",
+                );
+                DVec3::ZERO
+            } else {
+                let burn_dir = maneuver_dir_world.unwrap_or_else(|| {
+                    node.dv_vector_inertial(self.vessel.pos, self.vessel.vel)
+                        .normalize_or(DVec3::Y)
+                });
+                let max_accel = est_accel.max(0.5);
+                let est_burn_s = node.estimate_burn_time_s(
+                    self.vessel.mass_props.total_mass_kg,
+                    max_accel * self.vessel.mass_props.total_mass_kg,
+                    self.vessel.current_isp_s.max(320.0),
+                );
+                let t_to_start = (node.burn_time_s - 0.5 * est_burn_s) - self.mission_time_s;
+                let nose_w = (self.vessel.rot * DVec3::Y).normalize();
+                let align_cos = nose_w.dot(burn_dir).clamp(-1.0, 1.0);
+
+                if t_to_start <= 0.0 {
+                    if (!self.vessel.has_active_burning_engines()
+                        || self.vessel.active_engines_depleted())
+                        && self.vessel.next_stage.is_some()
+                        && !next_stage_recovery_only
+                    {
+                        self.trigger_stage();
+                    }
+                    if align_cos > 0.96 {
+                        self.vessel.throttle = (rem_dv / 18.0).clamp(0.06, 1.0);
+                    } else {
+                        self.vessel.throttle = 0.0;
+                    }
+                } else {
+                    self.vessel.throttle = 0.0;
+                }
+                self.sas.track_direction(self.vessel.rot, self.vessel.ang_vel, burn_dir)
+            }
+        } else if self.autopilot.enabled {
             let atmo_max = body.atmosphere.as_ref().map(|a| a.max_altitude_m).unwrap_or(0.0);
             let ap_cmd = self.autopilot.update(
                 dt,
@@ -558,7 +1075,7 @@ impl SimWorld {
             }
             ap_cmd.torque_cmd_body
         } else {
-            self.sas.update(
+            self.sas.update_with_maneuver(
                 self.vessel.rot,
                 self.vessel.ang_vel,
                 self.vessel.pos,
@@ -566,6 +1083,7 @@ impl SimWorld {
                 v_surface,
                 alt,
                 self.manual_attitude_input,
+                maneuver_dir_world,
             )
         };
 
@@ -573,6 +1091,42 @@ impl SimWorld {
         let (thrust_world, gimbal_torque_body) =
             self.vessel
                 .step_propulsion(&self.catalog, atmo.pressure_ratio, pilot_cmd_body, dt);
+
+        // 2a. 6DOF RCS Linear Translation (H/N/I/J/K/L) on MonoPropellant
+        let (rcs_force_world, rcs_act) = self.vessel.step_rcs_translation(
+            self.manual_rcs_translation,
+            dt,
+            &self.catalog,
+        );
+        self.last_rcs_activity = rcs_act;
+
+        // Track remaining Δv on active maneuver node during burn!
+        let net_prop_force = thrust_world + rcs_force_world;
+        if net_prop_force.length_squared() > 1.0 {
+            if let Some(node) = &mut self.maneuver_node {
+                if node.body_id == self.body_id {
+                    let dv_applied_w = (net_prop_force / self.vessel.mass_props.total_mass_kg.max(10.0)) * dt;
+                    let (p_hat, n_hat, r_hat) =
+                        ManeuverNode::compute_burn_frame(self.vessel.pos, self.vessel.vel);
+                    let cur_vec = p_hat * node.dv_prograde_m_s
+                        + n_hat * node.dv_normal_m_s
+                        + r_hat * node.dv_radial_m_s;
+                    let rem_vec = cur_vec - dv_applied_w;
+                    let t_diff = (self.mission_time_s - node.burn_time_s).abs();
+                    if self.maneuver_auto_execute || t_diff < 120.0 {
+                        if rem_vec.dot(cur_vec) <= 0.0 {
+                            node.dv_prograde_m_s = 0.0;
+                            node.dv_normal_m_s = 0.0;
+                            node.dv_radial_m_s = 0.0;
+                        } else {
+                            node.dv_prograde_m_s = rem_vec.dot(p_hat);
+                            node.dv_normal_m_s = rem_vec.dot(n_hat);
+                            node.dv_radial_m_s = rem_vec.dot(r_hat);
+                        }
+                    }
+                }
+            }
+        }
 
         // 2b. Smooth parachute canopy inflation (drogue -> full canopy over ~2.5 s)
         let up_now = self.vessel.pos / r_mag;
@@ -898,8 +1452,8 @@ impl SimWorld {
             }
         }
 
-        // 5. RK4 Translational Integration (gravity + J2 + thrust + aero)
-        let non_grav_accel = (thrust_world + aero.force_world) / mass;
+        // 5. RK4 Translational Integration (gravity + J2 + thrust + 6DOF RCS + aero)
+        let non_grav_accel = (thrust_world + rcs_force_world + aero.force_world) / mass;
         let (new_pos, new_vel) = rk4_translate(
             self.vessel.pos,
             self.vessel.vel,
@@ -912,8 +1466,9 @@ impl SimWorld {
         self.vessel.pos = new_pos;
         self.vessel.vel = new_vel;
 
-        // 6. Rigid-body Attitude Integration (reaction wheels + TVG gimbal + aero torque + chute damping)
-        let rw_torque = pilot_cmd_body * self.vessel.mass_props.reaction_torque_nm;
+        // 6. Rigid-body Attitude Integration (reaction wheels + RCS attitude assist + TVG gimbal + aero + chute damping)
+        let rcs_att_nm = self.vessel.rcs_attitude_torque_nm(&self.catalog);
+        let rw_torque = pilot_cmd_body * (self.vessel.mass_props.reaction_torque_nm + rcs_att_nm);
         let chute_damp_torque = if self.vessel.mass_props.parachute_drag_area > 1.0 {
             // Aerodynamic canopy shroud damping prevents perpetual pendulum swinging under the chute
             -self.vessel.ang_vel * (self.vessel.mass_props.inertia_diag_body * 3.5)
@@ -1176,6 +1731,9 @@ impl SimWorld {
         let felt_gee = non_grav_accel.length() / crate::G0;
         self.update_mission_stats(&body, alt_end, speed_for_stats, felt_gee);
         self.prune_explosions();
+
+        // 9. Check Patched Conics SOI entry/exit (e.g., Terran <-> Selene)
+        self.check_and_apply_soi_transition();
     }
 
     fn update_mission_stats(&mut self, body: &BodyDef, alt_m: f64, speed_m_s: f64, gee: f64) {
@@ -1412,6 +1970,38 @@ impl SimWorld {
         let g_local = body.mu_m3_s2 / (r * r);
         let twr = self.vessel.current_thrust_n / (self.vessel.mass_props.total_mass_kg * g_local).max(1.0);
 
+        let (m_rem_dv, m_t_node, m_burn_s, m_pitch, m_hdg) = if let Some(node) = &self.maneuver_node {
+            if node.body_id == self.body_id && node.total_dv_m_s() > 0.1 {
+                let burn_dir = self
+                    .maneuver_prediction
+                    .as_ref()
+                    .and_then(|p| p.burn_dir_inertial.try_normalize())
+                    .unwrap_or_else(|| {
+                        node.dv_vector_inertial(self.vessel.pos, self.vessel.vel)
+                            .normalize_or(up)
+                    });
+                let (mp, mh) = dir_to_pitch_heading_deg(burn_dir, up, north, east);
+                let max_accel = self.estimate_active_stage_max_accel(0.0).max(0.5);
+                let max_f = max_accel * self.vessel.mass_props.total_mass_kg;
+                let bt = node.estimate_burn_time_s(
+                    self.vessel.mass_props.total_mass_kg,
+                    max_f,
+                    self.vessel.current_isp_s.max(320.0),
+                );
+                (
+                    Some(node.total_dv_m_s()),
+                    Some(node.burn_time_s - self.mission_time_s),
+                    Some(bt),
+                    Some(mp),
+                    Some(mh),
+                )
+            } else {
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
+        };
+
         FlightTelemetry {
             mission_time_s: self.mission_time_s,
             altitude_m: alt,
@@ -1442,11 +2032,21 @@ impl SimWorld {
             splashed: self.vessel.splashed,
             landing_legs_deployed: self.vessel.landing_legs_deployed,
             has_landing_legs: self.vessel.has_landing_legs(),
+            rcs_enabled: self.vessel.rcs_enabled,
+            rcs_activity: self.last_rcs_activity,
+            monoprop_kg: self.vessel.monoprop_remaining_kg(&self.catalog),
             aero_stress_ratio: self.last_aero_stress_ratio,
             debris_count: self.debris.len(),
             parachute_deploy_frac: self.vessel.max_parachute_deploy_frac(),
             ablator_remaining_kg: self.vessel.total_ablator_kg(),
             vessel_destroyed: self.vessel.destroyed,
+            body_id: body.id.clone(),
+            body_name: body.name.clone(),
+            maneuver_remaining_dv_m_s: m_rem_dv,
+            maneuver_time_to_node_s: m_t_node,
+            maneuver_burn_time_s: m_burn_s,
+            maneuver_pitch_deg: m_pitch,
+            maneuver_heading_deg: m_hdg,
         }
     }
 }

@@ -1286,3 +1286,108 @@ fn ocean_splashdown_sets_splashed_and_tracks_mission_stats() {
         "Clean splashdown must lose 0 parts"
     );
 }
+
+#[test]
+fn lunar_transfer_maneuver_and_selene_soi_transition_end_to_end() {
+    let catalog = GameCatalog::load_from_dir(data_dir()).unwrap();
+    let bp = catalog.vessels.get("orbital_starter").unwrap();
+    let mut world = SimWorld::new_on_launchpad(catalog.clone(), bp).unwrap();
+    let body = world.body().clone();
+
+    // Place upper-stage-capable spacecraft in clean 135 km equatorial LEO around Terran
+    let r = body.radius_m + 135_000.0;
+    let v_circ = (body.mu_m3_s2 / r).sqrt();
+    world.vessel.pos = DVec3::new(r, 0.0, 0.0);
+    world.vessel.vel = DVec3::new(0.0, 0.0, -v_circ);
+    world.vessel.landed = false;
+    world.orbit = sim_core::KeplerianElements::from_state(
+        world.vessel.pos,
+        world.vessel.vel,
+        body.mu_m3_s2,
+        body.radius_m,
+    );
+
+    // 1. Plan one-click Hohmann lunar transfer to Selene
+    let node = world
+        .plan_lunar_transfer("selene")
+        .expect("must find Selene transfer window from 135 km LEO");
+    let pred = world
+        .maneuver_prediction
+        .clone()
+        .expect("maneuver prediction must exist");
+    let enc = pred
+        .encounter
+        .expect("planned lunar transfer must intercept Selene SOI");
+    assert_eq!(enc.target_body_id, "selene");
+    assert!(
+        node.total_dv_m_s() > 750.0 && node.total_dv_m_s() < 980.0,
+        "Selene TLI dv should be ~810-900 m/s, got {:.1}",
+        node.total_dv_m_s()
+    );
+
+    // 2. Test F5/F9 Quicksave -> Quickload roundtrip preserving the planned maneuver node!
+    let snap = world.to_snapshot();
+    let toml_str = snap.to_toml_string().expect("serialize snapshot");
+    let restored = SimWorld::from_snapshot(
+        catalog.clone(),
+        sim_core::WorldSnapshot::from_toml_str(&toml_str).expect("parse snapshot"),
+    )
+    .expect("restore world");
+    assert!(restored.maneuver_node.is_some());
+    assert!((restored.vessel.pos - world.vessel.pos).length() < 1e-3);
+
+    // 3. Apply the impulsive TLI burn at node.burn_time_s and warp on rails until entering Selene SOI!
+    let mut world = restored;
+    let dt_to_burn = (node.burn_time_s - world.mission_time_s).max(0.0);
+    if dt_to_burn > 0.0 {
+        let (p, v) = sim_core::KeplerianElements::propagate_two_body(
+            world.vessel.pos,
+            world.vessel.vel,
+            body.mu_m3_s2,
+            dt_to_burn,
+        );
+        world.vessel.pos = p;
+        world.vessel.vel = v;
+        world.mission_time_s = node.burn_time_s;
+    }
+    world.vessel.vel += node.dv_vector_inertial(world.vessel.pos, world.vessel.vel);
+    world.clear_maneuver_node();
+    world.orbit = sim_core::KeplerianElements::from_state(
+        world.vessel.pos,
+        world.vessel.vel,
+        body.mu_m3_s2,
+        body.radius_m,
+    );
+    world.refresh_maneuver_prediction();
+    assert!(
+        world.current_encounter.is_some(),
+        "Post-TLI coasting trajectory must predict live Selene SOI encounter"
+    );
+
+    // On-rails warp at 1000x should automatically clamp and transition cleanly into Selene SOI!
+    world.warp_index = 6; // 1000x
+    let mut entered_selene = false;
+    for _ in 0..800 {
+        world.step_on_rails(60.0);
+        if world.body_id == "selene" {
+            entered_selene = true;
+            break;
+        }
+    }
+    assert!(
+        entered_selene,
+        "Spacecraft on TLI trajectory must cleanly transition into Selene SOI (still at '{}')",
+        world.body_id
+    );
+    assert_eq!(
+        world.warp_index, 0,
+        "Time warp must auto-drop to 1x upon SOI crossing (anti-overshoot invariant)"
+    );
+    assert!(
+        world
+            .drain_recent_events()
+            .iter()
+            .any(|e| e.kind == FlightEventKind::SoiTransition),
+        "SOI crossing must emit FlightEventKind::SoiTransition"
+    );
+}

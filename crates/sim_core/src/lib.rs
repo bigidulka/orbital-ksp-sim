@@ -15,7 +15,9 @@ pub mod aero;
 pub mod atmosphere;
 pub mod autopilot;
 pub mod craft;
+pub mod maneuver;
 pub mod orbit;
+pub mod persistence;
 pub mod staging;
 pub mod world;
 
@@ -27,7 +29,12 @@ pub use aero::{AeroForces, AeroState};
 pub use atmosphere::{sample_atmosphere, AtmoSample};
 pub use autopilot::{AscentPhase, AutopilotMode, ControlCommand, GravityTurnAutopilot, SasMode, SasPid};
 pub use craft::{DebrisBody, MassProperties, RuntimePart, Vessel};
+pub use maneuver::{
+    body_soi_radius_m, create_lunar_transfer_node, predict_maneuver, predict_soi_encounter,
+    ManeuverNode, ManeuverPrediction, SoiEncounter,
+};
 pub use orbit::{KeplerianElements, OrbitPoint};
+pub use persistence::WorldSnapshot;
 pub use staging::{analyze_staging, StageDeltaV, VesselDeltaVSummary};
 pub use world::{
     terrain_height_at, ExplosionRecord, FlightEvent, FlightEventKind, FlightTelemetry,

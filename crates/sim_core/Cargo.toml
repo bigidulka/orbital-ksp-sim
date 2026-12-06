@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 sim_data = { path = "../sim_data" }
 glam.workspace = true
+serde.workspace = true
+toml.workspace = true

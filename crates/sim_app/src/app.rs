@@ -104,11 +104,13 @@ pub struct OrbitalSimApp {
     show_ascent_helper: bool,
     ascent_helper_user_toggled: bool,
     show_telemetry_card: bool,
+    show_maneuver_planner: bool,
     target_orbit_alt_m: f64,
     last_event_seq: u64,
     mission_summary_open: bool,
     mission_summary_dismissed: bool,
     was_airborne: bool,
+    quicksave_path: PathBuf,
 
     // Real-time procedural DSP audio engine & edge-detection trackers
     audio: AudioEngine,
@@ -169,11 +171,13 @@ impl OrbitalSimApp {
             show_ascent_helper: true,
             ascent_helper_user_toggled: false,
             show_telemetry_card: false,
+            show_maneuver_planner: false,
             target_orbit_alt_m: 135_000.0,
             last_event_seq: 0,
             mission_summary_open: false,
             mission_summary_dismissed: false,
             was_airborne: false,
+            quicksave_path: sim_core::WorldSnapshot::quicksave_path(&data_dir),
             audio,
             audio_volume: 0.65,
             audio_muted: false,
@@ -259,8 +263,11 @@ impl OrbitalSimApp {
                 self.flight_cam.pitch = 0.42;
                 self.flight_cam.distance = 13.5;
                 self.scene = if startup == StartupScene::Map {
+                    let _ = world.plan_lunar_transfer("selene");
+                    self.map_cam.distance = (body_r as f32 / 1000.0) * 32.0;
                     self.show_ascent_helper = false;
                     self.ascent_helper_user_toggled = true;
+                    self.show_maneuver_planner = true;
                     AppScene::Map
                 } else {
                     AppScene::Flight
@@ -530,11 +537,13 @@ impl OrbitalSimApp {
             (world.aero_state.dynamic_pressure_pa / 32_000.0).clamp(0.0, 1.0) as f32;
         let heat_norm =
             ((world.aero_state.heat_flux_w_m2 - 12_000.0) / 180_000.0).clamp(0.0, 1.0) as f32;
-        let rcs_active = if world.manual_attitude_input.length_squared() > 0.01
-            && atmo_density_norm < 0.08
+        let rcs_active = if world.last_rcs_activity > 0.02 {
+            world.last_rcs_activity as f32
+        } else if world.manual_attitude_input.length_squared() > 0.01
+            && (world.vessel.rcs_enabled || atmo_density_norm < 0.08)
             && !world.vessel.landed
         {
-            0.65
+            0.55
         } else {
             0.0
         };
@@ -661,6 +670,51 @@ impl OrbitalSimApp {
             self.audio.trigger(SoundEvent::UiClick);
         }
 
+        // F5 Quicksave / F9 Quickload
+        let (f5_pressed, f9_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::F9),
+            )
+        });
+        if f5_pressed {
+            if let Some(world) = &mut self.world {
+                match world.quicksave_to_path(&self.quicksave_path) {
+                    Ok(()) => {
+                        world.record_event(
+                            FlightEventKind::Stage,
+                            format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s),
+                        );
+                        self.toast_message = "Quicksaved [F5]".into();
+                        self.audio.trigger(SoundEvent::UiClick);
+                    }
+                    Err(e) => {
+                        self.toast_message = format!("Quicksave failed: {e}");
+                        self.audio.trigger(SoundEvent::WarningBeep);
+                    }
+                }
+            }
+        }
+        if f9_pressed {
+            match SimWorld::quickload_from_path(self.catalog.clone(), &self.quicksave_path) {
+                Ok(restored) => {
+                    let body_r = restored.body().radius_m;
+                    self.map_cam = OrbitCamera::map_default(body_r);
+                    self.last_event_seq = restored.event_seq;
+                    self.was_airborne = !restored.vessel.landed;
+                    self.mission_summary_open = false;
+                    self.mission_summary_dismissed = false;
+                    self.world = Some(restored);
+                    self.toast_message = "Quickloaded [F9]".into();
+                    self.audio.trigger(SoundEvent::UiClick);
+                }
+                Err(e) => {
+                    self.toast_message = format!("Quickload failed: {e}");
+                    self.audio.trigger(SoundEvent::WarningBeep);
+                }
+            }
+        }
+
         if ctx.input(|i| i.key_pressed(egui::Key::M)) {
             self.scene = match self.scene {
                 AppScene::Flight => AppScene::Map,
@@ -753,6 +807,34 @@ impl OrbitalSimApp {
                     world.sas.set_mode(SasMode::Normal, nose_w);
                     ui_clicked = true;
                 }
+                if i.key_pressed(egui::Key::Num6) && world.maneuver_node.is_some() {
+                    world.sas.set_mode(SasMode::Maneuver, nose_w);
+                    ui_clicked = true;
+                }
+
+                // 6DOF RCS Linear Translation (H/N forward-aft, J/L left-right, I/K up-down) when RCS is armed!
+                let mut rcs_cmd = DVec3::ZERO;
+                if world.vessel.rcs_enabled {
+                    if i.key_down(egui::Key::H) {
+                        rcs_cmd.y += 1.0;
+                    }
+                    if i.key_down(egui::Key::N) {
+                        rcs_cmd.y -= 1.0;
+                    }
+                    if i.key_down(egui::Key::J) {
+                        rcs_cmd.x -= 1.0;
+                    }
+                    if i.key_down(egui::Key::L) {
+                        rcs_cmd.x += 1.0;
+                    }
+                    if i.key_down(egui::Key::I) {
+                        rcs_cmd.z += 1.0;
+                    }
+                    if i.key_down(egui::Key::K) {
+                        rcs_cmd.z -= 1.0;
+                    }
+                }
+                world.manual_rcs_translation = rcs_cmd;
 
                 if i.key_pressed(egui::Key::G) {
                     world.autopilot.enabled = !world.autopilot.enabled;
@@ -763,7 +845,11 @@ impl OrbitalSimApp {
                     ui_clicked = true;
                 }
 
-                if i.key_pressed(egui::Key::L) {
+                if i.key_pressed(egui::Key::U) {
+                    world.toggle_rcs();
+                    ui_clicked = true;
+                }
+                if i.key_pressed(egui::Key::L) && !world.vessel.rcs_enabled {
                     world.toggle_landing_legs();
                     ui_clicked = true;
                 }
@@ -1704,6 +1790,30 @@ impl OrbitalSimApp {
                             {
                                 toggle_map = true;
                             }
+                            if draw_toolbar_icon(
+                                ui,
+                                "MNV",
+                                self.show_maneuver_planner || world.maneuver_node.is_some(),
+                                Color32::from_rgb(122, 162, 255),
+                                "Maneuver Node & Selene Transfer Planner",
+                            )
+                            .clicked()
+                            {
+                                self.show_maneuver_planner = !self.show_maneuver_planner;
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "RCS",
+                                telem.rcs_enabled,
+                                KSP_CYAN,
+                                "Toggle 6DOF RCS Thrusters [U] (H/N/I/J/K/L translation)",
+                            )
+                            .clicked()
+                            {
+                                world.toggle_rcs();
+                                ui_clicked = true;
+                            }
                             if telem.has_landing_legs {
                                 if draw_toolbar_icon(
                                     ui,
@@ -1723,6 +1833,23 @@ impl OrbitalSimApp {
                                 }
                             }
                             ui.separator();
+                            if draw_toolbar_icon(
+                                ui,
+                                "F5",
+                                false,
+                                KSP_GREEN,
+                                "Quicksave Flight State [F5]",
+                            )
+                            .clicked()
+                            {
+                                if world.quicksave_to_path(&self.quicksave_path).is_ok() {
+                                    world.record_event(
+                                        FlightEventKind::Stage,
+                                        format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s),
+                                    );
+                                    ui_clicked = true;
+                                }
+                            }
                             if draw_toolbar_icon(
                                 ui,
                                 "PAD",
@@ -1873,6 +2000,182 @@ impl OrbitalSimApp {
                 });
         }
 
+        // 6b. Maneuver Node & Selene Transfer Planner Card (toggled via MNVR button or auto-visible in Map with a node)
+        if self.show_maneuver_planner || (self.scene == AppScene::Map && world.maneuver_node.is_some()) {
+            egui::Area::new(egui::Id::new("ksp_maneuver_planner_card"))
+                .anchor(
+                    Align2::RIGHT_TOP,
+                    Vec2::new(-(toolbar_w + 16.0), right_drawer_bottom),
+                )
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .stroke(Stroke::new(1.2_f32, Color32::from_rgb(106, 152, 255)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(268.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(
+                                    egui::RichText::new(format!("MANEUVER · {}", telem.body_name))
+                                        .color(Color32::from_rgb(122, 168, 255)),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        self.show_maneuver_planner = false;
+                                        ui_clicked = true;
+                                    }
+                                });
+                            });
+                            ui.separator();
+
+                            if world.maneuver_node.is_none() {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Plan Selene Transfer").clicked() {
+                                        let _ = world.plan_lunar_transfer("selene");
+                                        ui_clicked = true;
+                                    }
+                                    if ui.button("+ Node at Ap").clicked() {
+                                        let t_ap = if world.orbit.time_to_apoapsis_s.is_finite()
+                                            && world.orbit.time_to_apoapsis_s > 10.0
+                                        {
+                                            world.mission_time_s + world.orbit.time_to_apoapsis_s
+                                        } else {
+                                            world.mission_time_s + 120.0
+                                        };
+                                        world.set_maneuver_node(t_ap, 100.0, 0.0, 0.0);
+                                        ui_clicked = true;
+                                    }
+                                    if ui.button("+ Node +60s").clicked() {
+                                        world.set_maneuver_node(world.mission_time_s + 60.0, 50.0, 0.0, 0.0);
+                                        ui_clicked = true;
+                                    }
+                                });
+                            }
+
+                            if let Some(node) = world.maneuver_node.clone() {
+                                let t_rem = node.burn_time_s - world.mission_time_s;
+                                let tot_dv = node.total_dv_m_s();
+                                ui.monospace(
+                                    egui::RichText::new(format!(
+                                        "Δv: {:6.1} m/s   T{:+.0}s",
+                                        tot_dv, -t_rem
+                                    ))
+                                    .strong()
+                                    .size(11.0)
+                                    .color(KSP_CYAN),
+                                );
+                                if let Some(pred) = &world.maneuver_prediction {
+                                    if let Some(enc) = &pred.encounter {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "★ {} ENCOUNTER! Pe {:.1} km",
+                                                enc.target_body_name,
+                                                enc.periapsis_alt_m / 1000.0
+                                            ))
+                                            .monospace()
+                                            .strong()
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(230, 130, 255)),
+                                        );
+                                    } else if let Some((ref cid, dist_m, _)) = pred.closest_moon_dist_m {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Closest {cid}: {:.0} km",
+                                                dist_m / 1000.0
+                                            ))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    let ap_km = pred.post_orbit.apoapsis_alt_m / 1000.0;
+                                    let pe_km = pred.post_orbit.periapsis_alt_m / 1000.0;
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Post: Ap {:.0} km / Pe {:.0} km",
+                                            ap_km, pe_km
+                                        ))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(KSP_ORANGE_BRIGHT),
+                                    );
+                                }
+
+                                // 6-Axis KSP Maneuver Tuning Buttons
+                                ui.add_space(3.0);
+                                let mut dt_d = 0.0_f64;
+                                let mut dp = 0.0_f64;
+                                let mut dn = 0.0_f64;
+                                let mut dr = 0.0_f64;
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("PRO").monospace().size(9.5).color(KSP_GREEN));
+                                    if ui.small_button("-50").clicked() { dp -= 50.0; }
+                                    if ui.small_button("-5").clicked() { dp -= 5.0; }
+                                    if ui.small_button("+5").clicked() { dp += 5.0; }
+                                    if ui.small_button("+50").clicked() { dp += 50.0; }
+                                    ui.label(egui::RichText::new(format!("{:+.0}", node.dv_prograde_m_s)).monospace().size(9.5));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("NRM").monospace().size(9.5).color(Color32::from_rgb(210, 120, 255)));
+                                    if ui.small_button("-25").clicked() { dn -= 25.0; }
+                                    if ui.small_button("-5").clicked() { dn -= 5.0; }
+                                    if ui.small_button("+5").clicked() { dn += 5.0; }
+                                    if ui.small_button("+25").clicked() { dn += 25.0; }
+                                    ui.label(egui::RichText::new(format!("{:+.0}", node.dv_normal_m_s)).monospace().size(9.5));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("RAD").monospace().size(9.5).color(KSP_CYAN));
+                                    if ui.small_button("-25").clicked() { dr -= 25.0; }
+                                    if ui.small_button("-5").clicked() { dr -= 5.0; }
+                                    if ui.small_button("+5").clicked() { dr += 5.0; }
+                                    if ui.small_button("+25").clicked() { dr += 25.0; }
+                                    ui.label(egui::RichText::new(format!("{:+.0}", node.dv_radial_m_s)).monospace().size(9.5));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("TIME").monospace().size(9.5).color(KSP_AMBER));
+                                    if ui.small_button("-30s").clicked() { dt_d -= 30.0; }
+                                    if ui.small_button("-5s").clicked() { dt_d -= 5.0; }
+                                    if ui.small_button("+5s").clicked() { dt_d += 5.0; }
+                                    if ui.small_button("+30s").clicked() { dt_d += 30.0; }
+                                });
+                                if dt_d != 0.0 || dp != 0.0 || dn != 0.0 || dr != 0.0 {
+                                    world.adjust_maneuver_node(dt_d, dp, dn, dr);
+                                    ui_clicked = true;
+                                }
+
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    let exec_on = world.maneuver_auto_execute;
+                                    let exec_btn = egui::Button::new(
+                                        egui::RichText::new(if exec_on { "ABORT BURN" } else { "Auto-Burn" })
+                                            .strong()
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(14, 20, 26)),
+                                    )
+                                    .fill(if exec_on { KSP_RED } else { KSP_GREEN });
+                                    if ui.add(exec_btn).clicked() {
+                                        world.maneuver_auto_execute = !exec_on;
+                                        if world.maneuver_auto_execute {
+                                            world.autopilot.enabled = false;
+                                        }
+                                        ui_clicked = true;
+                                    }
+                                    if ui.small_button("Track SAS").clicked() {
+                                        let nose = (world.vessel.rot * DVec3::Y).normalize();
+                                        world.sas.set_mode(SasMode::Maneuver, nose);
+                                        ui_clicked = true;
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        world.clear_maneuver_node();
+                                        ui_clicked = true;
+                                    }
+                                });
+                            }
+                        });
+                });
+        }
+
         // 7. Bottom-Center: Compact Navball + Vertical Throttle + Sleek SAS Pills + Auto-Orbit [G]
         let (nav_target_pitch, nav_target_heading) = if guidance.phase_label == "STABLE ORBIT ✓" {
             (None, 90.0)
@@ -1908,7 +2211,7 @@ impl OrbitalSimApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
-                        ui.set_max_size(Vec2::new(348.0, 174.0));
+                        ui.set_max_size(Vec2::new(352.0, 194.0));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
@@ -1956,6 +2259,22 @@ impl OrbitalSimApp {
                                         .size(10.5)
                                         .color(KSP_GREEN),
                                 );
+                                // Show compact Maneuver Δv & T-minus readout right above Navball when a node is active!
+                                if let (Some(rem_dv), Some(t_node)) = (
+                                    telem.maneuver_remaining_dv_m_s,
+                                    telem.maneuver_time_to_node_s,
+                                ) {
+                                    let bt = telem.maneuver_burn_time_s.unwrap_or(0.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "MNVR {rem_dv:5.0}m/s · T{:+.0}s ({bt:.0}s)",
+                                            -t_node
+                                        ))
+                                        .monospace()
+                                        .size(9.2)
+                                        .color(Color32::from_rgb(130, 174, 255)),
+                                    );
+                                }
                                 draw_navball_with_guidance(
                                     ui,
                                     &telem,
@@ -1978,7 +2297,14 @@ impl OrbitalSimApp {
                                 let modes = [
                                     [(SasMode::Off, "OFF"), (SasMode::Hold, "HOLD")],
                                     [(SasMode::Prograde, "PRO"), (SasMode::Retrograde, "RETRO")],
-                                    [(SasMode::RadialOut, "RAD"), (SasMode::Normal, "NRM")],
+                                    [
+                                        (SasMode::RadialOut, "RAD"),
+                                        if world.maneuver_node.is_some() {
+                                            (SasMode::Maneuver, "NODE")
+                                        } else {
+                                            (SasMode::Normal, "NRM")
+                                        },
+                                    ],
                                 ];
                                 for row in modes {
                                     ui.horizontal(|ui| {
@@ -2154,7 +2480,10 @@ impl OrbitalSimApp {
                                     FlightEventKind::Touchdown
                                     | FlightEventKind::Splashdown
                                     | FlightEventKind::ParachuteDeployed => KSP_GREEN,
-                                    FlightEventKind::LandingGear | FlightEventKind::Liftoff => KSP_CYAN,
+                                    FlightEventKind::LandingGear
+                                    | FlightEventKind::Liftoff
+                                    | FlightEventKind::SoiTransition
+                                    | FlightEventKind::ManeuverComplete => KSP_CYAN,
                                     FlightEventKind::Stage => TEXT_MUTED,
                                 };
                                 let t_s = ev.time_s.max(0.0) as u64;

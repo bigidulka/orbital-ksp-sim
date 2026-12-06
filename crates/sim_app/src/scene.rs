@@ -633,6 +633,25 @@ pub fn build_flight_scene(
         }
     }
 
+    // 2d. 6DOF RCS Cold-Gas Plume Jets (crisp white-cyan micro-puffs when firing H/N/I/J/K/L!)
+    if world.last_rcs_activity > 0.05 && world.manual_rcs_translation.length_squared() > 1e-4 {
+        let cmd = world.manual_rcs_translation.as_vec3();
+        let top_y = (world.vessel.mass_props.top_extent_m as f32) * 0.65;
+        let rcs_col = [0.78, 0.92, 1.0, 0.85];
+        let rcs_tip = [0.45, 0.72, 1.0, 0.15];
+        // Emit directional cold-gas thruster cones opposite the commanded translation vector
+        let jet_dir_body = (-cmd).normalize_or(Vec3::NEG_Y);
+        for &ang in &[0.0_f32, FRAC_PI_2, std::f32::consts::PI, 3.0 * FRAC_PI_2] {
+            let port_body = Vec3::new(ang.cos() * 0.62, top_y, ang.sin() * 0.62);
+            let port_w = vessel_mat.transform_point3(port_body);
+            let jet_w = (vessel_rot_local * jet_dir_body).normalize_or(Vec3::Y);
+            let q = glam::Quat::from_rotation_arc(Vec3::NEG_Y, jet_w);
+            let len = 1.15 + 0.25 * (anim_time_s * 50.0 + ang).sin();
+            let jet_mat = Mat4::from_translation(port_w + jet_w * (len * 0.5)) * Mat4::from_quat(q);
+            push_open_frustum(&mut geo.additive_vertices, jet_mat, 0.04, 0.24, len, 6, rcs_col, rcs_tip);
+        }
+    }
+
     // 3. Reentry / Hypersonic Plasma Bow Shock wrapping the leading face along airflow vector v_air_hat
     if world.aero_state.heat_flux_w_m2 > 35_000.0 {
         append_reentry_plasma(
@@ -701,6 +720,62 @@ pub fn build_map_scene(
 
     // Exact analytical Keplerian trajectory line
     append_orbit_curve(&mut geo.line_vertices, &world.orbit_points, KM, [0.22, 0.82, 1.0, 1.0]);
+
+    // Live Patched Conics SOI encounter hyperbola on current coasting orbit (magenta-gold!)
+    if let Some(enc) = &world.current_encounter {
+        append_orbit_curve(
+            &mut geo.line_vertices,
+            &enc.parent_frame_points,
+            KM,
+            [1.0, 0.52, 0.92, 0.95],
+        );
+    }
+
+    // Planned Maneuver Node: orange dashed post-maneuver trajectory + bright node diamond + lunar flyby hyperbola!
+    if let Some(pred) = &world.maneuver_prediction {
+        // Dashed orange post-maneuver orbit
+        for (idx, w) in pred.post_points.windows(2).enumerate() {
+            if idx % 2 == 0 {
+                let a = (w[0].pos_m / KM).as_vec3();
+                let b = (w[1].pos_m / KM).as_vec3();
+                push_line(&mut geo.line_vertices, a, b, [1.0, 0.66, 0.18, 0.95]);
+            }
+        }
+        // Glowing blue-violet Maneuver Node marker on orbit
+        let node_km = (pred.node_pos_m / KM).as_vec3();
+        let node_r = (camera.distance * 0.015).clamp(16.0, 260.0);
+        push_uv_sphere(&mut geo.solid_vertices, node_km, node_r, 10, 6, [0.42, 0.62, 1.0, 0.98]);
+
+        // Predicted Selene SOI Encounter Hyperbola (vivid purple-gold curve right beside Selene!)
+        if let Some(enc) = &pred.encounter {
+            append_orbit_curve(
+                &mut geo.line_vertices,
+                &enc.parent_frame_points,
+                KM,
+                [0.86, 0.42, 1.0, 1.0],
+            );
+            if let Some(pe) = enc.child_orbit.periapsis_pos() {
+                if let Some(target_b) = world.catalog.body(&enc.target_body_id) {
+                    if let Some(orb) = &target_b.orbit {
+                        let (m_pos, _) = sim_core::orbit::body_orbit_state_at(
+                            orb,
+                            body.mu_m3_s2,
+                            enc.enter_time_s,
+                        );
+                        let pe_km = ((m_pos + pe) / KM).as_vec3();
+                        push_uv_sphere(
+                            &mut geo.solid_vertices,
+                            pe_km,
+                            node_r * 0.85,
+                            8,
+                            6,
+                            [0.95, 0.48, 1.0, 0.98],
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     // Vessel marker (bright lime sphere)
     let v_pos_km = (world.vessel.pos / KM).as_vec3();

@@ -134,6 +134,25 @@ pub fn draw_navball_with_guidance(
         painter.line_segment([pos + Vec2::new(-4.5, 4.5), pos + Vec2::new(4.5, -4.5)], Stroke::new(1.4_f32, col));
     }
 
+    // Blue-violet KSP Maneuver Node burn-direction target marker!
+    if let (Some(m_pitch), Some(m_hdg)) = (telem.maneuver_pitch_deg, telem.maneuver_heading_deg) {
+        let m_dh = wrap_deg(m_hdg - telem.heading_deg) as f32;
+        let m_dp = (m_pitch - telem.pitch_deg) as f32;
+        let mx = (m_dh / 90.0) * radius;
+        let my = -(m_dp / 90.0) * radius;
+        if (mx * mx + my * my).sqrt() < radius * 0.93 {
+            let pos = rotate_local(center, mx, my, sr, cr);
+            let m_col = Color32::from_rgb(106, 152, 255);
+            painter.circle_stroke(pos, 7.2, Stroke::new(2.0_f32, m_col));
+            painter.circle_filled(pos, 2.2, m_col);
+            for ang_deg in [0.0_f32, 120.0, 240.0] {
+                let a = ang_deg.to_radians();
+                let d = Vec2::new(a.cos(), a.sin());
+                painter.line_segment([pos + d * 7.2, pos + d * 11.5], Stroke::new(1.7_f32, m_col));
+            }
+        }
+    }
+
     // Fixed center aircraft/rocket level indicator (-v-)
     let reticle_col = Color32::from_rgb(255, 178, 42);
     painter.line_segment([center + Vec2::new(-16.0, 0.0), center + Vec2::new(-5.0, 0.0)], Stroke::new(2.2_f32, reticle_col));

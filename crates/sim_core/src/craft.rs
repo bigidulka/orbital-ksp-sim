@@ -1,5 +1,6 @@
 use crate::G0;
 use glam::{DMat3, DQuat, DVec3};
+use serde::{Deserialize, Serialize};
 use sim_data::{
     AttachMode, GameCatalog, PartCategory, PartDef, PartInstance, PartModule, ShapeKind,
     VesselBlueprint,
@@ -7,8 +8,30 @@ use sim_data::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 
+/// Nominal hydrazine / cold-gas RCS specific impulse (seconds).
+pub const RCS_ISP_S: f64 = 240.0;
+/// Base linear RCS thrust per command pod / RCS thruster block (Newtons).
+pub const RCS_BASE_THRUST_N: f64 = 1_200.0;
+/// Bonus attitude control torque (N·m) provided when RCS is active with monopropellant.
+pub const RCS_ATTITUDE_TORQUE_NM: f64 = 2_500.0;
+/// Default monopropellant density fallback (kg/m^3) if catalog lookup is unavailable.
+const DEFAULT_MONOPROP_DENSITY_KG_M3: f64 = 1004.0;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one_u8() -> u8 {
+    1
+}
+
+fn default_ambient_temp_k() -> f64 {
+    288.15
+}
+
 /// Dynamic composite mass properties in vessel local frame (+Y = nose).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MassProperties {
     pub total_mass_kg: f64,
     pub dry_mass_kg: f64,
@@ -59,33 +82,46 @@ impl Default for MassProperties {
 }
 
 /// Live runtime state of a single part (or radial symmetry group) on an active vessel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimePart {
     pub uid: u64,
     pub part_id: String,
+    #[serde(default)]
     pub parent_uid: Option<u64>,
     pub attach_mode: AttachMode,
     /// Cumulative position in vessel-local frame (+Y = nose).
     pub vessel_pos: DVec3,
+    #[serde(default = "default_one_u8")]
     pub symmetry_count: u8,
+    #[serde(default)]
     pub stage_index: u32,
     /// Resource volumes (m^3) currently stored across this part's symmetry group.
+    #[serde(default)]
     pub resources_m3: BTreeMap<String, f64>,
+    #[serde(default)]
     pub capacities_m3: BTreeMap<String, f64>,
+    #[serde(default)]
     pub engine_active: bool,
+    #[serde(default)]
     pub engine_flameout: bool,
+    #[serde(default)]
     pub decoupler_fired: bool,
+    #[serde(default)]
     pub parachute_deployed: bool,
     /// Smooth canopy inflation fraction `[0.0..=1.0]` (0.15 drogue -> 1.0 full main canopy).
+    #[serde(default)]
     pub parachute_deploy_frac: f64,
+    #[serde(default = "default_ambient_temp_k")]
     pub temperature_k: f64,
+    #[serde(default)]
     pub ablator_kg: f64,
     /// Current engine throttle output [0..1] (smoothly spooled; used for thrust & plume rendering).
+    #[serde(default)]
     pub current_throttle: f64,
 }
 
 /// Active multi-stage spacecraft with rigid-body kinematics, real propellant flow, and staging.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vessel {
     pub name: String,
     pub parts: Vec<RuntimePart>,
@@ -98,26 +134,41 @@ pub struct Vessel {
     /// Angular velocity in body frame (rad/s).
     pub ang_vel: DVec3,
     /// Next stage index to activate when Space is pressed (counts down from max_stage -> 0).
+    #[serde(default)]
     pub next_stage: Option<u32>,
+    #[serde(default)]
     pub throttle: f64,
+    #[serde(default)]
     pub landed: bool,
     /// True when the vessel has safely splashed down (or come to rest) on an ocean surface.
+    #[serde(default)]
     pub splashed: bool,
     /// Deployable landing-leg extension state (`L` key). True = extended for touchdown (+drag, softer/higher safe touchdown speed).
+    #[serde(default)]
     pub landing_legs_deployed: bool,
+    /// Reaction Control System (6DOF linear translation + attitude assist) armed state.
+    #[serde(default)]
+    pub rcs_enabled: bool,
     /// True when the vessel has been completely destroyed (root pod or all parts lost).
+    #[serde(default)]
     pub destroyed: bool,
+    #[serde(default)]
     pub mass_props: MassProperties,
+    #[serde(default = "default_true")]
     mass_dirty: bool,
     /// Last computed net thrust magnitude (N) and active specific impulse (s).
+    #[serde(default)]
     pub current_thrust_n: f64,
+    #[serde(default)]
     pub current_isp_s: f64,
+    #[serde(default)]
     pub current_mdot_kg_s: f64,
+    #[serde(default)]
     pub total_dv_expended_m_s: f64,
 }
 
 /// Detached spent booster / debris body simulated independently after staging.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebrisBody {
     pub id: u64,
     pub name: String,
@@ -128,6 +179,7 @@ pub struct DebrisBody {
     pub ang_vel: DVec3,
     pub mass_kg: f64,
     pub drag_area: f64,
+    #[serde(default)]
     pub age_s: f64,
 }
 
@@ -210,6 +262,7 @@ impl Vessel {
             landed: true,
             splashed: false,
             landing_legs_deployed: has_legs,
+            rcs_enabled: false,
             destroyed: false,
             mass_props: MassProperties::default(),
             mass_dirty: true,
@@ -1195,6 +1248,160 @@ impl Vessel {
         avail_frac
     }
 
+    /// True if any intact part on the vessel still holds usable monopropellant.
+    pub fn has_monoprop(&self) -> bool {
+        self.parts.iter().any(|p| {
+            p.resources_m3
+                .get("monoprop")
+                .copied()
+                .unwrap_or(0.0)
+                > 1e-9
+        })
+    }
+
+    /// Total remaining monopropellant mass (kg) across all intact parts on the vessel.
+    pub fn monoprop_remaining_kg(&self, catalog: &GameCatalog) -> f64 {
+        let density = catalog
+            .resource("monoprop")
+            .map(|r| r.density_kg_per_m3)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(DEFAULT_MONOPROP_DENSITY_KG_M3);
+        let total_vol: f64 = self
+            .parts
+            .iter()
+            .map(|p| p.resources_m3.get("monoprop").copied().unwrap_or(0.0).max(0.0))
+            .sum();
+        total_vol * density
+    }
+
+    /// Bonus attitude control torque (N·m) contributed by the RCS thrusters when armed with monopropellant.
+    pub fn rcs_attitude_torque_nm(&self, catalog: &GameCatalog) -> f64 {
+        if !self.rcs_enabled || self.destroyed || self.monoprop_remaining_kg(catalog) <= 1e-6 {
+            return 0.0;
+        }
+        let block_count = self.rcs_thruster_block_count(catalog);
+        if block_count == 0 {
+            return 0.0;
+        }
+        RCS_ATTITUDE_TORQUE_NM * (block_count as f64).min(4.0)
+    }
+
+    /// Count command pods and dedicated RCS thruster/monoprop blocks contributing linear RCS authority.
+    fn rcs_thruster_block_count(&self, catalog: &GameCatalog) -> usize {
+        let mut count = 0usize;
+        for p in &self.parts {
+            let sym = p.symmetry_count.max(1) as usize;
+            let is_block = if let Some(def) = catalog.part(&p.part_id) {
+                def.has_command()
+                    || p.part_id.contains("rcs")
+                    || p.capacities_m3.get("monoprop").copied().unwrap_or(0.0) > 1e-6
+            } else {
+                p.part_id.contains("rcs")
+                    || p.capacities_m3.get("monoprop").copied().unwrap_or(0.0) > 1e-6
+            };
+            if is_block {
+                count += sym;
+            }
+        }
+        count
+    }
+
+    /// Execute one physics step of 6DOF RCS linear translation (`H/N/I/J/K/L`).
+    ///
+    /// `cmd_body` is the pilot linear translation command in vessel body axes:
+    /// - `+Y` = forward (`H`), `-Y` = aft (`N`)
+    /// - `+X` = right (`L`), `-X` = left (`J`)
+    /// - `+Z` = up (`I`), `-Z` = down (`K`)
+    ///
+    /// Each component is clamped to `[-1, 1]` and the command norm is capped at `1.0`.
+    /// Consumes `monoprop` from any intact part carrying it at `Isp = 240 s` and returns
+    /// `(rcs_force_world, rcs_activity_norm)`. Marks mass properties dirty whenever propellant is burned.
+    pub fn step_rcs_translation(
+        &mut self,
+        cmd_body: DVec3,
+        dt: f64,
+        catalog: &GameCatalog,
+    ) -> (DVec3, f64) {
+        if !self.rcs_enabled
+            || self.landed
+            || self.destroyed
+            || dt <= 0.0
+            || !cmd_body.is_finite()
+            || cmd_body.length_squared() <= 1e-4
+        {
+            return (DVec3::ZERO, 0.0);
+        }
+
+        let clamped_cmd = cmd_body.clamp(DVec3::splat(-1.0), DVec3::splat(1.0));
+        let cmd_len = clamped_cmd.length();
+        if cmd_len <= 1e-2 {
+            return (DVec3::ZERO, 0.0);
+        }
+        let throttle_cmd = if cmd_len > 1.0 {
+            clamped_cmd / cmd_len
+        } else {
+            clamped_cmd
+        };
+        let cmd_norm = throttle_cmd.length();
+
+        let density = catalog
+            .resource("monoprop")
+            .map(|r| r.density_kg_per_m3)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(DEFAULT_MONOPROP_DENSITY_KG_M3);
+
+        let avail_vol: f64 = self
+            .parts
+            .iter()
+            .map(|p| p.resources_m3.get("monoprop").copied().unwrap_or(0.0).max(0.0))
+            .sum();
+        if avail_vol <= 1e-12 {
+            return (DVec3::ZERO, 0.0);
+        }
+
+        // Scale thrust smoothly with command pod / RCS thruster blocks and vessel mass so
+        // orbital rendezvous/docking accelerations remain crisp & controllable in ~0.15..1.5 m/s^2.
+        let blocks = self.rcs_thruster_block_count(catalog).max(1) as f64;
+        let mass = self.mass_props.total_mass_kg.max(10.0);
+        let raw_max_thrust = RCS_BASE_THRUST_N * blocks;
+        let min_ctrl_thrust = 0.15 * mass;
+        let max_ctrl_thrust = 1.5 * mass;
+        let effective_max_thrust = raw_max_thrust.clamp(min_ctrl_thrust, max_ctrl_thrust);
+
+        let thrust_req_n = effective_max_thrust * cmd_norm;
+        let mdot_req = thrust_req_n / (RCS_ISP_S * G0);
+        let req_vol = (mdot_req * dt) / density;
+        if req_vol <= 1e-15 {
+            return (DVec3::ZERO, 0.0);
+        }
+
+        let burn_frac = (avail_vol / req_vol).clamp(0.0, 1.0);
+        if burn_frac <= 1e-9 {
+            return (DVec3::ZERO, 0.0);
+        }
+
+        let mut to_draw = req_vol * burn_frac;
+        for p in &mut self.parts {
+            if to_draw <= 1e-15 {
+                break;
+            }
+            if let Some(stored) = p.resources_m3.get_mut("monoprop") {
+                if *stored > 0.0 {
+                    let take = stored.min(to_draw);
+                    *stored = (*stored - take).max(0.0);
+                    to_draw -= take;
+                }
+            }
+        }
+
+        self.mark_mass_dirty();
+
+        let force_body = throttle_cmd * (effective_max_thrust * burn_frac);
+        let force_world = self.rot * force_body;
+        let activity_norm = (cmd_norm * burn_frac).clamp(0.0, 1.0);
+        (force_world, activity_norm)
+    }
+
     /// Compute the 3x3 world-frame inertia matrix (useful for diagnostics/tests).
     pub fn inertia_matrix_body(&self) -> DMat3 {
         DMat3::from_diagonal(self.mass_props.inertia_diag_body)
@@ -1300,4 +1507,154 @@ pub fn extract_engine_spec(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sim_data::{AttachMode, GameCatalog, PartInstance, VesselBlueprint};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn test_catalog() -> Arc<GameCatalog> {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data");
+        GameCatalog::load_from_dir(data_dir).expect("load game catalog")
+    }
+
+    fn rcs_test_vessel(catalog: &GameCatalog) -> Vessel {
+        let bp = VesselBlueprint {
+            name: "RCS Test Craft".into(),
+            description: String::new(),
+            target_body_id: "terran".into(),
+            parts: vec![
+                PartInstance {
+                    uid: 1,
+                    part_id: "pod_mk1".into(),
+                    parent_uid: None,
+                    attach_mode: AttachMode::Root,
+                    local_offset: [0.0, 0.0, 0.0],
+                    symmetry_count: 1,
+                    stage_index: 0,
+                    fuel_fill_ratio: 1.0,
+                },
+                PartInstance {
+                    uid: 2,
+                    part_id: "tank_monoprop_ion".into(),
+                    parent_uid: Some(1),
+                    attach_mode: AttachMode::Bottom,
+                    local_offset: [0.0, -1.2, 0.0],
+                    symmetry_count: 1,
+                    stage_index: 0,
+                    fuel_fill_ratio: 1.0,
+                },
+            ],
+        };
+        let mut vessel = Vessel::from_blueprint(&bp, catalog).expect("build test vessel");
+        vessel.landed = false;
+        vessel.rot = DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2);
+        vessel
+    }
+
+    #[test]
+    fn rcs_translation_respects_disabled_and_landed() {
+        let catalog = test_catalog();
+        let mut vessel = rcs_test_vessel(&catalog);
+        let mono_before = vessel.monoprop_remaining_kg(&catalog);
+        assert!(vessel.has_monoprop());
+        assert!(mono_before > 700.0);
+        assert!(!vessel.rcs_enabled);
+        assert_eq!(vessel.rcs_attitude_torque_nm(&catalog), 0.0);
+
+        // Disabled -> zero thrust, zero consumption
+        let (f_off, act_off) = vessel.step_rcs_translation(DVec3::Y, 1.0, &catalog);
+        assert_eq!(f_off, DVec3::ZERO);
+        assert_eq!(act_off, 0.0);
+        assert!((vessel.monoprop_remaining_kg(&catalog) - mono_before).abs() < 1e-12);
+
+        // Enabled while landed -> zero thrust
+        vessel.rcs_enabled = true;
+        vessel.landed = true;
+        let (f_landed, act_landed) = vessel.step_rcs_translation(DVec3::Y, 1.0, &catalog);
+        assert_eq!(f_landed, DVec3::ZERO);
+        assert_eq!(act_landed, 0.0);
+        assert!((vessel.monoprop_remaining_kg(&catalog) - mono_before).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rcs_translation_exact_thrust_isp_and_exhaustion() {
+        let catalog = test_catalog();
+        let mut vessel = rcs_test_vessel(&catalog);
+        vessel.rcs_enabled = true;
+        assert!(vessel.rcs_attitude_torque_nm(&catalog) >= RCS_ATTITUDE_TORQUE_NM);
+
+        let mass = vessel.mass_props.total_mass_kg;
+        // 2 blocks (pod_mk1 + tank_monoprop_ion) -> raw 2400 N, clamped to [0.15*m, 1.5*m]
+        let expected_thrust = (RCS_BASE_THRUST_N * 2.0).clamp(0.15 * mass, 1.5 * mass);
+        let dt = 2.0;
+        let mono_before = vessel.monoprop_remaining_kg(&catalog);
+
+        let (f_world, act) = vessel.step_rcs_translation(DVec3::Y, dt, &catalog);
+        assert!((act - 1.0).abs() < 1e-9);
+        assert!((f_world.length() - expected_thrust).abs() < 1e-6);
+
+        // Direction matches vessel.rot * +Y
+        let expected_dir = vessel.rot * DVec3::Y;
+        assert!((f_world.normalize() - expected_dir).length() < 1e-9);
+
+        // Mass flow matches exact rocket equation: mdot = F / (Isp * g0)
+        let mono_after = vessel.monoprop_remaining_kg(&catalog);
+        let burned_kg = mono_before - mono_after;
+        let expected_burned_kg = (expected_thrust / (RCS_ISP_S * G0)) * dt;
+        assert!(
+            (burned_kg - expected_burned_kg).abs() < 1e-6,
+            "burned={burned_kg}, expected={expected_burned_kg}"
+        );
+        assert!(vessel.mass_dirty, "RCS burn must mark mass_dirty");
+
+        // Drain tank completely and verify clean stop
+        for p in &mut vessel.parts {
+            if let Some(v) = p.resources_m3.get_mut("monoprop") {
+                *v = 0.0;
+            }
+        }
+        assert!(!vessel.has_monoprop());
+        assert_eq!(vessel.rcs_attitude_torque_nm(&catalog), 0.0);
+        let (f_empty, act_empty) = vessel.step_rcs_translation(DVec3::X, 1.0, &catalog);
+        assert_eq!(f_empty, DVec3::ZERO);
+        assert_eq!(act_empty, 0.0);
+    }
+
+    #[test]
+    fn vessel_toml_serde_roundtrip() {
+        let catalog = test_catalog();
+        let mut vessel = rcs_test_vessel(&catalog);
+        vessel.rcs_enabled = true;
+        vessel.pos = DVec3::new(6_500_000.0, 12_345.0, -98_765.0);
+        vessel.vel = DVec3::new(100.0, -50.0, -7_700.0);
+        vessel.ang_vel = DVec3::new(0.01, -0.02, 0.03);
+        vessel.throttle = 0.42;
+        vessel.total_dv_expended_m_s = 1234.5;
+
+        let encoded = toml::to_string_pretty(&vessel).expect("serialize Vessel to TOML");
+        let mut decoded: Vessel = toml::from_str(&encoded).expect("deserialize Vessel from TOML");
+        decoded.recompute_mass_properties(&catalog);
+
+        assert_eq!(decoded.name, vessel.name);
+        assert_eq!(decoded.parts.len(), vessel.parts.len());
+        assert!(decoded.rcs_enabled);
+        assert!((decoded.pos - vessel.pos).length() < 1e-6);
+        assert!((decoded.vel - vessel.vel).length() < 1e-6);
+        assert!((decoded.ang_vel - vessel.ang_vel).length() < 1e-9);
+        assert!((decoded.throttle - vessel.throttle).abs() < 1e-9);
+        assert!(
+            (decoded.monoprop_remaining_kg(&catalog) - vessel.monoprop_remaining_kg(&catalog))
+                .abs()
+                < 1e-6
+        );
+    }
 }

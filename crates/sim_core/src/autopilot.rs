@@ -1,7 +1,7 @@
 use crate::orbit::KeplerianElements;
 use glam::{DQuat, DVec3};
 
-/// Stability Augmentation System modes (matches KSP 1-5 hotkeys + T toggle).
+/// Stability Augmentation System modes (matches KSP 1-6 hotkeys + T toggle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SasMode {
     Off,
@@ -10,6 +10,7 @@ pub enum SasMode {
     Retrograde,
     RadialOut,
     Normal,
+    Maneuver,
 }
 
 impl SasMode {
@@ -21,6 +22,32 @@ impl SasMode {
             SasMode::Retrograde => "RETROGRADE",
             SasMode::RadialOut => "RADIAL OUT",
             SasMode::Normal => "NORMAL",
+            SasMode::Maneuver => "MANEUVER",
+        }
+    }
+
+    pub fn to_tag(self) -> &'static str {
+        match self {
+            SasMode::Off => "Off",
+            SasMode::Hold => "Hold",
+            SasMode::Prograde => "Prograde",
+            SasMode::Retrograde => "Retrograde",
+            SasMode::RadialOut => "RadialOut",
+            SasMode::Normal => "Normal",
+            SasMode::Maneuver => "Maneuver",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "Off" => SasMode::Off,
+            "Hold" => SasMode::Hold,
+            "Prograde" => SasMode::Prograde,
+            "Retrograde" => SasMode::Retrograde,
+            "RadialOut" => SasMode::RadialOut,
+            "Normal" => SasMode::Normal,
+            "Maneuver" => SasMode::Maneuver,
+            _ => SasMode::Hold,
         }
     }
 }
@@ -128,8 +155,9 @@ impl SasPid {
         DVec3::new(cmd_x, cmd_y, cmd_z)
     }
 
-    /// Compute SAS command given flight vectors and manual pilot override.
-    pub fn update(
+    /// Compute SAS command given flight vectors, optional maneuver burn direction, and manual override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_maneuver(
         &mut self,
         rot_body_to_world: DQuat,
         ang_vel_body: DVec3,
@@ -138,6 +166,7 @@ impl SasPid {
         vel_surface_world: DVec3,
         altitude_m: f64,
         manual_input_body: DVec3,
+        maneuver_dir_world: Option<DVec3>,
     ) -> DVec3 {
         if self.mode == SasMode::Off {
             return manual_input_body;
@@ -189,9 +218,41 @@ impl SasPid {
                     DVec3::Y
                 }
             }
+            SasMode::Maneuver => {
+                if let Some(m_dir) = maneuver_dir_world.and_then(|d| d.try_normalize()) {
+                    m_dir
+                } else if ref_vel.length() > 5.0 {
+                    ref_vel.normalize()
+                } else {
+                    up
+                }
+            }
         };
 
         self.track_direction(rot_body_to_world, ang_vel_body, target)
+    }
+
+    /// Backwards-compatible SAS update without a maneuver target.
+    pub fn update(
+        &mut self,
+        rot_body_to_world: DQuat,
+        ang_vel_body: DVec3,
+        pos_world: DVec3,
+        vel_orbit_world: DVec3,
+        vel_surface_world: DVec3,
+        altitude_m: f64,
+        manual_input_body: DVec3,
+    ) -> DVec3 {
+        self.update_with_maneuver(
+            rot_body_to_world,
+            ang_vel_body,
+            pos_world,
+            vel_orbit_world,
+            vel_surface_world,
+            altitude_m,
+            manual_input_body,
+            None,
+        )
     }
 }
 
