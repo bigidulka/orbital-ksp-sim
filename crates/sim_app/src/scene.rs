@@ -496,10 +496,13 @@ pub fn build_flight_scene(
         cam_frame.target += Vec3::new(sx, sy, sz) * shake_amp;
     }
 
-    let (vp, eye) = cam_frame.view_proj(aspect, 0.2, 2_500_000.0);
+    // Dynamic near plane scales with camera distance -> 5x-15x better 24-bit Z-buffer precision
+    // in Flight (eliminates distant terrain/cloud z-fighting while keeping close-up spacecraft unclipped).
+    let near = (cam_frame.distance * 0.03).clamp(0.45, 6.0);
+    let (vp, eye) = cam_frame.view_proj(aspect, near, 2_500_000.0);
     geo.view_proj = vp;
     geo.camera_pos = eye;
-    geo.near_plane = 0.2;
+    geo.near_plane = near;
     geo.far_plane = 2_500_000.0;
 
     // 1. Space Center Launchpad Complex (concrete deck, flame trench, 4 clamp towers, cryo farm, lightning masts, crawlerway & VAB silhouette)

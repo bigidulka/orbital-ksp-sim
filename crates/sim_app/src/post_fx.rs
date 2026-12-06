@@ -63,7 +63,8 @@ void main() {
 
     float z_c = linearize_depth(center_d);
     // Fade SSAO cleanly beyond close-to-medium spacecraft/launchpad/VAB viewing distances
-    float dist_fade = 1.0 - smoothstep(140.0, 420.0, z_c);
+    // so distant grazing terrain never exhibits depth-quantization banding or dark shimmering.
+    float dist_fade = 1.0 - smoothstep(42.0, 125.0, z_c);
     if (dist_fade <= 0.005) {
         frag_color = vec4(1.0, clamp(log2(z_c + 1.0) / 22.0, 0.0, 1.0), 0.0, 1.0);
         return;
@@ -85,15 +86,18 @@ void main() {
     // Choose smaller one-sided derivative at silhouette edges to avoid dark halo leaks across gaps
     float dz_dx = (abs(z_r - z_c) < abs(z_c - z_l)) ? (z_r - z_c) : (z_c - z_l);
     float dz_dy = (abs(z_u - z_c) < abs(z_c - z_d)) ? (z_u - z_c) : (z_c - z_d);
-    // Clamp tangent slope so steep discontinuities never poison the tangent plane
+    // Grazing surfaces (like distant ground seen near-horizontally) have huge per-pixel depth slope:
+    // damp AO smoothly on steep depth gradients so flat terrain never shimmers dark!
+    float raw_slope = max(abs(dz_dx), abs(dz_dy)) / max(z_c, 1.0);
+    float grazing_fade = 1.0 - smoothstep(0.035, 0.14, raw_slope);
     float max_slope = max(0.08 * z_c, 0.12);
     dz_dx = clamp(dz_dx, -max_slope, max_slope);
     dz_dy = clamp(dz_dy, -max_slope, max_slope);
 
     // Perspective-aware screen-space sampling radius (in full-res pixels)
     float radius_px = clamp(u_radius_px * (16.0 / max(z_c, 3.0)), 4.5, u_radius_px * 1.45);
-    float world_range = clamp(z_c * 0.11, 0.35, 3.2);
-    float bias = max(0.018 * z_c, 0.025);
+    float world_range = clamp(z_c * 0.10, 0.35, 2.8);
+    float bias = max(0.022 * z_c, 0.030) + (abs(dz_dx) + abs(dz_dy)) * 0.35;
 
     // 8-tap rotated Poisson/spiral hemisphere pattern (2 concentric rings x 4 directions)
     float angle0 = ign(gl_FragCoord.xy) * 6.2831853;
@@ -135,7 +139,7 @@ void main() {
     }
 
     float raw_occ = occ / max(weight_sum, 1e-4);
-    float ao = clamp(1.0 - raw_occ * 1.45 * dist_fade, 0.22, 1.0);
+    float ao = clamp(1.0 - raw_occ * 1.45 * dist_fade * grazing_fade, 0.22, 1.0);
     float depth_key = clamp(log2(z_c + 1.0) / 22.0, 0.0, 1.0);
     frag_color = vec4(ao, depth_key, 0.0, 1.0);
 }
