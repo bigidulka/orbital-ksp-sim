@@ -39,6 +39,10 @@ min_throttle = 0.0
 mixture = { lox = 0.722, rp1 = 0.278 }
 plume_color_rgb = [1.0, 0.68, 0.24]
 plume_core_rgb = [1.0, 0.96, 0.85]
+soot_density = 0.42
+steam_ratio = 0.55
+smoke_color_rgb = [0.76, 0.72, 0.66]
+nozzle_exit_pressure_pa = 85000.0
 
 [[parts]]
 id = "eng_raptor_vac"
@@ -79,6 +83,10 @@ min_throttle = 0.0
 mixture = { lox = 0.7826, ch4 = 0.2174 }
 plume_color_rgb = [0.42, 0.72, 1.0]
 plume_core_rgb = [0.92, 0.96, 1.0]
+soot_density = 0.06
+steam_ratio = 0.62
+smoke_color_rgb = [0.90, 0.92, 0.95]
+nozzle_exit_pressure_pa = 14000.0
 
 [[parts]]
 id = "eng_titan_heavy"
@@ -119,6 +127,10 @@ min_throttle = 0.0
 mixture = { lox = 0.7826, ch4 = 0.2174 }
 plume_color_rgb = [0.48, 0.76, 1.0]
 plume_core_rgb = [0.95, 0.98, 1.0]
+soot_density = 0.06
+steam_ratio = 0.62
+smoke_color_rgb = [0.91, 0.93, 0.96]
+nozzle_exit_pressure_pa = 90000.0
 
 [[parts]]
 id = "eng_terrier_micro"
@@ -159,6 +171,10 @@ min_throttle = 0.0
 mixture = { lox = 0.7826, ch4 = 0.2174 }
 plume_color_rgb = [0.55, 0.80, 1.0]
 plume_core_rgb = [0.95, 0.98, 1.0]
+soot_density = 0.06
+steam_ratio = 0.62
+smoke_color_rgb = [0.90, 0.93, 0.96]
+nozzle_exit_pressure_pa = 12000.0
 
 [[parts]]
 id = "srb_hammer_radial"
@@ -209,6 +225,10 @@ min_throttle = 0.35
 mixture = { lox = 0.722, rp1 = 0.278 }
 plume_color_rgb = [1.0, 0.74, 0.32]
 plume_core_rgb = [1.0, 0.97, 0.88]
+soot_density = 0.95
+steam_ratio = 0.85
+smoke_color_rgb = [0.94, 0.91, 0.85]
+nozzle_exit_pressure_pa = 105000.0
 
 [[parts]]
 id = "eng_raptor_sl_heavy"
@@ -249,6 +269,10 @@ min_throttle = 0.0
 mixture = { lox = 0.7826, ch4 = 0.2174 }
 plume_color_rgb = [0.46, 0.76, 1.0]
 plume_core_rgb = [0.96, 0.98, 1.0]
+soot_density = 0.06
+steam_ratio = 0.62
+smoke_color_rgb = [0.92, 0.94, 0.97]
+nozzle_exit_pressure_pa = 95000.0
 
 [[parts]]
 id = "eng_raptor_vac_heavy"
@@ -289,6 +313,10 @@ min_throttle = 0.0
 mixture = { lox = 0.7826, ch4 = 0.2174 }
 plume_color_rgb = [0.38, 0.70, 1.0]
 plume_core_rgb = [0.94, 0.98, 1.0]
+soot_density = 0.06
+steam_ratio = 0.62
+smoke_color_rgb = [0.90, 0.92, 0.95]
+nozzle_exit_pressure_pa = 16000.0
 
 [[parts]]
 id = "eng_ion_hall"
@@ -329,4 +357,8 @@ min_throttle = 0.0
 mixture = { monoprop = 1.0 }
 plume_color_rgb = [0.22, 0.78, 1.0]
 plume_core_rgb = [0.85, 0.97, 1.0]
+soot_density = 0.0
+steam_ratio = 0.0
+smoke_color_rgb = [0.68, 0.88, 1.0]
+nozzle_exit_pressure_pa = 10000.0
 

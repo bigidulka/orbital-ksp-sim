@@ -3,6 +3,7 @@ pub mod planet_gfx;
 #[path = "post_fx.rs"]
 mod post_fx;
 
+pub use crate::instanced_gfx::PlasmaRenderParams;
 pub use planet_gfx::{PlanetGfx, PlanetRenderParams};
 
 use crate::instanced_gfx::InstancedPartGfx;
@@ -629,6 +630,7 @@ pub struct GlSceneRenderer {
     line_vbo: glow::Buffer,
     line_vbo_cap: Cell<usize>,
     engine_light_override: Cell<Option<(Vec3, Vec3)>>,
+    plasma_params: Cell<PlasmaRenderParams>,
 }
 
 impl GlSceneRenderer {
@@ -719,6 +721,7 @@ impl GlSceneRenderer {
                 line_vbo,
                 line_vbo_cap: Cell::new(0),
                 engine_light_override: Cell::new(None),
+                plasma_params: Cell::new(PlasmaRenderParams::default()),
             })
         }
     }
@@ -732,6 +735,12 @@ impl GlSceneRenderer {
         } else {
             self.engine_light_override.set(None);
         }
+    }
+
+    /// Set real-time reentry plasma shell & directional windward thermal-glow parameters for the frame.
+    #[allow(dead_code)]
+    pub fn set_plasma_params(&self, params: PlasmaRenderParams) {
+        self.plasma_params.set(params);
     }
 
     /// Backwards-compatible entry point (used by existing `egui::PaintCallback` callers).
@@ -1092,6 +1101,12 @@ impl GlSceneRenderer {
         }
 
         // 2b. Static GPU-Instanced Spacecraft Parts (500+ parts in minimal draw calls!)
+        let plasma = self.plasma_params.get();
+        let heat_dir_strength = if is_map_mode || is_hangar {
+            0.0
+        } else {
+            plasma.intensity
+        };
         if has_instanced {
             self.instanced_gfx.draw_solid_pass(
                 gl,
@@ -1108,6 +1123,8 @@ impl GlSceneRenderer {
                 shadow_active,
                 self.shadow_map.as_ref().map(|sm| sm.depth_tex),
                 planet.time_s,
+                plasma.airflow_dir,
+                heat_dir_strength,
                 &scene.instanced_batches,
             );
         }
@@ -1123,6 +1140,19 @@ impl GlSceneRenderer {
         if planet.enabled {
             self.planet_gfx
                 .draw_atmosphere(gl, scene.view_proj, scene.camera_pos, planet);
+        }
+
+        // 4b. True 3D Plasma-Shell Extrusion Pass wrapping every instanced part contour
+        //     (2 concentric additive layers: inner Billig bow shock + outer turbulent ionization wake)
+        if plasma.intensity > 0.01 && has_instanced && !is_map_mode && !is_hangar {
+            self.instanced_gfx.draw_plasma_shell_pass(
+                gl,
+                scene.view_proj,
+                scene.camera_pos,
+                &plasma,
+                saved_frame.hdr_active,
+                &scene.instanced_batches,
+            );
         }
 
         // 5. HDR Additive luminous engine exhaust plumes, Mach diamonds & reentry plasma bow shock

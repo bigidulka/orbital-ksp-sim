@@ -115,7 +115,16 @@ impl OrbitalSimApp {
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::DetachPart);
-            } else if self.dragging_part_id.is_none() {
+            } else if let Some(pid) = self.hovered_parked_id.take() {
+                self.hangar.delete_parked_subtree(pid);
+                self.vab_pick_cache = None;
+                self.audio.trigger(SoundEvent::DetachPart);
+            } else if self.dragging_part_id.is_some() {
+                self.dragging_part_id = None;
+                self.current_snap = None;
+                self.vab_pick_cache = None;
+                self.audio.trigger(SoundEvent::DetachPart);
+            } else {
                 let before = self.hangar.blueprint.parts.len();
                 self.hangar.delete_selected_part();
                 if self.hangar.blueprint.parts.len() < before {
@@ -382,6 +391,18 @@ impl OrbitalSimApp {
                         }
                     }
                 }
+                PawAction::ReRoot => {
+                    if let Some(sel_uid) = self.hangar.selected_uid {
+                        if self.hangar.reroot_to_part(sel_uid, &self.catalog) {
+                            self.paw_anchor = None;
+                            self.vab_pick_cache = None;
+                            self.toast_message = "Re-Rooted vessel to selected part!".into();
+                            self.audio.trigger(SoundEvent::AttachPart);
+                        } else {
+                            self.audio.trigger(SoundEvent::WarningBeep);
+                        }
+                    }
+                }
                 PawAction::Deleted => {
                     self.paw_anchor = None;
                     self.vab_pick_cache = None;
@@ -591,12 +612,12 @@ impl OrbitalSimApp {
                         "SNAP: Surface"
                     }
                 }
-                None => "Aim at green node or hull",
+                None => "Click air to park ghost · Aim at green node to snap",
             };
             let tail = if is_subtree {
-                "[Click] Re-attach · [Del] Discard · [RMB/Esc] Cancel"
+                "[Click] Attach/Park · [Del] Discard · [RMB/Esc] Cancel"
             } else {
-                "[Click] Place · [X] Sym · [C] Snap · [RMB/Esc] Cancel"
+                "[Click] Attach/Park · [X] Sym · [C] Snap · [RMB/Esc] Cancel"
             };
             let hint_text = format!(
                 "{prefix} · {snap_status} · Sym {}× · Snap {} · {tail}",

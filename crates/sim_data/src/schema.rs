@@ -53,8 +53,18 @@ pub struct AtmosphereDef {
     pub scale_height_m: f64,
     pub molar_mass_kg_mol: f64,
     pub adiabatic_index: f64,
+    /// Relative moisture factor (0.0..=1.0) driving Prandtl-Glauert condensation clouds.
+    #[serde(default)]
+    pub humidity: f64,
+    /// Reentry ionization plasma RGB color driven by atmospheric gas composition.
+    #[serde(default = "default_plasma_color")]
+    pub plasma_color_rgb: [f32; 3],
     #[serde(default)]
     pub layers: Vec<AtmoLayer>,
+}
+
+fn default_plasma_color() -> [f32; 3] {
+    [1.0, 0.56, 0.16]
 }
 
 /// Initial Keplerian orbital elements for a child body (e.g., Moon).
@@ -209,6 +219,18 @@ pub enum PartModule {
         plume_color_rgb: [f32; 3],
         #[serde(default = "default_plume_core")]
         plume_core_rgb: [f32; 3],
+        /// Particulate soot density (0.0..=1.0) controlling dark carbon smoke opacity.
+        #[serde(default = "default_soot_density")]
+        soot_density: f32,
+        /// Water-vapor / deluge steam ratio (0.0..=1.0) in exhaust and pad trench clouds.
+        #[serde(default = "default_steam_ratio")]
+        steam_ratio: f32,
+        /// Exhaust smoke tint RGB.
+        #[serde(default = "default_smoke_color")]
+        smoke_color_rgb: [f32; 3],
+        /// Nozzle exit static pressure in Pascals (drives Prandtl-Meyer expansion ratio p_e / p_amb).
+        #[serde(default = "default_nozzle_exit_pressure")]
+        nozzle_exit_pressure_pa: f64,
     },
     Decoupler {
         ejection_impulse_ns: f64,
@@ -235,6 +257,22 @@ fn default_plume_color() -> [f32; 3] {
 
 fn default_plume_core() -> [f32; 3] {
     [1.0, 0.96, 0.88]
+}
+
+fn default_soot_density() -> f32 {
+    0.15
+}
+
+fn default_steam_ratio() -> f32 {
+    0.55
+}
+
+fn default_smoke_color() -> [f32; 3] {
+    [0.92, 0.90, 0.87]
+}
+
+fn default_nozzle_exit_pressure() -> f64 {
+    65_000.0
 }
 
 /// Complete declarative rocket part definition from `data/parts/*.toml`.

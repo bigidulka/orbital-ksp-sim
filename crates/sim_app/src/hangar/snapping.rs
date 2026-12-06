@@ -1,9 +1,122 @@
-use super::{sanitize_symmetry, HangarState, SnapTarget, STACK_SNAP_CAPTURE_RADIUS_M};
-use glam::{Mat4, Vec3};
+use super::raycast::{
+    ray_intersect_capped_cylinder, ray_intersect_capped_frustum, ray_intersect_part_shape,
+};
+use super::{
+    sanitize_symmetry, DetachedSubtree, HangarState, SnapTarget, STACK_SNAP_CAPTURE_RADIUS_M,
+};
+use glam::{DVec3, Mat4, Vec3};
 use sim_core::craft::compute_vessel_local_positions;
 use sim_data::{AttachMode, AttachNodeKind, GameCatalog, PartDef, PartInstance, ShapeKind};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
+
+/// Compute exact 3D world-space poses `(part_id, world_pos, symmetry_count)` for every part in a
+/// `DetachedSubtree` when its root sits at `root_world_pos`, preserving internal `local_offset`
+/// chains and per-part radial symmetry counts so the entire multi-part subassembly can be rendered
+/// as a semi-transparent ghost or ray-picked while parked in mid-air.
+pub fn compute_subtree_part_poses(
+    subtree: &DetachedSubtree,
+    root_world_pos: Vec3,
+) -> Vec<(String, Vec3, u8)> {
+    if subtree.parts.is_empty() {
+        return Vec::new();
+    }
+    let root_uid = subtree.parts[0].uid;
+    let by_uid: HashMap<u64, &PartInstance> = subtree.parts.iter().map(|p| (p.uid, p)).collect();
+    let mut cache: HashMap<u64, DVec3> = HashMap::with_capacity(subtree.parts.len());
+
+    fn resolve_rel(
+        uid: u64,
+        root_uid: u64,
+        by_uid: &HashMap<u64, &PartInstance>,
+        cache: &mut HashMap<u64, DVec3>,
+        depth: usize,
+    ) -> DVec3 {
+        if uid == root_uid {
+            return DVec3::ZERO;
+        }
+        if let Some(&pos) = cache.get(&uid) {
+            return pos;
+        }
+        if depth > 64 {
+            return DVec3::ZERO;
+        }
+        let Some(inst) = by_uid.get(&uid) else {
+            return DVec3::ZERO;
+        };
+        let local = DVec3::from_array(inst.local_offset);
+        let pos = match inst.parent_uid {
+            Some(pid) if by_uid.contains_key(&pid) => {
+                resolve_rel(pid, root_uid, by_uid, cache, depth + 1) + local
+            }
+            _ => local,
+        };
+        cache.insert(uid, pos);
+        pos
+    }
+
+    let mut poses = Vec::with_capacity(subtree.parts.len());
+    for inst in &subtree.parts {
+        let rel = resolve_rel(inst.uid, root_uid, &by_uid, &mut cache, 0);
+        let world_pos = root_world_pos + rel.as_vec3();
+        poses.push((inst.part_id.clone(), world_pos, inst.symmetry_count.max(1)));
+    }
+    poses
+}
+
+/// Intersect a cursor ray with a vertical camera-facing plane passing through `plane_anchor`,
+/// clamped cleanly inside the VAB bay bounds (`|x| <= 10.0, |z| <= 10.0, y in [-2.0, 28.0]`).
+/// Lets a held part or subtree smoothly track the mouse in 3D space even when not snapped.
+pub fn project_ray_to_vab_plane(
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+    cam_eye: Vec3,
+    plane_anchor: Vec3,
+) -> Vec3 {
+    let clamp_vab = |p: Vec3| -> Vec3 {
+        Vec3::new(
+            p.x.clamp(-10.0, 10.0),
+            p.y.clamp(-2.0, 28.0),
+            p.z.clamp(-10.0, 10.0),
+        )
+    };
+    let dir_len = ray_dir.length();
+    if dir_len < 1e-6
+        || !ray_origin.is_finite()
+        || !ray_dir.is_finite()
+        || !cam_eye.is_finite()
+        || !plane_anchor.is_finite()
+    {
+        return clamp_vab(if plane_anchor.is_finite() {
+            plane_anchor
+        } else {
+            Vec3::ZERO
+        });
+    }
+    let dir = ray_dir / dir_len;
+
+    // Vertical plane normal facing the camera horizontally (lies in the XZ plane)
+    let mut normal = Vec3::new(cam_eye.x - plane_anchor.x, 0.0, cam_eye.z - plane_anchor.z);
+    if normal.length_squared() < 1e-6 {
+        normal = Vec3::new(-dir.x, 0.0, -dir.z);
+    }
+    if normal.length_squared() < 1e-6 {
+        normal = Vec3::Z;
+    } else {
+        normal = normal.normalize();
+    }
+
+    let denom = dir.dot(normal);
+    if denom.abs() > 1e-5 {
+        let t = (plane_anchor - ray_origin).dot(normal) / denom;
+        if t.is_finite() && t > 0.0 {
+            return clamp_vab(ray_origin + dir * t);
+        }
+    }
+
+    let fallback_t = (plane_anchor - ray_origin).length().clamp(2.0, 40.0);
+    clamp_vab(ray_origin + dir * fallback_t)
+}
 
 impl HangarState {
     // -------------------------------------------------------------------------
@@ -51,40 +164,7 @@ impl HangarState {
                 } else {
                     base_pos
                 };
-                let part_mat = Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
-                let inv_mat = part_mat.inverse();
-
-                let local_o = inv_mat.transform_point3(ray_origin);
-                let local_d = inv_mat.transform_vector3(dir);
-
-                let hit_t = match def.dimensions.kind {
-                    ShapeKind::Fin => {
-                        // Exact swept-fin silhouette check matching scene.rs (tapered trapezoid in XY, thin Z)
-                        let span = (def.dimensions.radius_bottom.max(def.dimensions.radius_top)
-                            as f32)
-                            .max(0.25);
-                        let hh = (def.dimensions.height as f32) * 0.5;
-                        let thick = 0.08_f32;
-                        ray_intersect_swept_fin(local_o, local_d, span, hh, thick)
-                    }
-                    ShapeKind::Cylinder => {
-                        let radius = (def.dimensions.max_radius() as f32).max(0.12);
-                        let half_h = (def.dimensions.height as f32) * 0.5;
-                        ray_intersect_capped_cylinder(local_o, local_d, radius, half_h)
-                    }
-                    ShapeKind::Cone | ShapeKind::Frustum => {
-                        let r_bot = (def.dimensions.radius_bottom as f32).max(0.02);
-                        let r_top = if def.dimensions.kind == ShapeKind::Cone {
-                            (def.dimensions.radius_top as f32).max(0.01)
-                        } else {
-                            (def.dimensions.radius_top as f32).max(0.02)
-                        };
-                        let half_h = (def.dimensions.height as f32) * 0.5;
-                        ray_intersect_capped_frustum(local_o, local_d, r_bot, r_top, half_h)
-                    }
-                };
-
-                if let Some(t) = hit_t {
+                if let Some(t) = ray_intersect_part_shape(def, pos, angle, ray_origin, dir) {
                     if t >= 0.0 && best_hit.map_or(true, |(_, bt)| t < bt) {
                         best_hit = Some((inst.uid, t));
                     }
@@ -93,6 +173,64 @@ impl HangarState {
         }
 
         best_hit.map(|(uid, _)| uid)
+    }
+
+    /// Cast a 3D world-space ray against every part (including radial symmetry copies) of every
+    /// floating `ParkedSubtree`, returning the closest hit `parked_id` so clicking a translucent
+    /// ghost picks it straight back up into the cursor hand.
+    pub fn pick_parked_subtree_from_ray(
+        &self,
+        catalog: &GameCatalog,
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+    ) -> Option<u64> {
+        let dir_len = ray_dir.length();
+        if dir_len < 1e-6
+            || !ray_origin.is_finite()
+            || !ray_dir.is_finite()
+            || self.parked_subtrees.is_empty()
+        {
+            return None;
+        }
+        let dir = ray_dir / dir_len;
+        let mut best_hit: Option<(u64, f32)> = None;
+
+        for parked in &self.parked_subtrees {
+            let poses = compute_subtree_part_poses(&parked.subtree, parked.world_pos);
+            for (part_id, world_pos, sym_u8) in poses {
+                let Some(def) = catalog.part(&part_id) else {
+                    continue;
+                };
+                let sym = sym_u8.max(1) as usize;
+                let rel = world_pos - parked.world_pos;
+                let radial_r = (rel.x * rel.x + rel.z * rel.z).sqrt();
+                let base_angle = rel.z.atan2(rel.x);
+
+                for k in 0..sym {
+                    let angle = if sym > 1 {
+                        base_angle + TAU * (k as f32) / (sym as f32)
+                    } else {
+                        0.0
+                    };
+                    let pos = if sym > 1 && radial_r > 1e-3 {
+                        Vec3::new(
+                            parked.world_pos.x + radial_r * angle.cos(),
+                            world_pos.y,
+                            parked.world_pos.z + radial_r * angle.sin(),
+                        )
+                    } else {
+                        world_pos
+                    };
+                    if let Some(t) = ray_intersect_part_shape(def, pos, angle, ray_origin, dir) {
+                        if t >= 0.0 && best_hit.map_or(true, |(_, bt)| t < bt) {
+                            best_hit = Some((parked.id, t));
+                        }
+                    }
+                }
+            }
+        }
+
+        best_hit.map(|(id, _)| id)
     }
 
     // -------------------------------------------------------------------------
@@ -159,7 +297,8 @@ impl HangarState {
 
     /// Compute a 3D magnetic snap target for placing `part_id` along a camera picking ray:
     /// 1. First checks proximity of the ray to every open `Top`/`Bottom` stack node within
-    ///    `~0.95 m` capture radius (when `part_id` supports stack attachment).
+    ///    `STACK_SNAP_CAPTURE_RADIUS_M` (`1.35 m`) capture radius (when `part_id` supports stack
+    ///    attachment on either open `Top` or `Bottom` node).
     /// 2. Otherwise intersects the ray with existing vessel parts and, if `part_id` permits
     ///    radial surface attachment, computes the exact tank-wall radial offset + Y height
     ///    (quantized to `0.25 m` steps when `angle_snap` is true) with `symmetry_count`.
@@ -204,24 +343,43 @@ impl HangarState {
                     continue;
                 };
 
-                // Perpendicular distance from open stack node to ray (must lie in front of camera)
-                let to_node = node_world - ray_origin;
-                let t_along = to_node.dot(dir);
-                if t_along < 0.0 {
-                    continue;
-                }
-                let closest_on_ray = ray_origin + dir * t_along;
-                let perp_dist = (node_world - closest_on_ray).length();
-                if perp_dist <= STACK_SNAP_CAPTURE_RADIUS_M {
-                    let offset = compute_snap_offset(parent_def, new_def, mode);
-                    let parent_world = local_positions
-                        .get(&parent_uid)
-                        .copied()
-                        .unwrap_or_default()
-                        .as_vec3();
-                    let world_pos = parent_world
-                        + Vec3::new(offset[0] as f32, offset[1] as f32, offset[2] as f32);
+                let offset = compute_snap_offset(parent_def, new_def, mode);
+                let parent_world = local_positions
+                    .get(&parent_uid)
+                    .copied()
+                    .unwrap_or_default()
+                    .as_vec3();
+                let world_pos = parent_world
+                    + Vec3::new(offset[0] as f32, offset[1] as f32, offset[2] as f32);
 
+                // Measure perpendicular distance from cursor ray to BOTH the open node AND the
+                // resulting part center (so dragging a tall tank/pod near either the node seam or
+                // its natural snapped placement center captures effortlessly).
+                let ray_dist_to = |pt: Vec3| -> Option<(f32, f32)> {
+                    let to_pt = pt - ray_origin;
+                    let t_along = to_pt.dot(dir);
+                    if t_along < 0.0 {
+                        return None;
+                    }
+                    let closest = ray_origin + dir * t_along;
+                    Some(((pt - closest).length(), t_along))
+                };
+
+                let best_anchor = match (ray_dist_to(node_world), ray_dist_to(world_pos)) {
+                    (Some((dn, tn)), Some((dc, tc))) => {
+                        if dn <= dc {
+                            Some((dn, tn))
+                        } else {
+                            Some((dc, tc))
+                        }
+                    }
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                let Some((perp_dist, t_along)) = best_anchor else {
+                    continue;
+                };
+                if perp_dist <= STACK_SNAP_CAPTURE_RADIUS_M {
                     let better = match &best_stack {
                         None => true,
                         Some((best_perp, best_t, _)) => {
@@ -378,7 +536,7 @@ impl HangarState {
 }
 
 // -----------------------------------------------------------------------------
-// Geometry & ray-intersection helpers
+// Geometry & attachment offset helpers
 // -----------------------------------------------------------------------------
 
 /// True if a catalog part is allowed to attach radially onto a tank/core wall (fins, radial
@@ -446,202 +604,4 @@ pub(super) fn compute_snap_offset(
             [pr + nr, -0.25 * parent_def.dimensions.height, 0.0]
         }
     }
-}
-
-/// Exact ray vs finite Y-aligned capped cylinder (`x^2 + z^2 <= r^2`, `-half_h <= y <= half_h`).
-fn ray_intersect_capped_cylinder(o: Vec3, d: Vec3, r: f32, half_h: f32) -> Option<f32> {
-    let mut best_t: Option<f32> = None;
-    let r2 = r * r;
-
-    // 1. Curved side wall: (ox + t*dx)^2 + (oz + t*dz)^2 = r^2
-    let a = d.x * d.x + d.z * d.z;
-    if a > 1e-8 {
-        let b = 2.0 * (o.x * d.x + o.z * d.z);
-        let c = o.x * o.x + o.z * o.z - r2;
-        let disc = b * b - 4.0 * a * c;
-        if disc >= 0.0 {
-            let sq = disc.sqrt();
-            for t in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)] {
-                if t >= 0.0 {
-                    let y = o.y + t * d.y;
-                    if y >= -half_h && y <= half_h && best_t.map_or(true, |bt| t < bt) {
-                        best_t = Some(t);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Top & bottom circular caps at y = +/- half_h
-    if d.y.abs() > 1e-8 {
-        for cap_y in [-half_h, half_h] {
-            let t = (cap_y - o.y) / d.y;
-            if t >= 0.0 {
-                let x = o.x + t * d.x;
-                let z = o.z + t * d.z;
-                if x * x + z * z <= r2 && best_t.map_or(true, |bt| t < bt) {
-                    best_t = Some(t);
-                }
-            }
-        }
-    }
-
-    best_t
-}
-
-/// Exact analytical ray vs capped frustum/cone along Y in `[-half_h, +half_h]`
-/// with radius linearly interpolating from `r_bot` at `-half_h` to `r_top` at `+half_h`.
-fn ray_intersect_capped_frustum(
-    o: Vec3,
-    d: Vec3,
-    r_bot: f32,
-    r_top: f32,
-    half_h: f32,
-) -> Option<f32> {
-    if (r_bot - r_top).abs() < 1e-5 {
-        return ray_intersect_capped_cylinder(o, d, r_bot, half_h);
-    }
-    let mut best_t: Option<f32> = None;
-    let h = (2.0 * half_h).max(1e-5);
-    // r(y) = r0 + k * y where r0 = (r_bot + r_top)/2, k = (r_top - r_bot)/h
-    let r0 = 0.5 * (r_bot + r_top);
-    let k = (r_top - r_bot) / h;
-
-    // Side surface: (ox + t*dx)^2 + (oz + t*dz)^2 = (r0 + k*(oy + t*dy))^2
-    let p = r0 + k * o.y;
-    let q = k * d.y;
-    let a = d.x * d.x + d.z * d.z - q * q;
-    let b = 2.0 * (o.x * d.x + o.z * d.z - p * q);
-    let c = o.x * o.x + o.z * o.z - p * p;
-
-    if a.abs() > 1e-8 {
-        let disc = b * b - 4.0 * a * c;
-        if disc >= 0.0 {
-            let sq = disc.sqrt();
-            for t in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)] {
-                if t >= 0.0 {
-                    let y = o.y + t * d.y;
-                    if y >= -half_h && y <= half_h && best_t.map_or(true, |bt| t < bt) {
-                        best_t = Some(t);
-                    }
-                }
-            }
-        }
-    } else if b.abs() > 1e-8 {
-        let t = -c / b;
-        if t >= 0.0 {
-            let y = o.y + t * d.y;
-            if y >= -half_h && y <= half_h && best_t.map_or(true, |bt| t < bt) {
-                best_t = Some(t);
-            }
-        }
-    }
-
-    // Bottom and top caps with their exact radii
-    if d.y.abs() > 1e-8 {
-        for (cap_y, cap_r) in [(-half_h, r_bot), (half_h, r_top)] {
-            let t = (cap_y - o.y) / d.y;
-            if t >= 0.0 {
-                let x = o.x + t * d.x;
-                let z = o.z + t * d.z;
-                if x * x + z * z <= cap_r * cap_r && best_t.map_or(true, |bt| t < bt) {
-                    best_t = Some(t);
-                }
-            }
-        }
-    }
-
-    best_t
-}
-
-/// Exact ray vs swept fin prism matching `scene.rs` fin silhouette:
-/// X in `[0, span]`, Z in `[-thick, +thick]`, and Y in `[-half_h, half_h - sweep*(x/span)]`
-/// (leading edge sweeps back from `(0, +half_h)` to `(span, -0.15*half_h)`).
-fn ray_intersect_swept_fin(o: Vec3, d: Vec3, span: f32, half_h: f32, thick: f32) -> Option<f32> {
-    // Broad-phase AABB first
-    let t_box = ray_intersect_aabb(
-        o,
-        d,
-        Vec3::new(-0.02, -half_h, -thick),
-        Vec3::new(span, half_h, thick),
-    )?;
-    // Verify intersection against the swept leading edge plane:
-    // y <= half_h - (1.15 * half_h / span) * x  <=>  (1.15 * half_h / span) * x + y <= half_h
-    let slope = (1.15 * half_h) / span.max(1e-4);
-    let n_le = Vec3::new(slope, 1.0, 0.0);
-
-    // Clip interval [tmin, tmax] of AABB against the swept leading-edge half-space n_le · p <= half_h
-    let mut tmin = t_box;
-    let mut tmax = f32::INFINITY;
-    for axis in 0..3 {
-        let lo = match axis {
-            0 => -0.02,
-            1 => -half_h,
-            _ => -thick,
-        };
-        let hi = match axis {
-            0 => span,
-            1 => half_h,
-            _ => thick,
-        };
-        let da = d[axis];
-        if da.abs() >= 1e-8 {
-            let t0 = (lo - o[axis]) / da;
-            let t1 = (hi - o[axis]) / da;
-            tmax = tmax.min(t0.max(t1));
-        }
-    }
-
-    let denom = n_le.dot(d);
-    let rhs = half_h - n_le.dot(o);
-    if denom.abs() < 1e-8 {
-        if rhs < 0.0 {
-            return None;
-        }
-    } else {
-        let t_le = rhs / denom;
-        if denom > 0.0 {
-            tmax = tmax.min(t_le);
-        } else {
-            tmin = tmin.max(t_le);
-        }
-    }
-
-    if tmin <= tmax && tmax >= 0.0 {
-        Some(tmin.max(0.0))
-    } else {
-        None
-    }
-}
-
-/// Exact slab ray-AABB intersection returning nearest non-negative hit distance.
-fn ray_intersect_aabb(o: Vec3, d: Vec3, bmin: Vec3, bmax: Vec3) -> Option<f32> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = f32::INFINITY;
-
-    for axis in 0..3 {
-        let oa = o[axis];
-        let da = d[axis];
-        let lo = bmin[axis];
-        let hi = bmax[axis];
-        if da.abs() < 1e-8 {
-            if oa < lo || oa > hi {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / da;
-            let mut t0 = (lo - oa) * inv;
-            let mut t1 = (hi - oa) * inv;
-            if t0 > t1 {
-                std::mem::swap(&mut t0, &mut t1);
-            }
-            tmin = tmin.max(t0);
-            tmax = tmax.min(t1);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-
-    Some(tmin)
 }

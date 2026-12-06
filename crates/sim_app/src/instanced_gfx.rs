@@ -34,6 +34,33 @@ pub const TINT_MODE_HOVERED: f32 = 3.0;
 #[allow(dead_code)]
 pub const TINT_MODE_GHOST: f32 = 4.0;
 
+/// Real-time reentry plasma shell & directional thermal-glow parameters supplied per frame.
+#[derive(Debug, Clone, Copy)]
+pub struct PlasmaRenderParams {
+    /// Incoming airflow direction in local render frame (points INTO velocity vector `v_air_hat`).
+    pub airflow_dir: Vec3,
+    /// Reentry plasma intensity `[0.0..=1.0]` derived from real Sutton–Graves heat flux (> 25 kW/m²).
+    pub intensity: f32,
+    /// Current Mach number (drives real Billig shock standoff distance `0.143 * exp(3.24 / M^2)`).
+    pub mach: f32,
+    /// Atmospheric gas plasma RGB color (from `AtmosphereDef::plasma_color_rgb` in TOML!).
+    pub plasma_color: [f32; 3],
+    /// Animation time in seconds (for supersonic plasma turbulence streaming downstream).
+    pub time_s: f32,
+}
+
+impl Default for PlasmaRenderParams {
+    fn default() -> Self {
+        Self {
+            airflow_dir: Vec3::Y,
+            intensity: 0.0,
+            mach: 1.0,
+            plasma_color: [1.0, 0.56, 0.16],
+            time_s: 0.0,
+        }
+    }
+}
+
 /// One per-instance GPU transform & tint payload (80 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -300,6 +327,8 @@ uniform vec3 u_engine_light_col;
 uniform float u_hdr_enabled;
 uniform float u_shadow_enabled;
 uniform float u_time_s;
+uniform vec3 u_airflow_dir;
+uniform float u_heat_dir_strength;
 uniform sampler2D u_shadow_map;
 
 out vec4 frag_color;
@@ -476,6 +505,7 @@ void apply_instance_tint(
     inout float emissive,
     out vec3 extra_glow,
     vec4 tint,
+    vec3 n,
     float ndotv,
     float time_s
 ) {
@@ -506,19 +536,39 @@ void apply_instance_tint(
         float fresnel = pow(1.0 - clamp(ndotv, 0.0, 1.0), 2.6);
         extra_glow = tint.rgb * (0.42 + 0.75 * fresnel);
     } else {
-        // Heat / additive glow (`mode` in (0.0, 1.0])
+        // Directional windward per-part blackbody thermal glow (`mode` in (0.0, 1.0])
         float h = clamp(mode, 0.0, 1.0);
+        float windward = mix(
+            1.0,
+            0.42 + 0.88 * pow(max(dot(n, u_airflow_dir), 0.0), 0.65),
+            clamp(u_heat_dir_strength, 0.0, 1.0)
+        );
+        float eff_h = clamp(h * windward, 0.0, 1.35);
+
+        // Physical blackbody ramp: dull cherry red (h ~ 0.15) -> blazing orange (h ~ 0.5) -> yellow-white (h ~ 0.9+)
+        vec3 cherry = vec3(0.78, 0.07, 0.015);
+        vec3 orange = vec3(1.18, 0.36, 0.045);
+        vec3 yellow_white = vec3(1.85, 1.48, 0.88);
+        vec3 bb_col = mix(cherry, orange, smoothstep(0.10, 0.52, eff_h));
+        bb_col = mix(bb_col, yellow_white, smoothstep(0.52, 0.98, eff_h));
+
+        // Preserve non-thermal custom additive hues if caller packed non-red tint, else drive pure blackbody
+        float tint_max = max(tint.r, max(tint.g, tint.b));
+        float is_thermal_tint = smoothstep(0.0, 0.05, tint.r - tint.b) * smoothstep(0.001, 0.04, tint_max);
+        vec3 thermal_base = mix(tint.rgb, bb_col * eff_h, is_thermal_tint);
+
+        float albedo_heat = clamp(eff_h, 0.0, 1.0);
         albedo = clamp(
             vec3(
-                albedo.r + tint.r,
-                albedo.g * (1.0 - h * 0.38) + tint.g,
-                albedo.b * (1.0 - h * 0.68) + tint.b
+                albedo.r + thermal_base.r * 0.62,
+                albedo.g * (1.0 - albedo_heat * 0.36) + thermal_base.g * 0.58,
+                albedo.b * (1.0 - albedo_heat * 0.66) + thermal_base.b * 0.45
             ),
             0.0,
             1.0
         );
-        emissive = min(emissive + h * 0.35, 1.0);
-        extra_glow = tint.rgb * mix(0.65, 1.85, u_hdr_enabled);
+        emissive = min(emissive + albedo_heat * 0.42, 1.0);
+        extra_glow = thermal_base * mix(0.75, 2.05, u_hdr_enabled);
     }
 }
 
@@ -534,7 +584,7 @@ void main() {
     float emissive = clamp(v_color.a, 0.0, 1.0);
 
     vec3 tint_glow;
-    apply_instance_tint(albedo, emissive, tint_glow, v_tint, max(dot(n, v), 0.001), u_time_s);
+    apply_instance_tint(albedo, emissive, tint_glow, v_tint, n, max(dot(n, v), 0.001), u_time_s);
 
     // Infer plausible spacecraft material properties (metallic fuselage/nozzles vs matte painted tanks)
     float max_c = max(albedo.r, max(albedo.g, albedo.b));
@@ -684,6 +734,217 @@ void main() {
 }
 "#;
 
+/// True 3D Plasma-Shell extrusion vertex shader (`glDrawArraysInstanced`).
+///
+/// Reuses the exact same per-part static VAOs and single-frame `instance_vbo` slices to wrap
+/// ANY rocket, booster, fin, heatshield, or `.glb` contour in a Billig bow-shock + turbulent
+/// downstream plasma wake at ANY angle of attack with zero extra CPU mesh generation.
+pub const PLASMA_SHELL_VERT_SRC: &str = r#"#version 330 core
+layout (location = 0) in vec3 a_pos;
+layout (location = 1) in vec3 a_normal;
+layout (location = 2) in vec4 a_color;
+layout (location = 3) in mat4 a_model;
+layout (location = 7) in vec4 a_tint;
+
+uniform mat4 u_view_proj;
+uniform vec3 u_airflow_dir;
+uniform float u_intensity;
+uniform float u_mach;
+uniform float u_time_s;
+uniform float u_layer; // 0.0 = tight bright inner bow sheath, 1.0 = wider turbulent outer ionization sheath
+
+out float v_ndotv;
+out float v_wake_t;
+out float v_part_heat;
+out vec3 v_world_pos;
+out vec3 v_world_n;
+
+void main() {
+    vec3 world_pos = (a_model * vec4(a_pos, 1.0)).xyz;
+
+    // Exact cofactor/adjugate of upper 3x3 handles uniform & non-uniform scale cleanly
+    mat3 m = mat3(a_model);
+    vec3 c0 = cross(m[1], m[2]);
+    vec3 c1 = cross(m[2], m[0]);
+    vec3 c2 = cross(m[0], m[1]);
+    vec3 n_raw = mat3(c0, c1, c2) * a_normal;
+    vec3 world_n = normalize(length(n_raw) > 1e-6 ? n_raw : vec3(0.0, 1.0, 0.0));
+
+    float ndotv = dot(world_n, u_airflow_dir);
+
+    // Per-part exposure weight from a_tint.a (0.0 < a <= 1.0 -> per-part real temp_k heat).
+    // Leeward shadowed parts (low temp) get reduced bow-shock brightness & thickness;
+    // untinted/non-thermal parts default to a subtle baseline so rapid shock onset still wraps cleanly.
+    float part_heat = (a_tint.a > 0.001 && a_tint.a <= 1.0)
+        ? clamp(0.18 + 0.82 * a_tint.a, 0.18, 1.0)
+        : 0.35;
+
+    // Physical Billig detached bow-shock standoff correlation: delta/R = 0.143 * exp(3.24 / M^2)
+    float m2 = max(u_mach * u_mach, 2.25);
+    float billig = clamp(0.143 * exp(3.24 / m2), 0.14, 0.55);
+
+    float intensity = clamp(u_intensity, 0.0, 1.0);
+    float layer_scale = mix(1.0, 1.72, clamp(u_layer, 0.0, 1.0));
+    float part_scale = mix(0.65, 1.08, part_heat);
+
+    // Supersonic flow phase along airflow axis for dynamic wake undulation
+    float axial = dot(world_pos, u_airflow_dir);
+    vec3 lateral = world_pos - u_airflow_dir * axial;
+    float flow_phase = axial * 1.85 + dot(lateral, vec3(2.3, 1.7, 2.9)) + u_time_s * (14.0 + u_mach * 3.2);
+
+    vec3 extruded = world_pos;
+    float wake_t = 0.0;
+
+    // Windward bow-shock standoff envelope hugging 3D nose / heatshield / leading edges
+    if (ndotv > 0.0) {
+        float standoff = (0.06 + 0.24 * billig) * (0.5 + 0.5 * intensity) * layer_scale * part_scale;
+        float wind_w = smoothstep(0.0, 0.35, ndotv);
+        extruded += (world_n * 0.72 + u_airflow_dir * 0.48) * standoff * (0.55 + 0.45 * wind_w);
+    }
+
+    // Flanks & leeward faces sweep downstream along -u_airflow_dir into a fiery plasma wake
+    if (ndotv <= 0.15) {
+        float flank_blend = smoothstep(0.15, -0.18, ndotv);
+        wake_t = clamp(pow(1.0 - max(ndotv, 0.0), 1.8), 0.0, 1.0);
+        float wake_wave = 0.7 + 0.3 * sin(flow_phase + u_layer * 1.9);
+        float wake_stretch = wake_t * (1.2 + 3.8 * intensity) * wake_wave * mix(0.75, 1.38, u_layer) * part_scale;
+        float radial_expand = (0.10 + 0.25 * wake_t) * mix(0.85, 1.48, u_layer) * part_scale;
+        extruded += (-u_airflow_dir * wake_stretch + world_n * radial_expand) * flank_blend;
+        // Small transitional lip expansion across 0.0..0.15 so bow & wake join seamlessly without pinching
+        extruded += world_n * (0.04 + 0.08 * billig) * layer_scale * (1.0 - flank_blend);
+    }
+
+    v_ndotv = ndotv;
+    v_wake_t = wake_t;
+    v_part_heat = part_heat;
+    v_world_pos = extruded;
+    v_world_n = world_n;
+
+    gl_Position = u_view_proj * vec4(extruded, 1.0);
+}
+"#;
+
+/// True 3D Plasma-Shell additive volumetric fragment shader.
+///
+/// Renders animated supersonic plasma streaks, view-angle Fresnel sheath wrapping,
+/// incandescent white-gold stagnation core, atmospheric-gas mid sheath (`u_plasma_color`),
+/// and fading turbulent downstream ionization wake.
+pub const PLASMA_SHELL_FRAG_SRC: &str = r#"#version 330 core
+in float v_ndotv;
+in float v_wake_t;
+in float v_part_heat;
+in vec3 v_world_pos;
+in vec3 v_world_n;
+
+uniform vec3 u_camera_pos;
+uniform vec3 u_airflow_dir;
+uniform float u_intensity;
+uniform float u_mach;
+uniform vec3 u_plasma_color;
+uniform float u_time_s;
+uniform float u_layer;
+uniform float u_hdr_enabled;
+
+out vec4 frag_color;
+
+float plasma_hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
+}
+
+float plasma_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = plasma_hash21(i);
+    float b = plasma_hash21(i + vec2(1.0, 0.0));
+    float c = plasma_hash21(i + vec2(0.0, 1.0));
+    float d = plasma_hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float plasma_fbm(vec2 p) {
+    float v = 0.0;
+    float amp = 0.55;
+    for (int i = 0; i < 3; ++i) {
+        v += amp * plasma_noise(p);
+        p = p * 2.07 + vec2(11.3, 7.1);
+        amp *= 0.48;
+    }
+    return v;
+}
+
+void main() {
+    float intensity = clamp(u_intensity, 0.0, 1.0);
+    if (intensity <= 0.005) {
+        discard;
+    }
+
+    vec3 n = normalize(v_world_n);
+    vec3 v = normalize(u_camera_pos - v_world_pos);
+    float ndotv_view = abs(dot(n, v));
+
+    // Luminous volumetric Fresnel sheath around silhouettes without washing out the solid craft underneath
+    float fresnel = pow(1.0 - clamp(ndotv_view, 0.0, 1.0), 1.35);
+
+    // Build orthonormal basis around incoming airflow for consistent 3D supersonic streak coordinates
+    vec3 ref_axis = abs(u_airflow_dir.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 flow_u = normalize(cross(ref_axis, u_airflow_dir));
+    vec3 flow_w = cross(u_airflow_dir, flow_u);
+
+    float flow_coord = dot(v_world_pos, u_airflow_dir) + u_time_s * (18.0 + u_mach * 4.5);
+    float radial_u = dot(v_world_pos, flow_u);
+    float radial_w = dot(v_world_pos, flow_w);
+    float azimuth = atan(radial_w, radial_u);
+
+    // Animated supersonic plasma streaks streaming downstream
+    vec2 uv_primary = vec2(azimuth * 3.8 + u_layer * 2.1, flow_coord * 0.42);
+    vec2 uv_fine = vec2((radial_u + radial_w) * 1.45 - azimuth * 2.2, flow_coord * 0.88 - u_time_s * 6.5);
+    float streak_a = plasma_fbm(uv_primary);
+    float streak_b = plasma_noise(uv_fine);
+    float streaks = clamp(streak_a * 0.68 + streak_b * 0.42, 0.0, 1.0);
+    float tendril = smoothstep(0.24, 0.88, streaks);
+
+    // Zone weights: stagnation bow core -> mid atmospheric sheath -> turbulent trailing ionization wake
+    float stag_core = smoothstep(0.55, 0.92, v_ndotv);
+    float wind_zone = smoothstep(-0.08, 0.58, v_ndotv);
+    float wake_zone = smoothstep(0.15, -0.35, v_ndotv);
+
+    // Color ramp:
+    // - Stagnation core (ndotv > 0.55): HDR incandescent white-gold blended with atmospheric gas color
+    // - Mid sheath: rich atmospheric gas u_plasma_color * 1.65
+    // - Trailing ionization wake: fading turbulent plasma tendrils
+    vec3 core_col = mix(u_plasma_color * 1.85, vec3(2.2, 1.85, 1.25), 0.72);
+    vec3 mid_col = u_plasma_color * 1.65;
+    vec3 wake_col = mix(u_plasma_color * 0.95, u_plasma_color * vec3(1.15, 0.72, 0.55), 0.35) * (0.45 + 0.95 * tendril);
+
+    vec3 col = mix(wake_col, mid_col, wind_zone);
+    col = mix(col, core_col, stag_core * mix(1.0, 0.45, u_layer));
+
+    // Inner bow layer (u_layer == 0.0): crisp, bright, tight core + Fresnel edge
+    // Outer ionization layer (u_layer == 1.0): wider, softer, more turbulent halo & trailing wake
+    float inner_profile = mix(0.24, 1.0, fresnel) * (0.35 + 0.65 * wind_zone)
+        + stag_core * (0.45 + 0.40 * ndotv_view)
+        + wake_zone * tendril * (1.0 - v_wake_t * 0.55) * 0.55;
+    float outer_profile = pow(fresnel, 0.85) * (0.42 + 0.78 * tendril) * (0.45 + 0.55 * wind_zone)
+        + wake_zone * tendril * (1.0 - v_wake_t * 0.42) * 0.78;
+    float layer_profile = mix(inner_profile, outer_profile * 0.68, clamp(u_layer, 0.0, 1.0));
+
+    // Modulate by per-part heat exposure so leeward shielded parts don't emit a bright bow shock
+    float part_mask = mix(0.32, 1.0, v_part_heat);
+    float bow_flicker = 0.90 + 0.14 * sin(flow_coord * 1.3 + streak_b * 6.2831);
+    float alpha = clamp(layer_profile * intensity * part_mask * bow_flicker * mix(0.88, 0.62, u_layer), 0.0, 0.95);
+
+    if (alpha <= 0.004) {
+        discard;
+    }
+
+    float hdr_scale = mix(0.82, 1.38, u_hdr_enabled);
+    frag_color = vec4(max(col * hdr_scale, vec3(0.0)), alpha);
+}
+"#;
+
 // ============================================================================
 // GPU Resource Management & Instanced Render Passes
 // ============================================================================
@@ -705,7 +966,21 @@ struct InstancedSolidUniforms {
     hdr_enabled: Option<glow::UniformLocation>,
     shadow_enabled: Option<glow::UniformLocation>,
     time_s: Option<glow::UniformLocation>,
+    airflow_dir: Option<glow::UniformLocation>,
+    heat_dir_strength: Option<glow::UniformLocation>,
     shadow_map: Option<glow::UniformLocation>,
+}
+
+struct PlasmaShellUniforms {
+    view_proj: Option<glow::UniformLocation>,
+    camera_pos: Option<glow::UniformLocation>,
+    airflow_dir: Option<glow::UniformLocation>,
+    intensity: Option<glow::UniformLocation>,
+    mach: Option<glow::UniformLocation>,
+    plasma_color: Option<glow::UniformLocation>,
+    time_s: Option<glow::UniformLocation>,
+    layer: Option<glow::UniformLocation>,
+    hdr_enabled: Option<glow::UniformLocation>,
 }
 
 /// Persistent static GPU mesh for one `(part_id, catalog_rev)`.
@@ -729,6 +1004,8 @@ pub struct InstancedPartGfx {
     shadow_uniforms: InstancedShadowUniforms,
     solid_program: glow::Program,
     solid_uniforms: InstancedSolidUniforms,
+    plasma_program: glow::Program,
+    plasma_uniforms: PlasmaShellUniforms,
     instance_vbo: glow::Buffer,
     instance_vbo_cap: Cell<usize>,
     /// Reusable per-frame staging buffer so all batches upload in ONE orphaned transfer.
@@ -740,7 +1017,7 @@ pub struct InstancedPartGfx {
 }
 
 impl InstancedPartGfx {
-    /// Compile instanced shadow & solid PBR programs and allocate the shared streaming instance VBO.
+    /// Compile instanced shadow, solid PBR, and 3D plasma-shell programs and allocate the shared streaming instance VBO.
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let shadow_program =
@@ -756,12 +1033,25 @@ impl InstancedPartGfx {
                     return Err(e);
                 }
             };
+            let plasma_program = match compile_instanced_program(
+                gl,
+                PLASMA_SHELL_VERT_SRC,
+                PLASMA_SHELL_FRAG_SRC,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    gl.delete_program(shadow_program);
+                    gl.delete_program(solid_program);
+                    return Err(e);
+                }
+            };
 
             let instance_vbo = match gl.create_buffer() {
                 Ok(b) => b,
                 Err(e) => {
                     gl.delete_program(shadow_program);
                     gl.delete_program(solid_program);
+                    gl.delete_program(plasma_program);
                     return Err(e.to_string());
                 }
             };
@@ -782,7 +1072,20 @@ impl InstancedPartGfx {
                 hdr_enabled: gl.get_uniform_location(solid_program, "u_hdr_enabled"),
                 shadow_enabled: gl.get_uniform_location(solid_program, "u_shadow_enabled"),
                 time_s: gl.get_uniform_location(solid_program, "u_time_s"),
+                airflow_dir: gl.get_uniform_location(solid_program, "u_airflow_dir"),
+                heat_dir_strength: gl.get_uniform_location(solid_program, "u_heat_dir_strength"),
                 shadow_map: gl.get_uniform_location(solid_program, "u_shadow_map"),
+            };
+            let plasma_uniforms = PlasmaShellUniforms {
+                view_proj: gl.get_uniform_location(plasma_program, "u_view_proj"),
+                camera_pos: gl.get_uniform_location(plasma_program, "u_camera_pos"),
+                airflow_dir: gl.get_uniform_location(plasma_program, "u_airflow_dir"),
+                intensity: gl.get_uniform_location(plasma_program, "u_intensity"),
+                mach: gl.get_uniform_location(plasma_program, "u_mach"),
+                plasma_color: gl.get_uniform_location(plasma_program, "u_plasma_color"),
+                time_s: gl.get_uniform_location(plasma_program, "u_time_s"),
+                layer: gl.get_uniform_location(plasma_program, "u_layer"),
+                hdr_enabled: gl.get_uniform_location(plasma_program, "u_hdr_enabled"),
             };
 
             Ok(Self {
@@ -790,6 +1093,8 @@ impl InstancedPartGfx {
                 shadow_uniforms,
                 solid_program,
                 solid_uniforms,
+                plasma_program,
+                plasma_uniforms,
                 instance_vbo,
                 instance_vbo_cap: Cell::new(0),
                 frame_instances: RefCell::new(Vec::with_capacity(256)),
@@ -1050,6 +1355,8 @@ impl InstancedPartGfx {
         shadow_enabled: bool,
         shadow_tex: Option<glow::Texture>,
         time_s: f32,
+        airflow_dir: Vec3,
+        heat_dir_strength: f32,
         batches: &[PartInstanceBatch],
     ) {
         if batches.is_empty() {
@@ -1074,6 +1381,12 @@ impl InstancedPartGfx {
             .try_normalize()
             .unwrap_or_else(|| Vec3::new(0.75, 0.35, 0.56).normalize());
         let up = earth_up.try_normalize().unwrap_or(Vec3::Y);
+        let air = airflow_dir.try_normalize().unwrap_or(Vec3::Y);
+        let dir_strength = if heat_dir_strength.is_finite() {
+            heat_dir_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let vp = view_proj.to_cols_array();
         let lvp = light_vp.to_cols_array();
 
@@ -1132,6 +1445,12 @@ impl InstancedPartGfx {
             if let Some(loc) = &self.solid_uniforms.time_s {
                 gl.uniform_1_f32(Some(loc), time_s);
             }
+            if let Some(loc) = &self.solid_uniforms.airflow_dir {
+                gl.uniform_3_f32(Some(loc), air.x, air.y, air.z);
+            }
+            if let Some(loc) = &self.solid_uniforms.heat_dir_strength {
+                gl.uniform_1_f32(Some(loc), dir_strength);
+            }
 
             // Bind shadow map on TEXTURE3 (matches GlSceneRenderer convention, avoids PlanetGfx TEXTURE0/1)
             gl.active_texture(glow::TEXTURE3);
@@ -1165,6 +1484,134 @@ impl InstancedPartGfx {
         }
     }
 
+    /// True 3D Plasma-Shell extrusion pass (2 concentric additive sheaths: tight inner bow shock
+    /// + wider turbulent outer ionization sheath) reusing the exact same per-part VAOs and
+    /// already-uploaded single-frame `instance_vbo` slices.
+    pub fn draw_plasma_shell_pass(
+        &self,
+        gl: &glow::Context,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        params: &PlasmaRenderParams,
+        hdr_enabled: bool,
+        batches: &[PartInstanceBatch],
+    ) {
+        let intensity = if params.intensity.is_finite() {
+            params.intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if intensity <= 0.01 || batches.is_empty() {
+            return;
+        }
+
+        // Fallback upload if caller didn't pre-upload for this frame
+        if self.frame_slices.borrow().is_empty() {
+            self.upload_frame_instances(gl, batches);
+        }
+
+        let slices = self.frame_slices.borrow();
+        if slices.is_empty() {
+            return;
+        }
+        let cache = self.mesh_cache.borrow();
+        if cache.is_empty() {
+            return;
+        }
+
+        let air = params.airflow_dir.try_normalize().unwrap_or(Vec3::Y);
+        let mach = if params.mach.is_finite() {
+            params.mach.max(0.5)
+        } else {
+            1.0
+        };
+        let pcol = [
+            if params.plasma_color[0].is_finite() {
+                params.plasma_color[0].max(0.0)
+            } else {
+                1.0
+            },
+            if params.plasma_color[1].is_finite() {
+                params.plasma_color[1].max(0.0)
+            } else {
+                0.56
+            },
+            if params.plasma_color[2].is_finite() {
+                params.plasma_color[2].max(0.0)
+            } else {
+                0.16
+            },
+        ];
+        let time_s = if params.time_s.is_finite() {
+            params.time_s
+        } else {
+            0.0
+        };
+        let vp = view_proj.to_cols_array();
+
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(false);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE);
+            gl.disable(glow::CULL_FACE);
+
+            gl.use_program(Some(self.plasma_program));
+            if let Some(loc) = &self.plasma_uniforms.view_proj {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &vp);
+            }
+            if let Some(loc) = &self.plasma_uniforms.camera_pos {
+                gl.uniform_3_f32(Some(loc), camera_pos.x, camera_pos.y, camera_pos.z);
+            }
+            if let Some(loc) = &self.plasma_uniforms.airflow_dir {
+                gl.uniform_3_f32(Some(loc), air.x, air.y, air.z);
+            }
+            if let Some(loc) = &self.plasma_uniforms.intensity {
+                gl.uniform_1_f32(Some(loc), intensity);
+            }
+            if let Some(loc) = &self.plasma_uniforms.mach {
+                gl.uniform_1_f32(Some(loc), mach);
+            }
+            if let Some(loc) = &self.plasma_uniforms.plasma_color {
+                gl.uniform_3_f32(Some(loc), pcol[0], pcol[1], pcol[2]);
+            }
+            if let Some(loc) = &self.plasma_uniforms.time_s {
+                gl.uniform_1_f32(Some(loc), time_s);
+            }
+            if let Some(loc) = &self.plasma_uniforms.hdr_enabled {
+                gl.uniform_1_f32(Some(loc), if hdr_enabled { 1.0 } else { 0.0 });
+            }
+
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            // Two concentric layers: 0.0 = tight bright inner bow sheath, 1.0 = wider turbulent outer ionization sheath
+            for layer in [0.0_f32, 1.0_f32] {
+                if let Some(loc) = &self.plasma_uniforms.layer {
+                    gl.uniform_1_f32(Some(loc), layer);
+                }
+                for &(batch_idx, byte_offset, count) in slices.iter() {
+                    let Some(batch) = batches.get(batch_idx) else {
+                        continue;
+                    };
+                    let Some((rev, mesh)) = cache.get(batch.part_id.as_str()) else {
+                        continue;
+                    };
+                    if *rev != batch.catalog_rev || mesh.vertex_count <= 0 {
+                        continue;
+                    }
+
+                    gl.bind_vertex_array(Some(mesh.vao));
+                    bind_instance_attribs_at_offset(gl, byte_offset);
+                    gl.draw_arrays_instanced(glow::TRIANGLES, 0, mesh.vertex_count, count);
+                }
+            }
+
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.depth_mask(true);
+        }
+    }
+
     /// Clear cached per-frame instance slice metadata (called at end of frame so next frame always
     /// uploads fresh transforms even if a caller calls `draw_solid_pass` directly).
     pub fn end_frame(&self) {
@@ -1182,6 +1629,7 @@ impl InstancedPartGfx {
             gl.delete_buffer(self.instance_vbo);
             gl.delete_program(self.shadow_program);
             gl.delete_program(self.solid_program);
+            gl.delete_program(self.plasma_program);
         }
     }
 }
@@ -1382,5 +1830,22 @@ mod tests {
         );
         assert_eq!(large_batches.len(), 40);
         assert!(large_batches.iter().all(|b| b.instances.len() == 2));
+    }
+
+    #[test]
+    fn plasma_render_params_default_and_shader_sources_are_well_formed() {
+        let p = PlasmaRenderParams::default();
+        assert_eq!(p.airflow_dir, Vec3::Y);
+        assert_eq!(p.intensity, 0.0);
+        assert_eq!(p.mach, 1.0);
+        assert_eq!(p.plasma_color, [1.0, 0.56, 0.16]);
+        assert_eq!(p.time_s, 0.0);
+
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_airflow_dir"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_heat_dir_strength"));
+        assert!(PLASMA_SHELL_VERT_SRC.contains("0.143 * exp(3.24 / m2)"));
+        assert!(PLASMA_SHELL_VERT_SRC.contains("u_layer"));
+        assert!(PLASMA_SHELL_FRAG_SRC.contains("u_plasma_color"));
+        assert!(PLASMA_SHELL_FRAG_SRC.contains("u_hdr_enabled"));
     }
 }

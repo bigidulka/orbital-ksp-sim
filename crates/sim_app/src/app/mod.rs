@@ -2,10 +2,12 @@ mod flight_drawers;
 mod flight_hud;
 mod flight_modals;
 mod input;
+mod startup;
 mod top_bar;
 mod vab_ui;
 mod viewport;
 
+use crate::fx_solver::StatefulFxSolver;
 use crate::hangar::{DetachedSubtree, HangarState, SnapTarget};
 use crate::renderer::GlSceneRenderer;
 use crate::scene::{map_scale_for_body, OrbitCamera, SceneGeometry};
@@ -66,6 +68,7 @@ pub enum StartupScene {
     Liftoff,
     Ascent,
     Orbit,
+    Reentry,
     Map,
     SolarMap,
 }
@@ -119,8 +122,11 @@ pub struct OrbitalSimApp {
     // KSP 1 VAB direct-manipulation & floating popover state
     pub(super) dragging_part_id: Option<String>,
     pub(super) dragging_subtree: Option<DetachedSubtree>,
+    pub(super) dragging_root_lift: bool,
+    pub(super) cursor_plane_pos: glam::Vec3,
     pub(super) current_snap: Option<SnapTarget>,
     pub(super) hovered_uid: Option<u64>,
+    pub(super) hovered_parked_id: Option<u64>,
     pub(super) vab_pick_cache: Option<VabPickCacheKey>,
     pub(super) angle_snap: bool,
     pub(super) show_com: bool,
@@ -128,6 +134,10 @@ pub struct OrbitalSimApp {
     pub(super) paw_anchor: Option<Pos2>,
     pub(super) engineer_open: bool,
     pub(super) engineer_tab: EngineerTab,
+
+    // Real-time stateful 1024-particle physics FX solver & frame dt
+    pub(super) fx_solver: StatefulFxSolver,
+    pub(super) last_real_dt_s: f32,
 
     // Flight & Map KSP 1 HUD toggles + cached staging / solar-system focus / mission summary
     pub(super) flight_paused: bool,
@@ -197,8 +207,11 @@ impl OrbitalSimApp {
             toast_message: "VAB ready".into(),
             dragging_part_id: None,
             dragging_subtree: None,
+            dragging_root_lift: false,
+            cursor_plane_pos: glam::Vec3::ZERO,
             current_snap: None,
             hovered_uid: None,
+            hovered_parked_id: None,
             vab_pick_cache: None,
             angle_snap: true,
             show_com: false,
@@ -206,6 +219,8 @@ impl OrbitalSimApp {
             paw_anchor: None,
             engineer_open: false,
             engineer_tab: EngineerTab::Checklist,
+            fx_solver: StatefulFxSolver::new(),
+            last_real_dt_s: 1.0 / 60.0,
             flight_paused: false,
             show_ascent_helper: true,
             ascent_helper_user_toggled: false,
@@ -291,129 +306,6 @@ impl OrbitalSimApp {
         self.cached_flight_dv = Some(analyze_staging(&self.hangar.blueprint, &self.catalog, g_surf));
     }
 
-    fn apply_startup_scene(&mut self, startup: StartupScene) -> Result<(), String> {
-        if startup == StartupScene::Hangar {
-            return Ok(());
-        }
-
-        if self.catalog.vessels.contains_key("orbital_starter") {
-            self.hangar.load_preset("orbital_starter", &self.catalog);
-        }
-        let mut world = SimWorld::new_on_launchpad(self.catalog.clone(), &self.hangar.blueprint)?;
-        world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
-        let body_r = world.body().radius_m;
-        self.map_cam = OrbitCamera::map_default(body_r);
-        self.flight_cam = OrbitCamera::flight_default();
-        self.map_focus_body_id = None;
-
-        let dt = 1.0 / 60.0;
-        match startup {
-            StartupScene::Hangar => {}
-            StartupScene::Pad => {
-                world.step_frame(dt);
-                self.scene = AppScene::Flight;
-                self.toast_message =
-                    "On Launchpad — press Space to stage or G for Auto-Orbit".into();
-            }
-            StartupScene::Liftoff => {
-                world.vessel.throttle = 1.0;
-                world.trigger_stage();
-                for _ in 0..85 {
-                    world.step_physics_tick(dt);
-                }
-                world.step_frame(dt);
-                self.flight_cam.yaw = 0.14;
-                self.flight_cam.pitch = 0.20;
-                self.flight_cam.distance = 36.0;
-                self.flight_cam.target = glam::Vec3::new(0.0, -3.5, 0.0);
-                self.scene = AppScene::Flight;
-                self.flight_paused = true;
-                self.toast_message =
-                    "Liftoff — engines at full thrust! [Paused for inspection]".into();
-            }
-            StartupScene::Ascent => {
-                world.autopilot.enabled = true;
-                let mut ticks = 0usize;
-                while ticks < 6_000 && world.mission_time_s < 55.0 {
-                    world.step_physics_tick(dt);
-                    ticks += 1;
-                }
-                world.step_frame(dt);
-                world.autopilot.enabled = false;
-                let ascent_nose = (world.vessel.rot * glam::DVec3::Y).normalize();
-                world.sas.set_mode(sim_core::SasMode::Hold, ascent_nose);
-                self.flight_cam.yaw = 1.15;
-                self.flight_cam.pitch = 0.16;
-                self.flight_cam.distance = 22.0;
-                self.scene = AppScene::Flight;
-                self.toast_message = format!(
-                    "Ascent T+{:.0}s · Alt {:.1} km",
-                    world.mission_time_s,
-                    world.telemetry().altitude_m / 1000.0
-                );
-            }
-            StartupScene::Orbit | StartupScene::Map | StartupScene::SolarMap => {
-                world.autopilot.enabled = true;
-                let mut ticks = 0usize;
-                while ticks < 54_000 {
-                    world.step_physics_tick(dt);
-                    ticks += 1;
-                    if world.autopilot.phase == AscentPhase::OrbitAchieved {
-                        break;
-                    }
-                }
-                world.step_frame(dt);
-                // Hand control back to SAS HOLD once the startup scene reaches stable orbit
-                // so the player can immediately steer with WASD or click any SAS mode!
-                world.autopilot.enabled = false;
-                let orbit_nose = (world.vessel.rot * glam::DVec3::Y).normalize();
-                world.sas.set_mode(sim_core::SasMode::Hold, orbit_nose);
-                self.flight_cam.yaw = 0.72;
-                self.flight_cam.pitch = 0.42;
-                self.flight_cam.distance = 13.5;
-                self.scene = if startup == StartupScene::Map || startup == StartupScene::SolarMap {
-                    let _ = world.plan_lunar_transfer("selene");
-                    self.show_ascent_helper = false;
-                    self.ascent_helper_user_toggled = true;
-                    if startup == StartupScene::SolarMap {
-                        self.map_focus_body_id = Some("sol".to_string());
-                        self.map_cam.yaw = 0.75;
-                        self.map_cam.pitch = 0.56;
-                        self.map_cam.distance = 95_000.0;
-                        self.show_maneuver_planner = false;
-                    } else {
-                        self.map_cam.distance = (body_r as f32 / 1000.0) * 32.0;
-                        self.show_maneuver_planner = true;
-                    }
-                    AppScene::Map
-                } else {
-                    AppScene::Flight
-                };
-                self.toast_message = format!(
-                    "Stable Orbit · Ap {:.0} km / Pe {:.0} km",
-                    world.orbit.apoapsis_alt_m / 1000.0,
-                    world.orbit.periapsis_alt_m / 1000.0
-                );
-            }
-        }
-
-        self.prev_active_engines = world
-            .vessel
-            .parts
-            .iter()
-            .filter(|p| p.engine_active && !p.engine_flameout && p.current_throttle > 0.01)
-            .count();
-        self.prev_stage_count = world.vessel.parts.len();
-        self.prev_orbit_achieved = world.autopilot.phase == AscentPhase::OrbitAchieved;
-        self.last_event_seq = world.event_seq;
-        self.was_airborne = !world.vessel.landed;
-        self.mission_summary_open = false;
-        self.mission_summary_dismissed = false;
-        self.world = Some(world);
-        self.refresh_flight_dv_cache();
-        Ok(())
-    }
-
     pub(super) fn hot_reload_catalog(&mut self) {
         self.audio.trigger(SoundEvent::UiClick);
         match self.catalog.reload() {
@@ -444,9 +336,11 @@ impl OrbitalSimApp {
             self.hangar.cancel_subtree_grab(sub);
         }
         self.dragging_part_id = None;
+        self.dragging_root_lift = false;
         self.current_snap = None;
         self.paw_anchor = None;
         self.vab_pick_cache = None;
+        self.fx_solver.reset();
 
         if let Err(e) = self.catalog.validate_vessel(&self.hangar.blueprint) {
             self.hangar.status_message = format!("Cannot launch invalid vessel: {e}");
@@ -649,6 +543,7 @@ impl eframe::App for OrbitalSimApp {
         let now = Instant::now();
         let real_dt = (now - self.last_frame_instant).as_secs_f64().clamp(1e-4, 0.05);
         self.last_frame_instant = now;
+        self.last_real_dt_s = real_dt as f32;
         self.anim_time_s += real_dt as f32;
         let inst_fps = (1.0 / real_dt) as f32;
         self.fps_smooth = self.fps_smooth * 0.92 + inst_fps * 0.08;

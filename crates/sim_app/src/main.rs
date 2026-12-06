@@ -1,5 +1,6 @@
 mod app;
 mod ascent_hud;
+mod fx_solver;
 mod glb_loader;
 mod hangar;
 mod instanced_gfx;
@@ -59,10 +60,11 @@ fn parse_start_scene(args: &[String]) -> Result<StartupScene, String> {
                 "liftoff" => Ok(StartupScene::Liftoff),
                 "ascent" | "flight" => Ok(StartupScene::Ascent),
                 "orbit" => Ok(StartupScene::Orbit),
+                "reentry" => Ok(StartupScene::Reentry),
                 "map" => Ok(StartupScene::Map),
                 "sol" | "solar" => Ok(StartupScene::SolarMap),
                 other => Err(format!(
-                    "Unknown --start-scene '{other}' (expected hangar|pad|liftoff|ascent|orbit|map|sol)"
+                    "Unknown --start-scene '{other}' (expected hangar|pad|liftoff|ascent|orbit|reentry|map|sol)"
                 )),
             };
         }

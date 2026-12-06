@@ -1016,6 +1016,7 @@ pub fn generate_launchpad_smoke_particles(
 ///
 /// Peaks sharply around `Mach 0.94..1.08` when `atmo_density > 0.08` kg/m^3 and cleanly
 /// produces zero particles in vacuum or far outside the transonic regime.
+#[allow(dead_code)]
 pub fn generate_mach_vapor_particles(
     vessel_origin: Vec3,
     nose_dir: Vec3,

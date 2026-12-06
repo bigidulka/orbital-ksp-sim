@@ -547,4 +547,129 @@ impl HangarState {
         self.ensure_valid_selection();
         self.status_message = format!("Discarded {count} part(s).");
     }
+
+    // -------------------------------------------------------------------------
+    // One-Click Re-Root (KSP 1 Tool)
+    // -------------------------------------------------------------------------
+
+    /// Re-root the vessel onto `new_root_uid` by reversing parent-child links along the path from
+    /// `new_root_uid` up to the old root. Preserves every part's exact 3D world position, flips
+    /// `Top <-> Bottom` attach modes on reversed stack edges, and pushes one atomic undo step.
+    ///
+    /// Returns `false` if `new_root_uid` does not exist, is already the root, has radial symmetry
+    /// (`symmetry_count > 1`), or lies beneath a symmetric radial parent.
+    pub fn reroot_to_part(&mut self, new_root_uid: u64, catalog: &GameCatalog) -> bool {
+        let Some(target_idx) = self
+            .blueprint
+            .parts
+            .iter()
+            .position(|p| p.uid == new_root_uid)
+        else {
+            return false;
+        };
+        let target = &self.blueprint.parts[target_idx];
+        if target.parent_uid.is_none() {
+            return false;
+        }
+        if target.symmetry_count != 1 || target.attach_mode == AttachMode::Radial {
+            self.status_message = "Re-root requires a 1× stack-attached part.".into();
+            return false;
+        }
+
+        let by_uid: HashMap<u64, usize> = self
+            .blueprint
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.uid, i))
+            .collect();
+
+        // Walk upward from new_root_uid -> old_root_uid, validating no cycles or radial splits.
+        let mut path: Vec<u64> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut cursor = Some(new_root_uid);
+        while let Some(uid) = cursor {
+            if !seen.insert(uid) {
+                return false;
+            }
+            let Some(&idx) = by_uid.get(&uid) else {
+                return false;
+            };
+            let inst = &self.blueprint.parts[idx];
+            if inst.symmetry_count != 1 {
+                self.status_message = "Cannot re-root across a symmetric radial group.".into();
+                return false;
+            }
+            if inst.parent_uid.is_some() && inst.attach_mode == AttachMode::Radial {
+                self.status_message = "Re-root requires a stack chain back to root.".into();
+                return false;
+            }
+            path.push(uid);
+            cursor = inst.parent_uid;
+        }
+
+        if path.len() < 2 {
+            return false;
+        }
+
+        // Record the exact pre-reroot 3D world position of the new root so every part stays at
+        // its exact VAB world coordinate!
+        let positions = sim_core::craft::compute_vessel_local_positions(&self.blueprint);
+        let new_root_world = positions.get(&new_root_uid).copied().unwrap_or_default();
+
+        // Snapshot original edges `(child_uid -> (parent_uid, attach_mode, local_offset))`
+        // along `path = [new_root, ..., old_root]`.
+        let orig_edges: Vec<(u64, u64, AttachMode, [f64; 3])> = path
+            .windows(2)
+            .map(|pair| {
+                let child_uid = pair[0];
+                let parent_uid = pair[1];
+                let c = &self.blueprint.parts[by_uid[&child_uid]];
+                (child_uid, parent_uid, c.attach_mode, c.local_offset)
+            })
+            .collect();
+
+        self.push_undo();
+
+        // Promote new_root_uid to Root at its exact pre-reroot world position.
+        let new_root_idx = by_uid[&new_root_uid];
+        self.blueprint.parts[new_root_idx].parent_uid = None;
+        self.blueprint.parts[new_root_idx].attach_mode = AttachMode::Root;
+        self.blueprint.parts[new_root_idx].local_offset = [
+            new_root_world.x,
+            new_root_world.y,
+            new_root_world.z,
+        ];
+        self.blueprint.parts[new_root_idx].symmetry_count = 1;
+
+        // Reverse each edge along the path: old parent becomes child of old child with flipped
+        // attach mode (`Top <-> Bottom`) and negated `local_offset`.
+        for (old_child_uid, old_parent_uid, old_mode, old_offset) in orig_edges {
+            let p_idx = by_uid[&old_parent_uid];
+            let flipped_mode = match old_mode {
+                AttachMode::Top => AttachMode::Bottom,
+                AttachMode::Bottom => AttachMode::Top,
+                AttachMode::Radial => AttachMode::Radial,
+                AttachMode::Root => AttachMode::Bottom,
+            };
+            self.blueprint.parts[p_idx].parent_uid = Some(old_child_uid);
+            self.blueprint.parts[p_idx].attach_mode = flipped_mode;
+            self.blueprint.parts[p_idx].local_offset =
+                [-old_offset[0], -old_offset[1], -old_offset[2]];
+        }
+
+        // Keep root first in `parts` for clean serialization & inspector ergonomics.
+        if new_root_idx != 0 {
+            let root_part = self.blueprint.parts.remove(new_root_idx);
+            self.blueprint.parts.insert(0, root_part);
+        }
+
+        self.selected_uid = Some(new_root_uid);
+        let label = catalog
+            .part(&self.blueprint.parts[0].part_id)
+            .map(|d| d.name.as_str())
+            .unwrap_or(self.blueprint.parts[0].part_id.as_str());
+        self.status_message = format!("Re-rooted vessel onto {} (#{new_root_uid}).", label);
+        true
+    }
 }

@@ -70,6 +70,8 @@ max_altitude_m = 90000.0
 scale_height_m = 7000.0
 molar_mass_kg_mol = 0.04345
 adiabatic_index = 1.29
+humidity = 0.12
+plasma_color_rgb = [0.88, 0.36, 0.82]
 # Dense 5 atm Venus/Eve-like CO2/N2 greenhouse atmosphere (90 km top).
 layers = [
     { altitude_m = 0.0,     pressure_pa = 506625.00, density_kg_m3 = 6.489064, temperature_k = 408.00 },
@@ -116,6 +118,8 @@ max_altitude_m = 70000.0
 scale_height_m = 5600.0
 molar_mass_kg_mol = 0.0289644
 adiabatic_index = 1.4
+humidity = 0.65
+plasma_color_rgb = [1.0, 0.58, 0.18]
 # Piecewise tabular atmospheric profile (altitude_m, pressure_pa, density_kg_m3, temperature_k)
 # Interpolated log-linearly in pressure/density and linearly in temperature.
 layers = [
@@ -197,6 +201,8 @@ max_altitude_m = 50000.0
 scale_height_m = 5700.0
 molar_mass_kg_mol = 0.04334
 adiabatic_index = 1.30
+humidity = 0.02
+plasma_color_rgb = [0.96, 0.22, 0.36]
 # Thin 0.067 atm Mars/Duna-like CO2 atmosphere (50 km top) — great for aerobraking & parachutes.
 layers = [
     { altitude_m = 0.0,     pressure_pa = 6788.80, density_kg_m3 = 0.141549, temperature_k = 250.00 },
@@ -255,6 +261,8 @@ max_altitude_m = 200000.0
 scale_height_m = 20000.0
 molar_mass_kg_mol = 0.00222
 adiabatic_index = 1.43
+humidity = 0.25
+plasma_color_rgb = [0.46, 0.74, 1.0]
 # Deep 200 km H2/He gas giant atmosphere (15 atm at cloud-deck datum).
 layers = [
     { altitude_m = 0.0,      pressure_pa = 1519875.00, density_kg_m3 = 2.029068, temperature_k = 200.00 },
@@ -295,6 +303,8 @@ max_altitude_m = 50000.0
 scale_height_m = 4800.0
 molar_mass_kg_mol = 0.02896
 adiabatic_index = 1.40
+humidity = 0.78
+plasma_color_rgb = [1.0, 0.58, 0.20]
 # Breathable-style 0.60 atm N2/O2 ocean-moon atmosphere (50 km top).
 layers = [
     { altitude_m = 0.0,     pressure_pa = 60795.00, density_kg_m3 = 0.770016, temperature_k = 275.00 },

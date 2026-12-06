@@ -1458,6 +1458,7 @@ pub enum PawAction {
     None,
     Changed,
     GrabSubtree,
+    ReRoot,
     Duplicated,
     Deleted,
     Closed,
@@ -1668,10 +1669,20 @@ pub fn draw_part_action_window(
                                 !is_root,
                                 egui::Button::new(egui::RichText::new("Detach").color(KSP_CYAN)),
                             )
-                            .on_hover_text("Grab this part & all child parts to re-attach elsewhere (KSP 1 subtree move)")
-                            .on_disabled_hover_text("Cannot detach root pod");
+                            .on_hover_text("Grab this part & all child parts to move or park in mid-air")
+                            .on_disabled_hover_text("Drag root pod directly with LMB to lift the rocket");
                         if grab_btn.clicked() {
                             result = PawAction::GrabSubtree;
+                        }
+
+                        if !is_root && inst.symmetry_count <= 1 && inst.attach_mode != AttachMode::Radial {
+                            if ui
+                                .button(egui::RichText::new("Root").color(KSP_AMBER))
+                                .on_hover_text("Make this part the new root (KSP Re-Root tool)")
+                                .clicked()
+                            {
+                                result = PawAction::ReRoot;
+                            }
                         }
 
                         let dup_btn = ui

@@ -29,6 +29,14 @@ fn default_ambient_temp_k() -> f64 {
     288.15
 }
 
+/// Detected axial aerodynamic cross-section expansion shoulder along the vessel body axis (+Y = nose).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MachShoulder {
+    pub y_body_m: f32,
+    pub radius_m: f32,
+    pub step_strength: f32,
+}
+
 /// Dynamic composite mass properties in vessel local frame (+Y = nose).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +62,12 @@ pub struct MassProperties {
     pub sas_capable: bool,
     pub bottom_extent_m: f64,
     pub top_extent_m: f64,
+    /// Top aerodynamic cross-section expansion shoulders (sorted by `step_strength` descending)
+    /// used to anchor physically sized transonic Mach condensation cones.
+    pub mach_shoulders: [MachShoulder; 4],
+    pub mach_shoulder_count: u8,
+    /// Maximum outer body envelope radius (m) across attached structural/radial parts.
+    pub max_radius_m: f64,
 }
 
 impl Default for MassProperties {
@@ -77,6 +91,9 @@ impl Default for MassProperties {
             sas_capable: false,
             bottom_extent_m: -1.0,
             top_extent_m: 1.0,
+            mach_shoulders: [MachShoulder::default(); 4],
+            mach_shoulder_count: 0,
+            max_radius_m: 0.625,
         }
     }
 }
@@ -118,6 +135,12 @@ pub struct RuntimePart {
     /// Current engine throttle output [0..1] (smoothly spooled; used for thrust & plume rendering).
     #[serde(default)]
     pub current_throttle: f64,
+    /// Instantaneous 3D airflow windward exposure [0.0 = shadowed in wake, 1.0 = fully exposed].
+    #[serde(default)]
+    pub windward_exposure: f32,
+    /// Live ablator burn rate on this tick (kg/s) for GPU ablation sparks & plume coupling.
+    #[serde(default)]
+    pub ablation_rate_kg_s: f32,
 }
 
 /// Active multi-stage spacecraft with rigid-body kinematics, real propellant flow, and staging.
@@ -234,6 +257,8 @@ impl Vessel {
                 temperature_k: 288.15,
                 ablator_kg,
                 current_throttle: 0.0,
+                windward_exposure: 0.0,
+                ablation_rate_kg_s: 0.0,
             });
         }
 
@@ -638,6 +663,9 @@ impl Vessel {
             1.0 / inertia_diag.z,
         );
 
+        let (mach_shoulders, mach_shoulder_count, max_radius_m) =
+            extract_mach_shoulders(&self.parts, catalog, bottom_extent, top_extent);
+
         self.mass_props = MassProperties {
             total_mass_kg: total_mass,
             dry_mass_kg: dry_mass,
@@ -665,6 +693,9 @@ impl Vessel {
             } else {
                 1.0
             },
+            mach_shoulders,
+            mach_shoulder_count,
+            max_radius_m,
         };
     }
 
@@ -1549,6 +1580,216 @@ pub fn compute_vessel_local_positions(blueprint: &VesselBlueprint) -> HashMap<u6
     cache
 }
 
+/// Build the axial outer radius envelope `R(y)` from attached parts (nose `+Y` -> tail `-Y`)
+/// and detect up to 4 real aerodynamic cross-section expansion shoulders (nosecone base, capsule
+/// shoulder, fairing/stage radius jump, radial booster nose, or fin root), sorted by
+/// `step_strength` descending. Always emits at least 1 shoulder for any non-empty craft so every
+/// flyable vessel has physically sized Mach condensation anchors.
+fn extract_mach_shoulders(
+    parts: &[RuntimePart],
+    catalog: &GameCatalog,
+    bottom_extent: f64,
+    top_extent: f64,
+) -> ([MachShoulder; 4], u8, f64) {
+    let mut shoulders = [MachShoulder::default(); 4];
+    if parts.is_empty() || !bottom_extent.is_finite() || !top_extent.is_finite() {
+        return (shoulders, 0, 0.625);
+    }
+
+    const BINS: usize = 64;
+    let span = (top_extent - bottom_extent).max(0.1);
+    let dy = span / BINS as f64;
+    let mut envelope = [0.0_f64; BINS];
+    let mut max_radius_m = 0.0_f64;
+    let mut widest_y = 0.5 * (top_extent + bottom_extent);
+    let mut widest_r = 0.0_f64;
+
+    // 1. Rasterize each part's axial radius profile R(y) into the 64-bin envelope
+    //    (bin 0 = top/nose, bin BINS-1 = bottom/tail, marching nose -> tail).
+    for p in parts {
+        let Some(def) = catalog.part(&p.part_id) else {
+            continue;
+        };
+        if p.part_id.contains("landing_leg") {
+            continue;
+        }
+        let h = def.dimensions.height.max(0.05);
+        let y_top = p.vessel_pos.y + 0.5 * h;
+        let y_bot = p.vessel_pos.y - 0.5 * h;
+        let lat_offset = (p.vessel_pos.x * p.vessel_pos.x + p.vessel_pos.z * p.vessel_pos.z).sqrt();
+        let is_fin = def.dimensions.kind == ShapeKind::Fin;
+
+        // Effective radial reach from the vessel centerline:
+        // - Centerline/radial bodies: lateral offset + local cone/frustum radius R(t).
+        // - Fins: root offset + span contribution (scaled conservatively for 3D condensation collar).
+        let r_top_outer = if is_fin {
+            lat_offset + def.dimensions.radius_top * 0.45
+        } else {
+            lat_offset + def.dimensions.radius_top
+        };
+        let r_bot_outer = if is_fin {
+            lat_offset + def.dimensions.radius_bottom * 0.65
+        } else {
+            lat_offset + def.dimensions.radius_bottom
+        };
+        let part_max_r = r_top_outer.max(r_bot_outer);
+        if part_max_r > max_radius_m {
+            max_radius_m = part_max_r;
+        }
+        if part_max_r > widest_r {
+            widest_r = part_max_r;
+            widest_y = if r_bot_outer >= r_top_outer {
+                y_bot + 0.15 * h
+            } else {
+                y_top - 0.15 * h
+            };
+        }
+
+        let b_start = (((top_extent - y_top) / dy).floor() as isize).clamp(0, (BINS - 1) as isize)
+            as usize;
+        let b_end = (((top_extent - y_bot) / dy).ceil() as isize).clamp(0, (BINS - 1) as isize)
+            as usize;
+        for b in b_start..=b_end {
+            let y_bin = top_extent - (b as f64 + 0.5) * dy;
+            let t = ((y_top - y_bin) / h).clamp(0.0, 1.0);
+            let r_local = r_top_outer + (r_bot_outer - r_top_outer) * t;
+            if r_local > envelope[b] {
+                envelope[b] = r_local;
+            }
+        }
+    }
+
+    let max_radius_m = max_radius_m.max(0.25);
+
+    // 2. Collect candidate expansion shoulders from both:
+    //    (a) Discrete part transitions (tapered cone/frustum bases, stage radius jumps, radial booster
+    //        noses, and fin roots)
+    //    (b) Continuous R(y) envelope upward jumps marching nose -> tail
+    let mut candidates: Vec<MachShoulder> = Vec::with_capacity(16);
+
+    for p in parts {
+        let Some(def) = catalog.part(&p.part_id) else {
+            continue;
+        };
+        if p.part_id.contains("landing_leg") {
+            continue;
+        }
+        let h = def.dimensions.height.max(0.05);
+        let y_top = p.vessel_pos.y + 0.5 * h;
+        let y_bot = p.vessel_pos.y - 0.5 * h;
+        let lat_offset = (p.vessel_pos.x * p.vessel_pos.x + p.vessel_pos.z * p.vessel_pos.z).sqrt();
+        let is_fin = def.dimensions.kind == ShapeKind::Fin;
+
+        if is_fin {
+            // Swept fin leading-edge / root expansion shoulder
+            let fin_r = lat_offset + def.dimensions.radius_bottom * 0.60;
+            let dr = (def.dimensions.radius_bottom - def.dimensions.radius_top).max(0.15);
+            let sym_boost = (p.symmetry_count.max(1) as f64 / 4.0).clamp(0.5, 1.25);
+            let strength = ((dr / max_radius_m) * 0.85 * sym_boost).clamp(0.08, 1.0);
+            candidates.push(MachShoulder {
+                y_body_m: (p.vessel_pos.y - 0.15 * h) as f32,
+                radius_m: fin_r as f32,
+                step_strength: strength as f32,
+            });
+            continue;
+        }
+
+        // Tapered nosecone / capsule / interstage frustum expanding downward (r_bottom > r_top)
+        if def.dimensions.radius_bottom > def.dimensions.radius_top + 0.06 {
+            let dr = def.dimensions.radius_bottom - def.dimensions.radius_top;
+            let r_outer = lat_offset + def.dimensions.radius_bottom;
+            let slope = (dr / h).clamp(0.12, 2.5);
+            let strength =
+                ((dr / max_radius_m) * (0.65 + 0.55 * slope.min(1.5))).clamp(0.12, 1.2);
+            candidates.push(MachShoulder {
+                y_body_m: (y_bot + 0.12 * h) as f32,
+                radius_m: r_outer as f32,
+                step_strength: strength as f32,
+            });
+        }
+
+        // Radial side-mounted booster/tank nose protruding outside the core at its top station
+        if lat_offset > 0.25 {
+            let b_above = (((top_extent - (y_top + 0.15)) / dy).floor() as isize)
+                .clamp(0, (BINS - 1) as isize) as usize;
+            let r_outer = lat_offset + def.dimensions.max_radius();
+            let r_prev = envelope[b_above];
+            if r_outer > r_prev + 0.08 {
+                let dr = r_outer - r_prev;
+                let strength = ((dr / max_radius_m) * 1.1).clamp(0.15, 1.2);
+                candidates.push(MachShoulder {
+                    y_body_m: (y_top - 0.10 * h) as f32,
+                    radius_m: r_outer as f32,
+                    step_strength: strength as f32,
+                });
+            }
+        }
+    }
+
+    // Scan envelope R(y) nose -> tail for step jumps between stacked stages (e.g. 1.25m -> 1.8m/2.5m tank)
+    let mut running_prev_r = envelope[0];
+    for b in 1..BINS {
+        let r_now = envelope[b];
+        let dr = r_now - running_prev_r;
+        if dr > 0.05 * max_radius_m && dr > 0.04 {
+            let y_here = top_extent - (b as f64 + 0.5) * dy;
+            let local_step = (r_now - envelope[b - 1]).max(0.0);
+            let sharpness = if local_step > 0.03 { 1.15 } else { 0.75 };
+            let strength = ((dr / max_radius_m) * sharpness).clamp(0.10, 1.2);
+            candidates.push(MachShoulder {
+                y_body_m: y_here as f32,
+                radius_m: r_now as f32,
+                step_strength: strength as f32,
+            });
+        }
+        // Track a lightly damped upstream envelope so gradual tapers still accumulate a shoulder
+        running_prev_r = running_prev_r.max(r_now);
+    }
+
+    // 3. Sort strongest first, then deduplicate shoulders closer than min_sep_m along Y
+    candidates.sort_by(|a, b| {
+        b.step_strength
+            .partial_cmp(&a.step_strength)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.radius_m
+                    .partial_cmp(&a.radius_m)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let min_sep_m = (span * 0.09).clamp(0.45, 2.2) as f32;
+    let mut count = 0usize;
+    for cand in candidates {
+        if count >= 4 {
+            break;
+        }
+        if !cand.y_body_m.is_finite() || !cand.radius_m.is_finite() || cand.radius_m <= 0.05 {
+            continue;
+        }
+        let too_close = shoulders[..count]
+            .iter()
+            .any(|s| (s.y_body_m - cand.y_body_m).abs() < min_sep_m);
+        if too_close {
+            continue;
+        }
+        shoulders[count] = cand;
+        count += 1;
+    }
+
+    // Guarantee at least 1 shoulder at the craft's widest station (even for a single cylinder/pod).
+    if count == 0 {
+        shoulders[0] = MachShoulder {
+            y_body_m: widest_y as f32,
+            radius_m: max_radius_m as f32,
+            step_strength: 0.65,
+        };
+        count = 1;
+    }
+
+    (shoulders, count as u8, max_radius_m)
+}
+
 /// True if a part has a streamlined aerodynamic nose profile (cone/frustum aero fairing or conical pod).
 #[inline]
 fn is_streamlined_nose(def: &PartDef) -> bool {
@@ -1761,6 +2002,81 @@ mod tests {
             (decoded.monoprop_remaining_kg(&catalog) - vessel.monoprop_remaining_kg(&catalog))
                 .abs()
                 < 1e-6
+        );
+    }
+
+    #[test]
+    fn mach_shoulders_extract_real_geometry_from_blueprint() {
+        let catalog = test_catalog();
+
+        // 1. Multi-stage rocket (`orbital_starter`): nose parachute cone -> Mk1 pod shoulder ->
+        //    1.25m-to-1.8m decoupler/booster jump -> delta fin roots.
+        let starter_bp = catalog
+            .vessels
+            .get("orbital_starter")
+            .expect("orbital_starter blueprint");
+        let starter = Vessel::from_blueprint(starter_bp, &catalog).expect("build orbital_starter");
+        let mp = starter.mass_props;
+        assert!(
+            mp.mach_shoulder_count >= 2 && mp.mach_shoulder_count <= 4,
+            "multi-stage orbital_starter should detect 2..=4 shoulders, got {}",
+            mp.mach_shoulder_count
+        );
+        assert!(
+            mp.max_radius_m >= 0.90,
+            "orbital_starter max_radius_m should reflect wide booster/fins (>=0.90m), got {}",
+            mp.max_radius_m
+        );
+        let active = &mp.mach_shoulders[..mp.mach_shoulder_count as usize];
+        for w in active.windows(2) {
+            assert!(
+                w[0].step_strength >= w[1].step_strength - 1e-6,
+                "mach_shoulders must be sorted by step_strength descending: {:?}",
+                active
+            );
+        }
+        for s in active {
+            assert!(
+                (s.y_body_m as f64) >= mp.bottom_extent_m - 0.1
+                    && (s.y_body_m as f64) <= mp.top_extent_m + 0.1,
+                "shoulder y={} outside vessel bounds [{}..{}]",
+                s.y_body_m,
+                mp.bottom_extent_m,
+                mp.top_extent_m
+            );
+            assert!(s.radius_m > 0.25 && s.step_strength > 0.05);
+        }
+
+        // 2. Minimal single-part cylinder (`probe_octo`): still emits at least 1 shoulder at widest station
+        let single_bp = VesselBlueprint {
+            name: "Single Probe".into(),
+            description: String::new(),
+            target_body_id: "terran".into(),
+            parts: vec![PartInstance {
+                uid: 1,
+                part_id: "probe_octo".into(),
+                parent_uid: None,
+                attach_mode: AttachMode::Root,
+                local_offset: [0.0, 0.0, 0.0],
+                symmetry_count: 1,
+                stage_index: 0,
+                fuel_fill_ratio: 1.0,
+            }],
+        };
+        let probe = Vessel::from_blueprint(&single_bp, &catalog).expect("build single probe");
+        assert!(
+            probe.mass_props.mach_shoulder_count >= 1,
+            "even a single cylindrical probe must have >=1 Mach shoulder"
+        );
+        assert!(
+            (probe.mass_props.max_radius_m - 0.50).abs() < 0.05,
+            "probe_octo max_radius_m should be ~0.50 m, got {}",
+            probe.mass_props.max_radius_m
+        );
+        assert!(
+            (probe.mass_props.mach_shoulders[0].radius_m - 0.50).abs() < 0.08,
+            "fallback shoulder radius should match widest station (~0.50 m), got {}",
+            probe.mass_props.mach_shoulders[0].radius_m
         );
     }
 }
