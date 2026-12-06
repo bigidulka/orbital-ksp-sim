@@ -1,3 +1,4 @@
+mod agent_ctl;
 mod app;
 mod ascent_hud;
 mod fx_solver;
@@ -54,23 +55,28 @@ fn parse_start_scene(args: &[String]) -> Result<StartupScene, String> {
         };
 
         if let Some(v) = val {
-            return match v.to_ascii_lowercase().as_str() {
-                "hangar" | "vab" => Ok(StartupScene::Hangar),
-                "pad" | "launchpad" => Ok(StartupScene::Pad),
-                "liftoff" => Ok(StartupScene::Liftoff),
-                "ascent" | "flight" => Ok(StartupScene::Ascent),
-                "orbit" => Ok(StartupScene::Orbit),
-                "reentry" => Ok(StartupScene::Reentry),
-                "map" => Ok(StartupScene::Map),
-                "sol" | "solar" => Ok(StartupScene::SolarMap),
-                other => Err(format!(
-                    "Unknown --start-scene '{other}' (expected hangar|pad|liftoff|ascent|orbit|reentry|map|sol)"
-                )),
-            };
+            return crate::agent_ctl::parse_startup_scene_name(v);
         }
         i += 1;
     }
     Ok(StartupScene::Hangar)
+}
+
+fn parse_ctl_sock(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--ctl-sock" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| "Missing value for --ctl-sock <path>".to_string())?;
+            return Ok(Some(PathBuf::from(next)));
+        } else if let Some(rest) = arg.strip_prefix("--ctl-sock=") {
+            return Ok(Some(PathBuf::from(rest)));
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 /// Headless end-to-end verification exercising TOML load, hot-reload, Hangar VAB + 3D magnetic
@@ -278,12 +284,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let data_dir = locate_data_dir();
 
+    if args.get(1).map(String::as_str) == Some("ctl") {
+        match crate::agent_ctl::run_ctl_cli(&args[2..]) {
+            Ok(true) => return Ok(()),
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('"', "\\\""));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.get(1).map(String::as_str) == Some("headless")
+        || args.get(1).map(String::as_str) == Some("--headless-script")
+    {
+        match crate::agent_ctl::run_headless_cli(data_dir, &args[2..]) {
+            Ok(true) => return Ok(()),
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('"', "\\\""));
+                std::process::exit(1);
+            }
+        }
+    }
+
     if args.iter().any(|a| a == "--smoke-test" || a == "--smoke") {
         run_smoke_test(data_dir).map_err(|e| format!("Smoke test failed: {e}"))?;
         return Ok(());
     }
 
     let start_scene = parse_start_scene(&args)?;
+    let ctl_sock_path = parse_ctl_sock(&args)?;
+    let ctl_server = match ctl_sock_path {
+        Some(p) => Some(crate::agent_ctl::CtlServer::bind(p)?),
+        None => None,
+    };
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -295,14 +330,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
+    let mut ctl_server_opt = ctl_server;
     eframe::run_native(
         "orbital-ksp-sim",
         native_options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(
-                OrbitalSimApp::new_with_startup(cc, data_dir.clone(), start_scene)
-                    .expect("Failed to initialize orbital-ksp-sim"),
+                OrbitalSimApp::new_with_startup_and_ctl(
+                    cc,
+                    data_dir.clone(),
+                    start_scene,
+                    ctl_server_opt.take(),
+                )
+                .expect("Failed to initialize orbital-ksp-sim"),
             ))
         }),
     )?;

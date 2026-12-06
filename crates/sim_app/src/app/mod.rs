@@ -98,7 +98,7 @@ pub(super) struct VabPickCacheKey {
 
 /// Cached background-vessel orbital trajectories for Map mode (avoids `sample_trajectory(96)` 60×/sec).
 #[derive(Default)]
-pub(super) struct MapBgOrbitCache {
+pub(crate) struct MapBgOrbitCache {
     pub last_refresh_met_s: f64,
     pub body_id: String,
     pub vessel_count: usize,
@@ -106,40 +106,40 @@ pub(super) struct MapBgOrbitCache {
 }
 
 pub struct OrbitalSimApp {
-    pub(super) catalog: Arc<GameCatalog>,
-    pub(super) data_dir: PathBuf,
-    pub(super) career: CareerState,
+    pub(crate) catalog: Arc<GameCatalog>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) career: CareerState,
     career_tab: career_ui::CareerTab,
     pub(super) show_career_drawer: bool,
     pub(super) show_subassemblies: bool,
     pub(super) subassembly_name_input: String,
-    pub(super) pause_menu_open: bool,
-    pub(super) settings_open: bool,
-    pub(super) ui_settings: pause_settings::UiSettingsState,
-    pub(super) interplanetary_plan: Option<InterplanetaryTransferPlan>,
-    pub(super) scene: AppScene,
-    pub(super) hangar: HangarState,
-    pub(super) world: Option<SimWorld>,
-    pub(super) hangar_cam: OrbitCamera,
-    pub(super) flight_cam: OrbitCamera,
-    pub(super) map_cam: OrbitCamera,
+    pub(crate) pause_menu_open: bool,
+    pub(crate) settings_open: bool,
+    pub(crate) ui_settings: pause_settings::UiSettingsState,
+    pub(crate) interplanetary_plan: Option<InterplanetaryTransferPlan>,
+    pub(crate) scene: AppScene,
+    pub(crate) hangar: HangarState,
+    pub(crate) world: Option<SimWorld>,
+    pub(crate) hangar_cam: OrbitCamera,
+    pub(crate) flight_cam: OrbitCamera,
+    pub(crate) map_cam: OrbitCamera,
     pub(super) gl_renderer: Arc<Mutex<Option<GlSceneRenderer>>>,
     /// Reusable GPU scene geometry buffer (P0-2: zero per-frame Vec reallocations!).
     pub(super) reusable_geo: Arc<Mutex<SceneGeometry>>,
     pub(super) last_frame_instant: Instant,
-    pub(super) fps_smooth: f32,
+    pub(crate) fps_smooth: f32,
     pub(super) anim_time_s: f32,
-    pub(super) toast_message: String,
+    pub(crate) toast_message: String,
 
     // KSP 1 VAB direct-manipulation & floating popover state
-    pub(super) dragging_part_id: Option<String>,
-    pub(super) dragging_subtree: Option<DetachedSubtree>,
+    pub(crate) dragging_part_id: Option<String>,
+    pub(crate) dragging_subtree: Option<DetachedSubtree>,
     pub(super) dragging_root_lift: bool,
     pub(super) cursor_plane_pos: glam::Vec3,
     pub(super) current_snap: Option<SnapTarget>,
     pub(super) hovered_uid: Option<u64>,
     pub(super) hovered_parked_id: Option<u64>,
-    pub(super) vab_pick_cache: Option<VabPickCacheKey>,
+    pub(crate) vab_pick_cache: Option<VabPickCacheKey>,
     pub(super) angle_snap: bool,
     pub(super) show_com: bool,
     pub(super) show_cop: bool,
@@ -148,27 +148,28 @@ pub struct OrbitalSimApp {
     pub(super) engineer_tab: EngineerTab,
 
     // Real-time stateful 1024-particle physics FX solver & frame dt
-    pub(super) fx_solver: StatefulFxSolver,
+    pub(crate) fx_solver: StatefulFxSolver,
     pub(super) last_real_dt_s: f32,
 
     // Flight & Map KSP 1 HUD toggles + cached staging / solar-system focus / mission summary
-    pub(super) flight_paused: bool,
+    pub(crate) flight_paused: bool,
     pub(super) show_ascent_helper: bool,
     pub(super) ascent_helper_user_toggled: bool,
     pub(super) show_telemetry_card: bool,
     pub(super) show_maneuver_planner: bool,
     pub(super) show_fleet_docking: bool,
-    pub(super) target_orbit_alt_m: f64,
+    pub(crate) target_orbit_alt_m: f64,
     /// `None` = follow active vessel's current SOI primary (`world.body_id`); `Some(id)` = focused body.
-    pub(super) map_focus_body_id: Option<String>,
+    pub(crate) map_focus_body_id: Option<String>,
     pub(super) ordered_solar_bodies: Vec<String>,
     pub(super) cached_flight_dv: Option<VesselDeltaVSummary>,
-    pub(super) map_bg_orbit_cache: MapBgOrbitCache,
+    pub(crate) map_bg_orbit_cache: MapBgOrbitCache,
     pub(super) last_event_seq: u64,
     pub(super) mission_summary_open: bool,
     pub(super) mission_summary_dismissed: bool,
     pub(super) was_airborne: bool,
-    pub(super) quicksave_path: PathBuf,
+    pub(crate) quicksave_path: PathBuf,
+    pub(crate) ctl_server: Option<crate::agent_ctl::CtlServer>,
 
     // Real-time procedural DSP audio engine & edge-detection trackers
     pub(super) audio: AudioEngine,
@@ -185,19 +186,31 @@ impl OrbitalSimApp {
         Self::new_with_startup(cc, data_dir, StartupScene::Hangar)
     }
 
-    pub fn new_with_startup(
+    pub fn new_with_startup(cc: &eframe::CreationContext<'_>, data_dir: PathBuf, startup: StartupScene) -> Result<Self, String> {
+        Self::new_internal(cc.gl.as_deref(), data_dir, startup, None)
+    }
+
+    pub fn new_with_startup_and_ctl(
         cc: &eframe::CreationContext<'_>,
         data_dir: PathBuf,
         startup: StartupScene,
+        ctl_server: Option<crate::agent_ctl::CtlServer>,
+    ) -> Result<Self, String> {
+        Self::new_internal(cc.gl.as_deref(), data_dir, startup, ctl_server)
+    }
+
+    pub fn new_headless(data_dir: PathBuf, startup: StartupScene) -> Result<Self, String> {
+        Self::new_internal(None, data_dir, startup, None)
+    }
+
+    fn new_internal(
+        gl: Option<&glow::Context>,
+        data_dir: PathBuf,
+        startup: StartupScene,
+        ctl_server: Option<crate::agent_ctl::CtlServer>,
     ) -> Result<Self, String> {
         let catalog = GameCatalog::load_from_dir(&data_dir).map_err(|e| e.to_string())?;
-        let gl_renderer = if let Some(gl) = cc.gl.as_ref() {
-            let r = GlSceneRenderer::new(gl)?;
-            Arc::new(Mutex::new(Some(r)))
-        } else {
-            Arc::new(Mutex::new(None))
-        };
-
+        let gl_renderer = Arc::new(Mutex::new(match gl { Some(g) => Some(GlSceneRenderer::new(g)?), None => None }));
         let home_radius = catalog.home_body().map(|b| b.radius_m).unwrap_or(600_000.0);
         let hangar = HangarState::new(&catalog);
         let ordered_solar_bodies = build_solar_system_order(&catalog);
@@ -206,76 +219,43 @@ impl OrbitalSimApp {
         let mut ui_settings = pause_settings::UiSettingsState::default();
         ui_settings.career_mode = career.mode == CareerMode::Career;
         let quicksave_path = sim_core::WorldSnapshot::quicksave_path(&data_dir);
-
         let mut app = Self {
-            catalog,
-            data_dir,
-            career,
-            career_tab: career_ui::CareerTab::Science,
-            show_career_drawer: false,
-            show_subassemblies: false,
-            subassembly_name_input: "Booster Stage".into(),
-            pause_menu_open: false,
-            settings_open: false,
-            ui_settings,
-            interplanetary_plan: None,
-            scene: AppScene::Hangar,
-            hangar,
-            world: None,
-            hangar_cam: OrbitCamera::hangar_default(),
-            flight_cam: OrbitCamera::flight_default(),
-            map_cam: OrbitCamera::map_default(home_radius),
-            gl_renderer,
-            reusable_geo: Arc::new(Mutex::new(SceneGeometry::default())),
-            last_frame_instant: Instant::now(),
-            fps_smooth: 60.0,
-            anim_time_s: 0.0,
-            toast_message: "VAB ready".into(),
-            dragging_part_id: None,
-            dragging_subtree: None,
-            dragging_root_lift: false,
-            cursor_plane_pos: glam::Vec3::ZERO,
-            current_snap: None,
-            hovered_uid: None,
-            hovered_parked_id: None,
-            vab_pick_cache: None,
-            angle_snap: true,
-            show_com: false,
-            show_cop: false,
-            paw_anchor: None,
-            engineer_open: false,
-            engineer_tab: EngineerTab::Checklist,
-            fx_solver: StatefulFxSolver::new(),
-            last_real_dt_s: 1.0 / 60.0,
-            flight_paused: false,
-            show_ascent_helper: true,
-            ascent_helper_user_toggled: false,
-            show_telemetry_card: false,
-            show_maneuver_planner: false,
-            show_fleet_docking: false,
-            target_orbit_alt_m: 135_000.0,
-            map_focus_body_id: None,
-            ordered_solar_bodies,
-            cached_flight_dv: None,
-            map_bg_orbit_cache: MapBgOrbitCache::default(),
-            last_event_seq: 0,
-            mission_summary_open: false,
-            mission_summary_dismissed: false,
-            was_airborne: false,
-            quicksave_path,
-            audio,
-            audio_volume: 0.65,
-            audio_muted: false,
-            prev_active_engines: 0,
-            prev_orbit_achieved: false,
-            prev_stage_count: 0,
+            catalog, data_dir, career, career_tab: career_ui::CareerTab::Science,
+            show_career_drawer: false, show_subassemblies: false, subassembly_name_input: "Booster Stage".into(),
+            pause_menu_open: false, settings_open: false, ui_settings, interplanetary_plan: None,
+            scene: AppScene::Hangar, hangar, world: None, hangar_cam: OrbitCamera::hangar_default(),
+            flight_cam: OrbitCamera::flight_default(), map_cam: OrbitCamera::map_default(home_radius),
+            gl_renderer, reusable_geo: Arc::new(Mutex::new(SceneGeometry::default())),
+            last_frame_instant: Instant::now(), fps_smooth: 60.0, anim_time_s: 0.0, toast_message: "VAB ready".into(),
+            dragging_part_id: None, dragging_subtree: None, dragging_root_lift: false,
+            cursor_plane_pos: glam::Vec3::ZERO, current_snap: None, hovered_uid: None, hovered_parked_id: None,
+            vab_pick_cache: None, angle_snap: true, show_com: false, show_cop: false, paw_anchor: None,
+            engineer_open: false, engineer_tab: EngineerTab::Checklist, fx_solver: StatefulFxSolver::new(),
+            last_real_dt_s: 1.0 / 60.0, flight_paused: false, show_ascent_helper: true,
+            ascent_helper_user_toggled: false, show_telemetry_card: false, show_maneuver_planner: false,
+            show_fleet_docking: false, target_orbit_alt_m: 135_000.0, map_focus_body_id: None,
+            ordered_solar_bodies, cached_flight_dv: None, map_bg_orbit_cache: MapBgOrbitCache::default(),
+            last_event_seq: 0, mission_summary_open: false, mission_summary_dismissed: false,
+            was_airborne: false, quicksave_path, ctl_server, audio, audio_volume: 0.65, audio_muted: false,
+            prev_active_engines: 0, prev_orbit_achieved: false, prev_stage_count: 0,
         };
-
         app.apply_startup_scene(startup)?;
         Ok(app)
     }
 
-    pub(super) fn effective_map_focus_id(&self) -> String {
+    pub(crate) fn apply_startup_scene_pub(&mut self, startup: StartupScene) -> Result<(), String> {
+        self.apply_startup_scene(startup)
+    }
+
+    pub(crate) fn save_career_pub(&mut self) {
+        self.save_career();
+    }
+
+    pub(crate) fn run_all_onboard_science_pub(&mut self) -> (usize, f64) {
+        self.run_all_onboard_science()
+    }
+
+    pub(crate) fn effective_map_focus_id(&self) -> String {
         if let Some(id) = &self.map_focus_body_id {
             if self.catalog.body(id).is_some() {
                 return id.clone();
@@ -288,7 +268,7 @@ impl OrbitalSimApp {
             .unwrap_or_else(|| "terran".into())
     }
 
-    pub(super) fn set_map_focus(&mut self, body_id: Option<String>) {
+    pub(crate) fn set_map_focus(&mut self, body_id: Option<String>) {
         let target_id = body_id
             .clone()
             .or_else(|| self.world.as_ref().map(|w| w.body_id.clone()))
@@ -322,7 +302,7 @@ impl OrbitalSimApp {
         self.audio.trigger(SoundEvent::UiClick);
     }
 
-    pub(super) fn refresh_flight_dv_cache(&mut self) {
+    pub(crate) fn refresh_flight_dv_cache(&mut self) {
         let g_surf = self
             .world
             .as_ref()
@@ -357,7 +337,7 @@ impl OrbitalSimApp {
         }
     }
 
-    pub(super) fn launch_current_vessel(&mut self) {
+    pub(crate) fn launch_current_vessel(&mut self) {
         if let Some(sub) = self.dragging_subtree.take() {
             self.hangar.cancel_subtree_grab(sub);
         }
@@ -565,7 +545,7 @@ impl OrbitalSimApp {
         });
     }
 
-    pub(super) fn trigger_quicksave(&mut self) {
+    pub(crate) fn trigger_quicksave(&mut self) {
         if let Some(world) = &mut self.world {
             match world.quicksave_to_path(&self.quicksave_path) {
                 Ok(()) => {
@@ -578,7 +558,7 @@ impl OrbitalSimApp {
         }
     }
 
-    pub(super) fn trigger_quickload(&mut self) {
+    pub(crate) fn trigger_quickload(&mut self) {
         match SimWorld::quickload_from_path(self.catalog.clone(), &self.quicksave_path) {
             Ok(restored) => {
                 self.map_cam = OrbitCamera::map_default(restored.body().radius_m);
@@ -598,7 +578,7 @@ impl OrbitalSimApp {
         }
     }
 
-    pub(super) fn apply_ui_settings(&mut self) {
+    pub(crate) fn apply_ui_settings(&mut self) {
         if let Ok(guard) = self.gl_renderer.lock() {
             if let Some(r) = guard.as_ref() {
                 r.set_graphics_settings(GraphicsSettings {
@@ -656,6 +636,7 @@ impl eframe::App for OrbitalSimApp {
         self.fps_smooth = self.fps_smooth * 0.92 + (1.0 / real_dt) as f32 * 0.08;
 
         self.handle_keyboard(ctx, real_dt);
+        self.poll_ctl_commands(ctx);
 
         if matches!(self.scene, AppScene::Flight | AppScene::Map) && !self.flight_paused && !self.pause_menu_open {
             let completed = if let Some(world) = &mut self.world {
@@ -691,6 +672,7 @@ impl eframe::App for OrbitalSimApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.ctl_server = None;
         if let Some(gl) = gl {
             if let Ok(mut guard) = self.gl_renderer.lock() {
                 if let Some(r) = guard.take() {
