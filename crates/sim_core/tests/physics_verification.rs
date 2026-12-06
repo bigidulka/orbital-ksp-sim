@@ -945,3 +945,344 @@ fn parachute_descent_and_soft_touchdown_vs_hard_impact() {
         w_crash.step_physics_tick(dt);
     }
 }
+
+#[test]
+fn aerodynamic_breakup_snaps_long_rocket_on_broadside_max_q() {
+    let catalog = GameCatalog::load_from_dir(data_dir()).unwrap();
+    let starter = catalog.vessels.get("orbital_starter").unwrap();
+    let body = catalog.body("terran").unwrap().clone();
+    let omega = DVec3::new(0.0, body.angular_velocity_rad_s(), 0.0);
+    let dt = 1.0 / 60.0;
+
+    // Helper: spawn full 2-stage Orbital Starter flying at 7 km altitude, 390 m/s (~28-35 kPa Max-Q)
+    let spawn_max_q = |aoa_deg: f64| -> SimWorld {
+        let mut world = SimWorld::new_on_launchpad(catalog.clone(), starter).unwrap();
+        let alt_m = 7_000.0;
+        let up = DVec3::X;
+        let east = DVec3::Y.cross(up).normalize(); // -Z
+        let north = up.cross(east).normalize(); // +Y
+
+        let pos = up * (body.radius_m + alt_m);
+        let v_air = up * 390.0; // vertical supersonic climb at Max-Q
+        world.vessel.pos = pos;
+        world.vessel.vel = v_air + omega.cross(pos);
+
+        // Rotate nose by `aoa_deg` away from velocity vector (+X -> tilt toward east)
+        let aoa_rad = aoa_deg.to_radians();
+        let nose = (up * aoa_rad.cos() + east * aoa_rad.sin()).normalize();
+        let side = nose.cross(north).normalize_or(east);
+        let z_axis = side.cross(nose).normalize();
+        let rot = DQuat::from_mat3(&glam::DMat3::from_cols(side, nose, z_axis)).normalize();
+
+        world.vessel.rot = rot;
+        world.vessel.ang_vel = DVec3::ZERO;
+        world.vessel.landed = false;
+        world.sas.set_mode(SasMode::Off, nose);
+        world
+    };
+
+    // 1. Normal prograde flight at Max-Q (0 deg AoA): stays completely intact, stress_ratio << 1.0
+    let mut w_prograde = spawn_max_q(0.0);
+    let parts_init = w_prograde.vessel.parts.len();
+    for _ in 0..60 {
+        w_prograde.step_physics_tick(dt);
+    }
+    assert_eq!(
+        w_prograde.vessel.parts.len(),
+        parts_init,
+        "Normal prograde Max-Q flight must NOT break the rocket"
+    );
+    assert!(
+        w_prograde.last_aero_stress_ratio < 0.25,
+        "Prograde Max-Q stress ratio should be tiny, got {:.3}",
+        w_prograde.last_aero_stress_ratio
+    );
+    assert!(
+        w_prograde.explosions.is_empty(),
+        "Prograde Max-Q must not emit explosions"
+    );
+
+    // 2. Violent broadside 45° AoA at supersonic Max-Q for > 0.35 s: snaps structurally + emits explosion!
+    let mut w_snap = spawn_max_q(45.0);
+    let mut snapped = false;
+    let mut peak_stress = 0.0_f64;
+    for _ in 0..60 {
+        // Hold violent 45° broadside orientation against the airflow to sustain Max-Q bending load
+        let up = w_snap.vessel.pos.normalize();
+        let east = DVec3::Y.cross(up).normalize();
+        let north = up.cross(east).normalize();
+        let v_air = up * 390.0;
+        w_snap.vessel.vel = v_air + omega.cross(w_snap.vessel.pos);
+        let aoa_rad = 45.0_f64.to_radians();
+        let nose = (up * aoa_rad.cos() + east * aoa_rad.sin()).normalize();
+        let side = nose.cross(north).normalize_or(east);
+        let z_axis = side.cross(nose).normalize();
+        w_snap.vessel.rot = DQuat::from_mat3(&glam::DMat3::from_cols(side, nose, z_axis)).normalize();
+        w_snap.vessel.ang_vel = DVec3::ZERO;
+
+        w_snap.step_physics_tick(dt);
+        peak_stress = peak_stress.max(w_snap.last_aero_stress_ratio);
+        if w_snap.vessel.parts.len() < parts_init {
+            snapped = true;
+            break;
+        }
+    }
+
+    assert!(
+        peak_stress >= 1.0,
+        "Broadside 45° supersonic Max-Q must push aero_stress_ratio >= 1.0, got {peak_stress:.3}"
+    );
+    assert!(
+        snapped && w_snap.vessel.parts.len() < parts_init,
+        "Broadside 45° supersonic Max-Q must snap a non-root structural part"
+    );
+    assert!(
+        w_snap
+            .drain_recent_events()
+            .iter()
+            .any(|e| e.kind == FlightEventKind::StructuralFailure),
+        "Aerodynamic breakup must record FlightEventKind::StructuralFailure"
+    );
+    assert!(
+        !w_snap.explosions.is_empty(),
+        "Aerodynamic breakup must emit an ExplosionRecord at the snapped joint"
+    );
+    assert!(
+        w_snap.mission_stats.parts_lost > 0,
+        "MissionStats.parts_lost must increment on structural breakup"
+    );
+}
+
+#[test]
+fn landing_legs_toggle_changes_touchdown_envelope() {
+    let catalog = GameCatalog::load_from_dir(data_dir()).unwrap();
+    let body = catalog.body("terran").unwrap().clone();
+    let omega = DVec3::new(0.0, body.angular_velocity_rad_s(), 0.0);
+    let dt = 1.0 / 60.0;
+
+    // Compact lander with 4 radial landing legs
+    let lander_bp = VesselBlueprint {
+        name: "Leg Envelope Lander".into(),
+        description: String::new(),
+        target_body_id: "terran".into(),
+        parts: vec![
+            PartInstance {
+                uid: 1,
+                part_id: "pod_lander_can".into(),
+                parent_uid: None,
+                attach_mode: AttachMode::Root,
+                local_offset: [0.0, 0.0, 0.0],
+                symmetry_count: 1,
+                stage_index: 0,
+                fuel_fill_ratio: 1.0,
+            },
+            PartInstance {
+                uid: 2,
+                part_id: "tank_methalox_med".into(),
+                parent_uid: Some(1),
+                attach_mode: AttachMode::Bottom,
+                local_offset: [0.0, -2.325, 0.0],
+                symmetry_count: 1,
+                stage_index: 1,
+                fuel_fill_ratio: 0.2,
+            },
+            PartInstance {
+                uid: 3,
+                part_id: "landing_leg_lt1".into(),
+                parent_uid: Some(2),
+                attach_mode: AttachMode::Radial,
+                local_offset: [0.625, -1.25, 0.0],
+                symmetry_count: 4,
+                stage_index: 1,
+                fuel_fill_ratio: 1.0,
+            },
+        ],
+    };
+
+    // Helper: drop lander cleanly onto the flat KSC plateau at ~12 m/s touchdown velocity
+    let drop_at_12ms = |deploy_legs: bool| -> SimWorld {
+        let mut world = SimWorld::new_on_launchpad(catalog.clone(), &lander_bp).unwrap();
+        assert!(world.vessel.has_landing_legs());
+        assert!(
+            world.vessel.landing_legs_deployed,
+            "Vessel with legs should start deployed on launchpad"
+        );
+        let drag_deployed = world.vessel.mass_props.effective_drag_area;
+        if !deploy_legs {
+            let new_state = world.toggle_landing_legs();
+            assert!(!new_state, "toggle_landing_legs should retract legs");
+            let drag_retracted = world.vessel.mass_props.effective_drag_area;
+            assert!(
+                drag_deployed > drag_retracted + 0.30,
+                "Deployed legs must add +0.35 m^2 drag (deployed={drag_deployed:.3}, retracted={drag_retracted:.3})"
+            );
+            assert!(
+                world
+                    .drain_recent_events()
+                    .iter()
+                    .any(|e| e.kind == FlightEventKind::LandingGear),
+                "Toggling landing legs must record FlightEventKind::LandingGear"
+            );
+        }
+
+        let com_above =
+            (world.vessel.mass_props.com_body.y - world.vessel.mass_props.bottom_extent_m).max(0.5);
+        let pad_alt = body.launch_site.as_ref().map(|s| s.altitude_m).unwrap_or(10.0);
+        // Drop from 0.25 m above deck at 12.0 m/s downward so impact occurs at ~12.0-12.2 m/s
+        let drop_r = body.radius_m + pad_alt + com_above + 0.25;
+        let up = DVec3::X;
+        world.vessel.pos = up * drop_r;
+        world.vessel.vel = omega.cross(world.vessel.pos) - up * 12.0;
+        world.vessel.landed = false;
+
+        for _ in 0..300 {
+            world.step_physics_tick(dt);
+            if world.vessel.landed || world.vessel.parts.len() < 3 {
+                break;
+            }
+        }
+        world
+    };
+
+    // 1. Retracted legs at 12 m/s -> exceeds 9.0 m/s bare hull limit and breaks bottom part!
+    let w_retracted = drop_at_12ms(false);
+    assert!(
+        w_retracted.vessel.parts.len() < 3 || w_retracted.vessel.destroyed,
+        "Retracted landing legs at 12 m/s must fail (limit 9.0 m/s), parts={}",
+        w_retracted.vessel.parts.len()
+    );
+    assert!(
+        w_retracted
+            .drain_recent_events()
+            .iter()
+            .any(|e| e.kind == FlightEventKind::Impact),
+        "Retracted 12 m/s touchdown must record FlightEventKind::Impact"
+    );
+
+    // 2. Deployed legs at 12 m/s -> safely within 14.5 m/s leg limit, lands intact with Touchdown!
+    let w_deployed = drop_at_12ms(true);
+    assert_eq!(
+        w_deployed.vessel.parts.len(),
+        3,
+        "Deployed landing legs must survive 12 m/s touchdown completely intact"
+    );
+    assert!(
+        w_deployed.vessel.landed && !w_deployed.vessel.destroyed,
+        "Deployed landing legs must settle cleanly into landed state"
+    );
+    assert!(
+        w_deployed
+            .drain_recent_events()
+            .iter()
+            .any(|e| e.kind == FlightEventKind::Touchdown),
+        "Deployed 12 m/s landing must emit FlightEventKind::Touchdown"
+    );
+    let telem = w_deployed.telemetry();
+    assert!(telem.has_landing_legs && telem.landing_legs_deployed);
+}
+
+#[test]
+fn ocean_splashdown_sets_splashed_and_tracks_mission_stats() {
+    let catalog = GameCatalog::load_from_dir(data_dir()).unwrap();
+    let body = catalog.body("terran").unwrap().clone();
+    let omega = DVec3::new(0.0, body.angular_velocity_rad_s(), 0.0);
+    let dt = 1.0 / 60.0;
+
+    let chute_bp = VesselBlueprint {
+        name: "Ocean Splashdown Capsule".into(),
+        description: String::new(),
+        target_body_id: "terran".into(),
+        parts: vec![
+            PartInstance {
+                uid: 1,
+                part_id: "pod_mk1".into(),
+                parent_uid: None,
+                attach_mode: AttachMode::Root,
+                local_offset: [0.0, 0.0, 0.0],
+                symmetry_count: 1,
+                stage_index: 0,
+                fuel_fill_ratio: 1.0,
+            },
+            PartInstance {
+                uid: 2,
+                part_id: "parachute_mk16".into(),
+                parent_uid: Some(1),
+                attach_mode: AttachMode::Top,
+                local_offset: [0.0, 0.805, 0.0],
+                symmetry_count: 1,
+                stage_index: 0,
+                fuel_fill_ratio: 1.0,
+            },
+        ],
+    };
+
+    let mut world = SimWorld::new_on_launchpad(catalog.clone(), &chute_bp).unwrap();
+    // Place capsule 8.0 km east of launchpad (well past the ~4.2 km coastline, over 0.0 m ocean)
+    let pad_dir = world.launchpad_up_body_fixed;
+    let east = DVec3::Y.cross(pad_dir).normalize();
+    let ocean_dir = (pad_dir + east * (8_000.0 / body.radius_m)).normalize();
+    let h_ocean = terrain_height_at(&body, ocean_dir, pad_dir);
+    assert!(
+        h_ocean <= 0.05,
+        "Expected ocean at 0.0 m 8 km east of KSC, got {h_ocean:.3} m"
+    );
+
+    let drop_alt_m = 1_200.0;
+    let drop_pos = ocean_dir * (body.radius_m + drop_alt_m);
+    world.vessel.pos = drop_pos;
+    world.vessel.vel = omega.cross(drop_pos) - ocean_dir * 65.0;
+    let north = ocean_dir.cross(east).normalize();
+    world.vessel.rot = DQuat::from_mat3(&glam::DMat3::from_cols(east, ocean_dir, -north)).normalize();
+    world.vessel.ang_vel = DVec3::ZERO;
+    world.vessel.landed = false;
+
+    // Stage recovery parachute
+    world.trigger_stage();
+
+    for _ in 0..18_000 {
+        world.step_physics_tick(dt);
+        if world.vessel.landed || world.vessel.destroyed {
+            break;
+        }
+    }
+
+    let telem = world.telemetry();
+    assert!(
+        world.vessel.landed && world.vessel.splashed && !world.vessel.destroyed,
+        "Capsule over eastern ocean under parachute must safely splash down (landed={}, splashed={}, destroyed={})",
+        world.vessel.landed,
+        world.vessel.splashed,
+        world.vessel.destroyed
+    );
+    assert!(telem.splashed, "FlightTelemetry.splashed must be true after splashdown");
+    assert!(
+        world
+            .drain_recent_events()
+            .iter()
+            .any(|e| e.kind == FlightEventKind::Splashdown),
+        "Ocean landing must record FlightEventKind::Splashdown"
+    );
+    assert!(
+        world.event_seq >= 2,
+        "event_seq must monotonically increment across stage + splashdown events, got {}",
+        world.event_seq
+    );
+    assert!(
+        world.mission_stats.max_altitude_m >= 1_150.0,
+        "MissionStats.max_altitude_m must record drop altitude (~1200 m), got {:.1}",
+        world.mission_stats.max_altitude_m
+    );
+    assert!(
+        world.mission_stats.max_speed_m_s >= 60.0,
+        "MissionStats.max_speed_m_s must track peak flight speed, got {:.1}",
+        world.mission_stats.max_speed_m_s
+    );
+    assert!(
+        world.mission_stats.stages_fired >= 1,
+        "MissionStats.stages_fired must record parachute stage activation"
+    );
+    assert_eq!(
+        world.mission_stats.parts_lost, 0,
+        "Clean splashdown must lose 0 parts"
+    );
+}

@@ -3,8 +3,8 @@ pub mod part_meshes;
 
 use self::part_meshes::{get_or_build_part_mesh, stamp_cached_mesh, MeshTint};
 use crate::particles_gfx::{
-    generate_ascent_cloud_particles, generate_launchpad_smoke_particles,
-    generate_mach_vapor_particles, SoftParticle,
+    generate_ascent_cloud_particles, generate_explosion_particles,
+    generate_launchpad_smoke_particles, generate_mach_vapor_particles, SoftParticle,
 };
 use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
@@ -240,6 +240,7 @@ pub fn build_hangar_scene_v2(
             0.0,
             Vec3::ZERO,
             0.0,
+            true,
         );
     }
 
@@ -599,7 +600,37 @@ pub fn build_flight_scene(
             p_ratio,
             v_surface_l,
             anim_time_s,
+            world.vessel.landing_legs_deployed,
         );
+    }
+
+    // 2c. Active Explosion Fireballs, Soot Clouds & Ballistic Sparks (from `SimWorld::explosions`)
+    let local_up = (world_to_local * up_d).as_vec3().normalize_or(Vec3::Y);
+    for exp in &world.explosions {
+        let age_s = (world.mission_time_s - exp.time_s) as f32;
+        if !(0.0..=5.5).contains(&age_s) {
+            continue;
+        }
+        let exp_rel = (world_to_local * (exp.world_pos - world.vessel.pos)).as_vec3();
+        if exp_rel.length() > 15_000.0 {
+            continue;
+        }
+        generate_explosion_particles(
+            exp_rel,
+            local_up,
+            exp.radius_m,
+            age_s,
+            exp.id,
+            &mut geo.particles,
+        );
+        // Flash dynamic orange-white light from fresh detonations!
+        if age_s < 1.1 {
+            let flash = (1.0 - age_s / 1.1).powi(2) * 5.0;
+            if flash > geo.engine_light_col.x {
+                geo.engine_light_pos = exp_rel;
+                geo.engine_light_col = Vec3::new(1.15 * flash, 0.58 * flash, 0.16 * flash);
+            }
+        }
     }
 
     // 3. Reentry / Hypersonic Plasma Bow Shock wrapping the leading face along airflow vector v_air_hat
@@ -751,6 +782,7 @@ fn append_debris_body(
                 0.0,
                 Vec3::ZERO,
                 0.0,
+                false,
             );
         }
     }
@@ -769,6 +801,7 @@ fn append_runtime_part_meshes(
     pressure_ratio: f32,
     v_air_local: Vec3,
     anim_time_s: f32,
+    landing_legs_deployed: bool,
 ) {
     let sym = part.symmetry_count.max(1) as usize;
     let base_pos = part.vessel_pos.as_vec3();
@@ -776,6 +809,7 @@ fn append_runtime_part_meshes(
     let base_angle = base_pos.z.atan2(base_pos.x);
 
     let cached = get_or_build_part_mesh(def, catalog_rev);
+    let is_retracted_leg = !landing_legs_deployed && def.id.contains("landing_leg");
 
     for k in 0..sym {
         let angle = if sym > 1 {
@@ -788,9 +822,18 @@ fn append_runtime_part_meshes(
         } else {
             base_pos
         };
+        // Retracted landing legs fold sleekly upward flush against the tank hull!
+        let leg_fold = if is_retracted_leg {
+            Mat4::from_translation(Vec3::new(-0.14, 0.35, 0.0))
+                * Mat4::from_rotation_z(0.68)
+                * Mat4::from_scale(Vec3::new(0.45, 0.85, 0.72))
+        } else {
+            Mat4::IDENTITY
+        };
         let part_mat = vessel_mat
             * Mat4::from_translation(pos)
-            * Mat4::from_rotation_y(-angle);
+            * Mat4::from_rotation_y(-angle)
+            * leg_fold;
 
         stamp_cached_mesh(solid, &cached, part_mat, tint);
 

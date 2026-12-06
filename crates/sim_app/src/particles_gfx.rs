@@ -1124,6 +1124,107 @@ pub fn generate_ascent_cloud_particles(
     }
 }
 
+/// Generate a dramatic multi-layer HDR fireball, expanding dark smoke cloud, and fiery sparks
+/// for one active `ExplosionRecord` (age `0.0..=5.5 s` since detonation).
+pub fn generate_explosion_particles(
+    origin_local: Vec3,
+    up_local: Vec3,
+    base_radius_m: f32,
+    age_s: f32,
+    seed_id: u64,
+    out: &mut Vec<SoftParticle>,
+) {
+    if !origin_local.is_finite() || !age_s.is_finite() || age_s < 0.0 || age_s > 5.5 {
+        return;
+    }
+    let up = up_local.try_normalize().unwrap_or(Vec3::Y);
+    let r_base = base_radius_m.clamp(1.2, 18.0);
+    let age_norm = (age_s / 5.5).clamp(0.0, 1.0);
+    let base_seed = ((seed_id as u32).wrapping_mul(2654435761)) ^ 0x517C_C1B7;
+
+    // 1. Expanding blazing fireball + billowing soot/smoke plumes (24 volumetric puffs)
+    const PUFFS: usize = 24;
+    for i in 0..PUFFS {
+        let s = base_seed.wrapping_add((i as u32) * 37);
+        let r0 = hash_f32(s);
+        let r1 = hash_f32(s + 1);
+        let r2 = hash_f32(s + 2);
+        let r3 = hash_f32(s + 3);
+
+        let theta = r0 * TAU;
+        let phi = (r1 * 2.0 - 1.0).acos();
+        let dir = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+
+        // Rapid initial blast expansion slowing into buoyant rising mushroom plume
+        let blast_r = r_base * (0.45 + 2.8 * (1.0 - (-age_s * 1.65).exp())) * (0.55 + 0.75 * r2);
+        let rise = up * (age_s * age_s * 1.45 + age_s * 2.6 * r3);
+        let pos = origin_local + dir * blast_r + rise;
+
+        let radius = r_base * (0.65 + 1.55 * age_norm) * (0.65 + 0.65 * r2);
+        // Blazing white-orange core in first 0.9s -> dark charred smoke thereafter
+        let fire_t = (1.0 - (age_s / (1.05 + 0.65 * r3))).clamp(0.0, 1.0);
+        let smoke_fade = (1.0 - smoothstep_f32_local(0.55, 1.0, age_norm)).clamp(0.0, 1.0);
+        let alpha = ((0.55 + 0.35 * fire_t) * smoke_fade).clamp(0.01, 0.92);
+        let soot = 0.16 + 0.22 * r0;
+        let col = [
+            soot + fire_t * 1.35,
+            soot * 0.95 + fire_t * 0.68,
+            soot * 0.92 + fire_t * 0.18,
+            alpha,
+        ];
+        let glow_i = fire_t * fire_t * 3.8;
+        let spin = (r3 - 0.5) * 4.0 + age_s * (if i % 2 == 0 { 0.8 } else { -0.8 });
+
+        out.push(SoftParticle {
+            pos: pos.to_array(),
+            radius,
+            color: col,
+            glow_color: [1.0 * glow_i, 0.48 * glow_i, 0.12 * glow_i, spin],
+            params: [
+                200.0 + ((s.wrapping_mul(17)) % 400) as f32,
+                (0.08 + age_norm * 0.88).clamp(0.05, 0.96),
+                1.05 + 0.45 * r1,
+                PARTICLE_KIND_SMOKE,
+            ],
+        });
+    }
+
+    // 2. Ballistic HDR glowing shrapnel sparks (20 pinpoint embers for Bloom!)
+    if age_s < 2.2 {
+        let spark_fade = (1.0 - age_s / 2.2).clamp(0.0, 1.0);
+        for i in 0..20 {
+            let s = base_seed.wrapping_add(1000 + (i as u32) * 53);
+            let r0 = hash_f32(s);
+            let r1 = hash_f32(s + 1);
+            let r2 = hash_f32(s + 2);
+            let theta = r0 * TAU;
+            let elev = (r1 * 1.5 - 0.3).clamp(-0.6, 1.3);
+            let speed = (10.0 + 26.0 * r2) * (r_base / 4.0).clamp(0.6, 2.4);
+            let vel = Vec3::new(elev.cos() * theta.cos(), elev.sin(), elev.cos() * theta.sin()) * speed;
+            let pos = origin_local + vel * age_s - up * (4.9 * age_s * age_s);
+            let intensity = (2.4 + 2.2 * spark_fade) * spark_fade;
+            out.push(SoftParticle {
+                pos: pos.to_array(),
+                radius: (0.28 + 0.35 * r1) * (0.5 + 0.5 * spark_fade),
+                color: [1.0 * intensity, 0.62 * intensity, 0.18 * intensity, spark_fade.clamp(0.05, 1.0)],
+                glow_color: [1.2 * intensity, 0.52 * intensity, 0.10 * intensity, theta],
+                params: [
+                    800.0 + (i as f32) * 7.3,
+                    age_s / 2.2,
+                    0.5,
+                    PARTICLE_KIND_SPARK,
+                ],
+            });
+        }
+    }
+}
+
+#[inline]
+fn smoothstep_f32_local(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

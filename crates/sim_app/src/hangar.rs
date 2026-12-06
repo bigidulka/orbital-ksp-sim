@@ -14,6 +14,10 @@ use std::path::PathBuf;
 const MAX_UNDO_HISTORY: usize = 40;
 const ALLOWED_SYMMETRY: [u8; 6] = [1, 2, 3, 4, 6, 8];
 const STACK_SNAP_CAPTURE_RADIUS_M: f32 = 0.95;
+const MAX_OFFSET_NUDGE_M: f64 = 3.5;
+
+/// Backwards-compatible alias for part entries inside `VesselBlueprint` / `DetachedSubtree`.
+pub type BlueprintPart = PartInstance;
 
 /// Resolved 3D magnetic placement target computed from a VAB cursor ray.
 #[derive(Debug, Clone)]
@@ -24,6 +28,19 @@ pub struct SnapTarget {
     pub symmetry_count: u8,
     pub world_pos: Vec3,
     pub is_stack_node: bool,
+}
+
+/// Detached part subtree currently held by the cursor for KSP 1-style VAB reparenting.
+#[derive(Debug, Clone)]
+pub struct DetachedSubtree {
+    pub root_uid: u64,
+    pub root_part_id: String,
+    /// All parts belonging to this detached subtree (root first, followed by descendants).
+    /// `parts[0].parent_uid` is `None`; children keep their internal `parent_uid` links intact!
+    pub parts: Vec<PartInstance>,
+    /// Original blueprint snapshot before grabbing, so pressing Escape / right-click cancels
+    /// cleanly and committing a drop or discard pushes one atomic undo step.
+    pub original_blueprint: VesselBlueprint,
 }
 
 /// Severity level for an automated VAB engineering pre-flight check.
@@ -56,8 +73,10 @@ pub struct HangarState {
     pub save_slug: String,
     pub status_message: String,
     pub search_query: String,
+    pub dirty: bool,
     undo_stack: Vec<VesselBlueprint>,
     redo_stack: Vec<VesselBlueprint>,
+    last_nudge_uid: Option<u64>,
 }
 
 impl HangarState {
@@ -79,8 +98,10 @@ impl HangarState {
             show_com_cop: true,
             status_message: "Ready in VAB. Select a part to attach or click LAUNCH.".into(),
             search_query: String::new(),
+            dirty: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_nudge_uid: None,
         }
     }
 
@@ -89,12 +110,18 @@ impl HangarState {
     // -------------------------------------------------------------------------
 
     fn push_undo(&mut self) {
-        self.undo_stack.push(self.blueprint.clone());
+        self.push_undo_snapshot(self.blueprint.clone());
+    }
+
+    fn push_undo_snapshot(&mut self, snapshot: VesselBlueprint) {
+        self.undo_stack.push(snapshot);
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             let overflow = self.undo_stack.len() - MAX_UNDO_HISTORY;
             self.undo_stack.drain(0..overflow);
         }
         self.redo_stack.clear();
+        self.dirty = true;
+        self.last_nudge_uid = None;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -112,6 +139,8 @@ impl HangarState {
         };
         self.redo_stack.push(self.blueprint.clone());
         self.blueprint = prev;
+        self.dirty = true;
+        self.last_nudge_uid = None;
         self.ensure_valid_selection();
         self.status_message = format!(
             "Undid last action ({} undo step(s) left).",
@@ -129,6 +158,8 @@ impl HangarState {
             self.undo_stack.remove(0);
         }
         self.blueprint = next;
+        self.dirty = true;
+        self.last_nudge_uid = None;
         self.ensure_valid_selection();
         self.status_message = format!(
             "Redid action ({} redo step(s) left).",
@@ -1543,6 +1574,283 @@ impl HangarState {
             new_def.name, snap.attach_mode, sym, snap.parent_uid
         );
     }
+
+    // -------------------------------------------------------------------------
+    // Subtree Reparenting (Detached Subtree Grab / Place / Cancel / Discard)
+    // -------------------------------------------------------------------------
+
+    /// Detach a non-root part and all of its recursive descendants from the current blueprint so
+    /// the user can drag and re-attach the entire subassembly elsewhere in the 3D VAB.
+    ///
+    /// Does not push onto `undo_stack` yet — wait until `place_subtree_at_snap` or
+    /// `discard_subtree` commits, or restore seamlessly via `cancel_subtree_grab`.
+    pub fn grab_subtree(&mut self, uid: u64, catalog: &GameCatalog) -> Option<DetachedSubtree> {
+        let root_inst = self.blueprint.parts.iter().find(|p| p.uid == uid)?.clone();
+        if root_inst.parent_uid.is_none() {
+            self.status_message = "Cannot detach root command pod.".into();
+            return None;
+        }
+
+        let ordered_uids = collect_subtree_preorder(&self.blueprint, uid);
+        if ordered_uids.is_empty() {
+            return None;
+        }
+
+        let original_blueprint = self.blueprint.clone();
+        let by_uid: HashMap<u64, PartInstance> = self
+            .blueprint
+            .parts
+            .iter()
+            .map(|p| (p.uid, p.clone()))
+            .collect();
+
+        let mut parts = Vec::with_capacity(ordered_uids.len());
+        for (idx, sub_uid) in ordered_uids.iter().enumerate() {
+            if let Some(mut inst) = by_uid.get(sub_uid).cloned() {
+                if idx == 0 {
+                    inst.parent_uid = None;
+                }
+                parts.push(inst);
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+
+        let remove_set: HashSet<u64> = ordered_uids.into_iter().collect();
+        self.blueprint.parts.retain(|p| !remove_set.contains(&p.uid));
+        self.selected_uid = root_inst
+            .parent_uid
+            .filter(|pid| self.blueprint.parts.iter().any(|p| p.uid == *pid));
+        self.last_nudge_uid = None;
+
+        let part_label = catalog
+            .part(&root_inst.part_id)
+            .map(|d| d.name.as_str())
+            .unwrap_or(root_inst.part_id.as_str());
+        self.status_message = format!(
+            "Picked up {} ({} part(s)) — snap to re-attach, RMB/Esc to cancel.",
+            part_label,
+            parts.len()
+        );
+
+        Some(DetachedSubtree {
+            root_uid: uid,
+            root_part_id: root_inst.part_id,
+            parts,
+            original_blueprint,
+        })
+    }
+
+    /// Re-attach a previously detached `DetachedSubtree` onto a resolved 3D `SnapTarget`.
+    /// Pushes `subtree.original_blueprint` onto `undo_stack` so a single Ctrl+Z reverts the whole
+    /// subtree move cleanly.
+    pub fn place_subtree_at_snap(
+        &mut self,
+        subtree: &DetachedSubtree,
+        snap: &SnapTarget,
+        catalog: &GameCatalog,
+    ) -> bool {
+        if subtree.parts.is_empty() {
+            return false;
+        }
+        if snap.attach_mode == AttachMode::Root
+            || !snap.local_offset.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+
+        let existing_uids: HashSet<u64> = self.blueprint.parts.iter().map(|p| p.uid).collect();
+        if !existing_uids.contains(&snap.parent_uid) {
+            return false;
+        }
+        let has_uid_collision = subtree.parts.iter().any(|p| existing_uids.contains(&p.uid));
+
+        let mut next_uid = self
+            .blueprint
+            .next_uid()
+            .max(subtree.parts.iter().map(|p| p.uid).max().unwrap_or(0) + 1);
+
+        let mut uid_map: HashMap<u64, u64> = HashMap::new();
+        if has_uid_collision {
+            for p in &subtree.parts {
+                uid_map.insert(p.uid, next_uid);
+                next_uid += 1;
+            }
+        }
+
+        let sym = if snap.attach_mode == AttachMode::Radial {
+            sanitize_symmetry(snap.symmetry_count.max(1))
+        } else {
+            1
+        };
+
+        let mut placed_parts = subtree.parts.clone();
+        if has_uid_collision {
+            for p in &mut placed_parts {
+                p.uid = uid_map[&p.uid];
+                if let Some(pid) = p.parent_uid {
+                    if let Some(&mapped_pid) = uid_map.get(&pid) {
+                        p.parent_uid = Some(mapped_pid);
+                    }
+                }
+            }
+        }
+        let placed_root_uid = placed_parts[0].uid;
+        placed_parts[0].parent_uid = Some(snap.parent_uid);
+        placed_parts[0].attach_mode = snap.attach_mode;
+        placed_parts[0].local_offset = snap.local_offset;
+        placed_parts[0].symmetry_count = sym;
+
+        self.push_undo_snapshot(subtree.original_blueprint.clone());
+        self.blueprint.parts.extend(placed_parts);
+        self.selected_uid = Some(placed_root_uid);
+
+        let part_label = catalog
+            .part(&subtree.root_part_id)
+            .map(|d| d.name.as_str())
+            .unwrap_or(subtree.root_part_id.as_str());
+        self.status_message = format!(
+            "Re-attached {} ({} part(s), {:?}, {}x) to #{}.",
+            part_label,
+            subtree.parts.len(),
+            snap.attach_mode,
+            sym,
+            snap.parent_uid
+        );
+        true
+    }
+
+    /// Cancel an active subtree grab and restore the exact pre-grab blueprint without touching the
+    /// undo history.
+    pub fn cancel_subtree_grab(&mut self, subtree: DetachedSubtree) {
+        let root_uid = subtree.root_uid;
+        self.blueprint = subtree.original_blueprint;
+        self.selected_uid = Some(root_uid);
+        self.last_nudge_uid = None;
+        self.status_message = format!("Canceled move of part #{root_uid}.");
+    }
+
+    /// Permanently discard a grabbed subtree (e.g. dragged onto the parts palette) and push
+    /// `subtree.original_blueprint` onto `undo_stack` so deletion is cleanly undoable.
+    pub fn discard_subtree(&mut self, subtree: DetachedSubtree) {
+        let count = subtree.parts.len();
+        self.push_undo_snapshot(subtree.original_blueprint);
+        self.ensure_valid_selection();
+        self.status_message = format!("Discarded {count} part(s).");
+    }
+
+    // -------------------------------------------------------------------------
+    // Fine Offset / Move Gizmo Controls
+    // -------------------------------------------------------------------------
+
+    /// Shift any non-root part's `local_offset` along X/Y/Z within safe clamped bounds
+    /// (`[-3.5..=3.5]` m from its nominal attach offset on its parent), coalescing consecutive
+    /// nudges on the same part into a single undo entry so dragging a 3D Move Gizmo or tapping
+    /// PAW arrows does not flood the undo stack.
+    pub fn nudge_part_offset(
+        &mut self,
+        uid: u64,
+        delta_xyz: [f64; 3],
+        catalog: &GameCatalog,
+    ) -> bool {
+        if !delta_xyz.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        if delta_xyz[0].abs() < 1e-9 && delta_xyz[1].abs() < 1e-9 && delta_xyz[2].abs() < 1e-9 {
+            return false;
+        }
+
+        let Some(idx) = self.blueprint.parts.iter().position(|p| p.uid == uid) else {
+            return false;
+        };
+        let Some(parent_uid) = self.blueprint.parts[idx].parent_uid else {
+            return false;
+        };
+
+        let nominal = self
+            .nominal_attach_offset(idx, parent_uid, catalog)
+            .unwrap_or(self.blueprint.parts[idx].local_offset);
+        let current = self.blueprint.parts[idx].local_offset;
+        let next = [
+            (current[0] + delta_xyz[0]).clamp(
+                nominal[0] - MAX_OFFSET_NUDGE_M,
+                nominal[0] + MAX_OFFSET_NUDGE_M,
+            ),
+            (current[1] + delta_xyz[1]).clamp(
+                nominal[1] - MAX_OFFSET_NUDGE_M,
+                nominal[1] + MAX_OFFSET_NUDGE_M,
+            ),
+            (current[2] + delta_xyz[2]).clamp(
+                nominal[2] - MAX_OFFSET_NUDGE_M,
+                nominal[2] + MAX_OFFSET_NUDGE_M,
+            ),
+        ];
+
+        let changed = (next[0] - current[0]).abs() > 1e-9
+            || (next[1] - current[1]).abs() > 1e-9
+            || (next[2] - current[2]).abs() > 1e-9;
+        if !changed {
+            return false;
+        }
+
+        if self.last_nudge_uid != Some(uid) {
+            self.push_undo();
+            self.last_nudge_uid = Some(uid);
+        } else {
+            self.dirty = true;
+            self.redo_stack.clear();
+        }
+
+        self.blueprint.parts[idx].local_offset = next;
+        self.status_message = format!(
+            "Offset part #{uid} to ({:+.2}, {:+.2}, {:+.2}) m.",
+            next[0], next[1], next[2]
+        );
+        true
+    }
+
+    /// Re-snap a non-root part back to its exact canonical attach offset on its parent.
+    pub fn reset_part_offset(&mut self, uid: u64, catalog: &GameCatalog) -> bool {
+        let Some(idx) = self.blueprint.parts.iter().position(|p| p.uid == uid) else {
+            return false;
+        };
+        let Some(parent_uid) = self.blueprint.parts[idx].parent_uid else {
+            return false;
+        };
+        let Some(nominal) = self.nominal_attach_offset(idx, parent_uid, catalog) else {
+            return false;
+        };
+
+        let current = self.blueprint.parts[idx].local_offset;
+        let changed = (nominal[0] - current[0]).abs() > 1e-9
+            || (nominal[1] - current[1]).abs() > 1e-9
+            || (nominal[2] - current[2]).abs() > 1e-9;
+        if !changed {
+            return false;
+        }
+
+        self.push_undo();
+        self.blueprint.parts[idx].local_offset = nominal;
+        self.status_message = format!(
+            "Reset part #{uid} offset to ({:+.2}, {:+.2}, {:+.2}) m.",
+            nominal[0], nominal[1], nominal[2]
+        );
+        true
+    }
+
+    fn nominal_attach_offset(
+        &self,
+        part_idx: usize,
+        parent_uid: u64,
+        catalog: &GameCatalog,
+    ) -> Option<[f64; 3]> {
+        let inst = self.blueprint.parts.get(part_idx)?;
+        let parent_inst = self.blueprint.parts.iter().find(|p| p.uid == parent_uid)?;
+        let parent_def = catalog.part(&parent_inst.part_id)?;
+        let part_def = catalog.part(&inst.part_id)?;
+        Some(compute_snap_offset(parent_def, part_def, inst.attach_mode))
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2278,5 +2586,262 @@ mod tests {
         assert_eq!(placed.symmetry_count, 4);
         assert_eq!(placed.attach_mode, AttachMode::Radial);
         catalog.validate_vessel(&hangar.blueprint).unwrap();
+    }
+
+    #[test]
+    fn grab_and_reparent_subtree_preserves_children_and_undo() {
+        let catalog = test_catalog();
+        let mut hangar = HangarState::new(&catalog);
+        hangar.load_preset("orbital_starter", &catalog);
+
+        // Root pod cannot be detached
+        assert!(hangar.grab_subtree(1, &catalog).is_none());
+
+        let pre_grab_parts = hangar.blueprint.parts.clone();
+        let pre_grab_undo_len = hangar.undo_stack.len();
+
+        // Grab lower booster stage rooted at tank #7 (carries lower engine #8 and radial fins #9)
+        let subtree = hangar
+            .grab_subtree(7, &catalog)
+            .expect("Expected to detach lower booster subtree rooted at #7");
+        assert_eq!(subtree.root_uid, 7);
+        assert_eq!(subtree.root_part_id, "tank_rp1_large");
+        assert_eq!(subtree.parts.len(), 3, "Subtree should include tank #7, engine #8, fins #9");
+        assert_eq!(subtree.parts[0].uid, 7);
+        assert_eq!(subtree.parts[0].parent_uid, None);
+        assert!(subtree.parts.iter().any(|p| p.uid == 8 && p.parent_uid == Some(7)));
+        assert!(subtree.parts.iter().any(|p| p.uid == 9 && p.parent_uid == Some(7)));
+        assert_eq!(
+            hangar.undo_stack.len(),
+            pre_grab_undo_len,
+            "Grabbing alone must not push undo until committed"
+        );
+
+        // Vacated bottom node on interstage decoupler #6 should immediately light up as open!
+        let open_nodes = hangar.open_stack_nodes(&catalog);
+        assert!(
+            open_nodes
+                .iter()
+                .any(|&(u, mode, _)| u == 6 && mode == AttachMode::Bottom),
+            "Decoupler #6 bottom node must become snap-eligible after grabbing #7"
+        );
+
+        // Insert an extra decoupler onto #6's vacated bottom node, then re-attach the detached
+        // lower stage subtree below the new decoupler via magnetic ray snapping!
+        hangar.selected_uid = Some(6);
+        hangar.attach_mode = AttachMode::Bottom;
+        hangar.attach_part("decoupler_125", &catalog);
+        let new_dec_uid = hangar.selected_uid.unwrap();
+
+        let new_dec_bottom = hangar
+            .open_stack_nodes(&catalog)
+            .into_iter()
+            .find(|&(u, m, _)| u == new_dec_uid && m == AttachMode::Bottom)
+            .map(|(_, _, pos)| pos)
+            .expect("New decoupler should expose an open Bottom stack node");
+
+        let snap = hangar
+            .compute_snap_target_from_ray(
+                &catalog,
+                &subtree.root_part_id,
+                4,
+                true,
+                Vec3::new(10.0, new_dec_bottom.y, 0.15),
+                Vec3::NEG_X,
+            )
+            .expect("Subtree root should snap magnetically onto new decoupler bottom node");
+        assert!(snap.is_stack_node);
+        assert_eq!(snap.parent_uid, new_dec_uid);
+        assert_eq!(snap.attach_mode, AttachMode::Bottom);
+
+        assert!(hangar.place_subtree_at_snap(&subtree, &snap, &catalog));
+        assert!(hangar.dirty);
+        let placed_root_uid = hangar.selected_uid.expect("Placed subtree root should be selected");
+
+        // Verify all children stayed intact under the placed root and full vessel compiles cleanly
+        let reattached_tank = hangar
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == placed_root_uid)
+            .unwrap();
+        assert_eq!(reattached_tank.part_id, "tank_rp1_large");
+        assert_eq!(reattached_tank.parent_uid, Some(new_dec_uid));
+        assert_eq!(reattached_tank.attach_mode, AttachMode::Bottom);
+        assert_eq!(reattached_tank.symmetry_count, 1);
+        let attached_children: Vec<&PartInstance> = hangar
+            .blueprint
+            .parts
+            .iter()
+            .filter(|p| p.parent_uid == Some(placed_root_uid))
+            .collect();
+        assert_eq!(attached_children.len(), 2, "Tank should retain engine and radial fins");
+        assert!(attached_children.iter().any(|p| p.part_id == "eng_kestrel_sl"));
+        assert!(attached_children.iter().any(|p| p.part_id == "fin_delta"));
+        catalog.validate_vessel(&hangar.blueprint).unwrap();
+        Vessel::from_blueprint(&hangar.blueprint, &catalog)
+            .expect("Reparented vessel must instantiate cleanly");
+
+        // Single Ctrl+Z restores the exact pre-grab rocket!
+        hangar.undo();
+        assert_eq!(hangar.blueprint.parts.len(), pre_grab_parts.len());
+        for (actual, expected) in hangar.blueprint.parts.iter().zip(pre_grab_parts.iter()) {
+            assert_eq!(actual.uid, expected.uid);
+            assert_eq!(actual.part_id, expected.part_id);
+            assert_eq!(actual.parent_uid, expected.parent_uid);
+            assert_eq!(actual.attach_mode, expected.attach_mode);
+            assert_eq!(actual.local_offset, expected.local_offset);
+        }
+
+        // Also verify direct reparenting without intermediate part insertion preserves exact UIDs!
+        let subtree2 = hangar
+            .grab_subtree(7, &catalog)
+            .expect("Expected to detach #7 again");
+        let dec6_bottom = hangar
+            .open_stack_nodes(&catalog)
+            .into_iter()
+            .find(|&(u, m, _)| u == 6 && m == AttachMode::Bottom)
+            .map(|(_, _, pos)| pos)
+            .expect("Decoupler #6 bottom node should be open");
+        let snap2 = hangar
+            .compute_snap_target_from_ray(
+                &catalog,
+                &subtree2.root_part_id,
+                1,
+                true,
+                Vec3::new(10.0, dec6_bottom.y, 0.0),
+                Vec3::NEG_X,
+            )
+            .expect("Subtree should snap directly back onto #6");
+        assert!(hangar.place_subtree_at_snap(&subtree2, &snap2, &catalog));
+        assert_eq!(hangar.selected_uid, Some(7));
+        assert!(hangar.blueprint.parts.iter().any(|p| p.uid == 8 && p.parent_uid == Some(7)));
+        assert!(hangar.blueprint.parts.iter().any(|p| p.uid == 9 && p.parent_uid == Some(7)));
+        catalog.validate_vessel(&hangar.blueprint).unwrap();
+    }
+
+    #[test]
+    fn cancel_and_discard_subtree_behave_like_ksp1() {
+        let catalog = test_catalog();
+        let mut hangar = HangarState::new(&catalog);
+        hangar.load_preset("orbital_starter", &catalog);
+
+        let orig_count = hangar.blueprint.parts.len();
+        let undo_before = hangar.undo_stack.len();
+
+        // Grab lower stage #7 and cancel -> restores exact blueprint without polluting undo stack
+        let grabbed = hangar
+            .grab_subtree(7, &catalog)
+            .expect("Expected to detach lower stage #7");
+        assert_eq!(hangar.blueprint.parts.len(), orig_count - 3);
+        hangar.cancel_subtree_grab(grabbed);
+        assert_eq!(hangar.blueprint.parts.len(), orig_count);
+        assert_eq!(hangar.selected_uid, Some(7));
+        assert_eq!(
+            hangar.undo_stack.len(),
+            undo_before,
+            "Canceling a subtree grab must not pollute the undo stack"
+        );
+
+        // Grab again and discard onto parts palette -> removes subtree & pushes one undo step
+        let grabbed_again = hangar
+            .grab_subtree(7, &catalog)
+            .expect("Expected to detach lower stage #7 again");
+        hangar.discard_subtree(grabbed_again);
+        assert_eq!(hangar.blueprint.parts.len(), orig_count - 3);
+        assert_eq!(hangar.undo_stack.len(), undo_before + 1);
+        assert!(!hangar.blueprint.parts.iter().any(|p| p.uid == 7 || p.uid == 8 || p.uid == 9));
+
+        // Undo restores the discarded subtree cleanly
+        hangar.undo();
+        assert_eq!(hangar.blueprint.parts.len(), orig_count);
+        assert!(hangar.blueprint.parts.iter().any(|p| p.uid == 7));
+        assert!(hangar.blueprint.parts.iter().any(|p| p.uid == 8));
+        assert!(hangar.blueprint.parts.iter().any(|p| p.uid == 9));
+        catalog.validate_vessel(&hangar.blueprint).unwrap();
+    }
+
+    #[test]
+    fn nudge_and_reset_part_offset_clamp_and_update_com() {
+        let catalog = test_catalog();
+        let mut hangar = HangarState::new(&catalog);
+        hangar.load_preset("orbital_starter", &catalog);
+
+        // Root pod cannot be nudged or reset
+        assert!(!hangar.nudge_part_offset(1, [0.5, 0.0, 0.0], &catalog));
+        assert!(!hangar.reset_part_offset(1, &catalog));
+
+        // Non-finite or zero deltas are rejected
+        assert!(!hangar.nudge_part_offset(7, [f64::NAN, 0.0, 0.0], &catalog));
+        assert!(!hangar.nudge_part_offset(7, [0.0, 0.0, 0.0], &catalog));
+
+        let vessel_before = Vessel::from_blueprint(&hangar.blueprint, &catalog).unwrap();
+        let com_before = vessel_before.mass_props.com_body;
+        let orig_offset = hangar
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == 7)
+            .unwrap()
+            .local_offset;
+        let undo_before = hangar.undo_stack.len();
+
+        // Consecutive nudges on the same part coalesce into a single undo entry and shift CoM
+        assert!(hangar.nudge_part_offset(7, [0.25, -0.5, 0.0], &catalog));
+        assert!(hangar.nudge_part_offset(7, [0.25, -0.5, 0.0], &catalog));
+        assert_eq!(
+            hangar.undo_stack.len(),
+            undo_before + 1,
+            "Consecutive nudges on the same part should coalesce into one undo step"
+        );
+        let shifted = hangar
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == 7)
+            .unwrap()
+            .local_offset;
+        assert!((shifted[0] - (orig_offset[0] + 0.5)).abs() < 1e-6);
+        assert!((shifted[1] - (orig_offset[1] - 1.0)).abs() < 1e-6);
+
+        let vessel_after = Vessel::from_blueprint(&hangar.blueprint, &catalog).unwrap();
+        assert!(
+            (vessel_after.mass_props.com_body - com_before).length() > 0.05,
+            "Nudging heavy lower tank should visibly shift vessel CoM"
+        );
+
+        // Extreme nudge clamps cleanly within [-3.5..3.5] m of nominal attach offset
+        assert!(hangar.nudge_part_offset(7, [50.0, -50.0, 50.0], &catalog));
+        let clamped = hangar
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == 7)
+            .unwrap()
+            .local_offset;
+        assert!(clamped.iter().all(|v| v.is_finite()));
+        assert!((clamped[0] - (orig_offset[0] + MAX_OFFSET_NUDGE_M)).abs() < 1e-6);
+        assert!((clamped[1] - (orig_offset[1] - MAX_OFFSET_NUDGE_M)).abs() < 1e-6);
+        assert!((clamped[2] - (orig_offset[2] + MAX_OFFSET_NUDGE_M)).abs() < 1e-6);
+
+        // Reset restores exact canonical stack alignment
+        assert!(hangar.reset_part_offset(7, &catalog));
+        let reset = hangar
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == 7)
+            .unwrap()
+            .local_offset;
+        assert!(
+            (reset[0] - orig_offset[0]).abs() < 1e-4
+                && (reset[1] - orig_offset[1]).abs() < 1e-4
+                && (reset[2] - orig_offset[2]).abs() < 1e-4,
+            "Expected reset offset {:?}, got {:?}",
+            orig_offset,
+            reset
+        );
+        // Second reset when already canonical is a no-op returning false
+        assert!(!hangar.reset_part_offset(7, &catalog));
     }
 }

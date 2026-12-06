@@ -1,5 +1,5 @@
 use crate::ascent_hud::{compute_ascent_guidance, draw_ascent_helper_2d};
-use crate::hangar::{CheckSeverity, HangarState, SnapTarget};
+use crate::hangar::{CheckSeverity, DetachedSubtree, HangarState, SnapTarget};
 use crate::ksp_ui::{
     draw_ksp_altimeter, draw_ksp_staging_column, draw_part_action_window, draw_part_thumbnail,
     draw_vab_bottom_dock, PawAction, StagingAction,
@@ -14,7 +14,9 @@ use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use glam::{DVec3, Vec3};
 use sim_audio::{AudioEngine, AudioTelemetry, SoundEvent};
-use sim_core::{analyze_staging, AscentPhase, SasMode, SimWorld, StageDeltaV, WarpMode};
+use sim_core::{
+    analyze_staging, AscentPhase, FlightEventKind, SasMode, SimWorld, StageDeltaV, WarpMode,
+};
 use sim_data::{GameCatalog, PartCategory};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -87,6 +89,7 @@ pub struct OrbitalSimApp {
 
     // KSP 1 VAB direct-manipulation & floating popover state
     dragging_part_id: Option<String>,
+    dragging_subtree: Option<DetachedSubtree>,
     current_snap: Option<SnapTarget>,
     hovered_uid: Option<u64>,
     angle_snap: bool,
@@ -96,12 +99,16 @@ pub struct OrbitalSimApp {
     engineer_open: bool,
     engineer_tab: EngineerTab,
 
-    // Flight & Map KSP 1 HUD toggles
+    // Flight & Map KSP 1 HUD toggles + mission event log / summary
     flight_paused: bool,
     show_ascent_helper: bool,
     ascent_helper_user_toggled: bool,
     show_telemetry_card: bool,
     target_orbit_alt_m: f64,
+    last_event_seq: u64,
+    mission_summary_open: bool,
+    mission_summary_dismissed: bool,
+    was_airborne: bool,
 
     // Real-time procedural DSP audio engine & edge-detection trackers
     audio: AudioEngine,
@@ -149,6 +156,7 @@ impl OrbitalSimApp {
             anim_time_s: 0.0,
             toast_message: "VAB ready".into(),
             dragging_part_id: None,
+            dragging_subtree: None,
             current_snap: None,
             hovered_uid: None,
             angle_snap: true,
@@ -162,6 +170,10 @@ impl OrbitalSimApp {
             ascent_helper_user_toggled: false,
             show_telemetry_card: false,
             target_orbit_alt_m: 135_000.0,
+            last_event_seq: 0,
+            mission_summary_open: false,
+            mission_summary_dismissed: false,
+            was_airborne: false,
             audio,
             audio_volume: 0.65,
             audio_muted: false,
@@ -269,6 +281,10 @@ impl OrbitalSimApp {
             .count();
         self.prev_stage_count = world.vessel.parts.len();
         self.prev_orbit_achieved = world.autopilot.phase == AscentPhase::OrbitAchieved;
+        self.last_event_seq = world.event_seq;
+        self.was_airborne = !world.vessel.landed;
+        self.mission_summary_open = false;
+        self.mission_summary_dismissed = false;
         self.world = Some(world);
         Ok(())
     }
@@ -296,6 +312,9 @@ impl OrbitalSimApp {
     }
 
     fn launch_current_vessel(&mut self) {
+        if let Some(sub) = self.dragging_subtree.take() {
+            self.hangar.cancel_subtree_grab(sub);
+        }
         self.dragging_part_id = None;
         self.current_snap = None;
         self.paw_anchor = None;
@@ -315,6 +334,10 @@ impl OrbitalSimApp {
                 self.prev_active_engines = 0;
                 self.prev_orbit_achieved = false;
                 self.prev_stage_count = world.vessel.parts.len();
+                self.last_event_seq = world.event_seq;
+                self.was_airborne = false;
+                self.mission_summary_open = false;
+                self.mission_summary_dismissed = false;
                 self.world = Some(world);
                 self.scene = AppScene::Flight;
                 self.audio.trigger(SoundEvent::UiClick);
@@ -425,11 +448,52 @@ impl OrbitalSimApp {
         } else if active_engines < self.prev_active_engines && world.vessel.throttle > 0.05 {
             self.audio.trigger(SoundEvent::EngineFlameout);
         }
-        if part_count < self.prev_stage_count {
+        if part_count < self.prev_stage_count && !world.vessel.destroyed {
             self.audio.trigger(SoundEvent::StageSeparate);
         }
         if orbit_achieved && !self.prev_orbit_achieved {
             self.audio.trigger(SoundEvent::OrbitAchieved);
+        }
+
+        // Dispatch discrete physics events (explosions, splashdown, landing gear, structural failure) to DSP audio!
+        if world.event_seq > self.last_event_seq {
+            let new_count = (world.event_seq - self.last_event_seq) as usize;
+            let start = world.events.len().saturating_sub(new_count);
+            for ev in &world.events[start..] {
+                match ev.kind {
+                    FlightEventKind::PartDestroyed
+                    | FlightEventKind::VesselDestroyed
+                    | FlightEventKind::Impact
+                    | FlightEventKind::StructuralFailure => {
+                        self.audio.trigger(SoundEvent::Explosion);
+                    }
+                    FlightEventKind::Splashdown => {
+                        self.audio.trigger(SoundEvent::Splashdown);
+                    }
+                    FlightEventKind::LandingGear => {
+                        self.audio.trigger(SoundEvent::LandingGear);
+                    }
+                    FlightEventKind::Overheat => {
+                        self.audio.trigger(SoundEvent::WarningBeep);
+                    }
+                    FlightEventKind::Touchdown => {
+                        self.audio.trigger(SoundEvent::UiClick);
+                    }
+                    _ => {}
+                }
+            }
+            self.last_event_seq = world.event_seq;
+        }
+
+        // Track airborne -> landed/splashed or destroyed transitions to pop up Mission Summary
+        if !world.vessel.landed {
+            self.was_airborne = true;
+        }
+        if !self.mission_summary_dismissed
+            && (world.vessel.destroyed
+                || (self.was_airborne && (world.vessel.landed || world.vessel.splashed)))
+        {
+            self.mission_summary_open = true;
         }
 
         self.prev_active_engines = active_engines;
@@ -531,7 +595,11 @@ impl OrbitalSimApp {
 
         if self.scene == AppScene::Hangar {
             if esc_pressed {
-                if self.dragging_part_id.is_some() {
+                if let Some(sub) = self.dragging_subtree.take() {
+                    self.hangar.cancel_subtree_grab(sub);
+                    self.current_snap = None;
+                    self.audio.trigger(SoundEvent::UiClick);
+                } else if self.dragging_part_id.is_some() {
                     self.dragging_part_id = None;
                     self.current_snap = None;
                     self.audio.trigger(SoundEvent::UiClick);
@@ -551,6 +619,9 @@ impl OrbitalSimApp {
                 self.audio.trigger(SoundEvent::UiClick);
             }
             if undo_pressed && self.hangar.can_undo() {
+                if let Some(sub) = self.dragging_subtree.take() {
+                    self.hangar.cancel_subtree_grab(sub);
+                }
                 self.hangar.undo();
                 self.paw_anchor = None;
                 self.audio.trigger(SoundEvent::UiClick);
@@ -558,12 +629,18 @@ impl OrbitalSimApp {
                 self.hangar.redo();
                 self.paw_anchor = None;
                 self.audio.trigger(SoundEvent::UiClick);
-            } else if del_pressed && self.dragging_part_id.is_none() {
-                let before = self.hangar.blueprint.parts.len();
-                self.hangar.delete_selected_part();
-                if self.hangar.blueprint.parts.len() < before {
-                    self.paw_anchor = None;
+            } else if del_pressed {
+                if let Some(sub) = self.dragging_subtree.take() {
+                    self.hangar.discard_subtree(sub);
+                    self.current_snap = None;
                     self.audio.trigger(SoundEvent::DetachPart);
+                } else if self.dragging_part_id.is_none() {
+                    let before = self.hangar.blueprint.parts.len();
+                    self.hangar.delete_selected_part();
+                    if self.hangar.blueprint.parts.len() < before {
+                        self.paw_anchor = None;
+                        self.audio.trigger(SoundEvent::DetachPart);
+                    }
                 }
             }
             return;
@@ -683,6 +760,11 @@ impl OrbitalSimApp {
                     if world.autopilot.enabled && world.vessel.landed {
                         world.autopilot.reset();
                     }
+                    ui_clicked = true;
+                }
+
+                if i.key_pressed(egui::Key::L) {
+                    world.toggle_landing_legs();
                     ui_clicked = true;
                 }
 
@@ -1336,13 +1418,26 @@ impl OrbitalSimApp {
                 });
         }
 
-        // 4. Non-intrusive top-center placement hint pill ONLY while holding a part
-        if let Some(ref pid) = self.dragging_part_id {
-            let part_name = self
+        // 4. Non-intrusive top-center placement hint pill while holding a new part OR detached subtree
+        let held_label: Option<(String, bool)> = if let Some(ref sub) = self.dragging_subtree {
+            let name = self
+                .catalog
+                .part(&sub.root_part_id)
+                .map(|d| d.name.as_str())
+                .unwrap_or(sub.root_part_id.as_str());
+            Some((format!("Moving Subtree: {name} ({} parts)", sub.parts.len()), true))
+        } else if let Some(ref pid) = self.dragging_part_id {
+            let name = self
                 .catalog
                 .part(pid)
                 .map(|d| d.name.as_str())
                 .unwrap_or(pid.as_str());
+            Some((format!("Placing: {name}"), false))
+        } else {
+            None
+        };
+
+        if let Some((prefix, is_subtree)) = held_label {
             let snap_status = match &self.current_snap {
                 Some(s) if s.is_stack_node => "SNAP: Stack Node",
                 Some(s) => {
@@ -1354,14 +1449,19 @@ impl OrbitalSimApp {
                 }
                 None => "Aim at green node or hull",
             };
+            let tail = if is_subtree {
+                "[Click] Re-attach · [Del] Discard · [RMB/Esc] Cancel"
+            } else {
+                "[Click] Place · [X] Sym · [C] Snap · [RMB/Esc] Cancel"
+            };
             let hint_text = format!(
-                "Placing: {part_name} · {snap_status} · [Click] Place · [X] Sym {}× · [C] Snap {} · [RMB/Esc] Cancel",
+                "{prefix} · {snap_status} · Sym {}× · Snap {} · {tail}",
                 self.hangar.symmetry_count,
                 if self.angle_snap { "ON" } else { "FREE" },
             );
             let center_x = viewport_rect.center().x;
             egui::Area::new(egui::Id::new("ksp_vab_placing_hint"))
-                .fixed_pos(Pos2::new((center_x - 280.0).max(viewport_rect.left() + 8.0), 44.0))
+                .fixed_pos(Pos2::new((center_x - 300.0).max(viewport_rect.left() + 8.0), 44.0))
                 .interactable(false)
                 .show(ctx, |ui| {
                     let accent = if self.current_snap.is_some() {
@@ -1391,6 +1491,17 @@ impl OrbitalSimApp {
                 PawAction::None => {}
                 PawAction::Changed | PawAction::Duplicated => {
                     self.audio.trigger(SoundEvent::UiClick);
+                }
+                PawAction::GrabSubtree => {
+                    if let Some(sel_uid) = self.hangar.selected_uid {
+                        if let Some(sub) = self.hangar.grab_subtree(sel_uid, &self.catalog) {
+                            self.dragging_part_id = None;
+                            self.dragging_subtree = Some(sub);
+                            self.current_snap = None;
+                            self.paw_anchor = None;
+                            self.audio.trigger(SoundEvent::DetachPart);
+                        }
+                    }
                 }
                 PawAction::Deleted => {
                     self.paw_anchor = None;
@@ -1592,6 +1703,24 @@ impl OrbitalSimApp {
                             .clicked()
                             {
                                 toggle_map = true;
+                            }
+                            if telem.has_landing_legs {
+                                if draw_toolbar_icon(
+                                    ui,
+                                    "LEG",
+                                    telem.landing_legs_deployed,
+                                    KSP_AMBER,
+                                    if telem.landing_legs_deployed {
+                                        "Landing Legs DEPLOYED — click or [L] to retract"
+                                    } else {
+                                        "Landing Legs RETRACTED — click or [L] to deploy"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    world.toggle_landing_legs();
+                                    ui_clicked = true;
+                                }
                             }
                             ui.separator();
                             if draw_toolbar_icon(
@@ -1974,6 +2103,158 @@ impl OrbitalSimApp {
             }
         }
 
+        // 7b. Live Flight Event Log Feed (bottom-left above viewport floor) + Aero Structural Stress Warning
+        if telem.aero_stress_ratio > 0.55 && !telem.vessel_destroyed && !telem.landed {
+            let stress_pct = (telem.aero_stress_ratio * 100.0).min(199.0);
+            let col = if telem.aero_stress_ratio > 0.85 { KSP_RED } else { KSP_AMBER };
+            egui::Area::new(egui::Id::new("ksp_aero_stress_warn"))
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(44, 14, 12, 224))
+                        .stroke(Stroke::new(1.4_f32, col))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "! AERO BENDING STRESS {stress_pct:.0}% — ALIGN PROGRADE !"
+                                ))
+                                .monospace()
+                                .strong()
+                                .size(11.5)
+                                .color(col),
+                            );
+                        });
+                });
+        }
+
+        if !world.events.is_empty() {
+            let recent_start = world.events.len().saturating_sub(4);
+            let recent_events: Vec<_> = world.events[recent_start..].iter().cloned().collect();
+            egui::Area::new(egui::Id::new("ksp_flight_event_feed"))
+                .anchor(Align2::LEFT_BOTTOM, Vec2::new(8.0, -8.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(12, 16, 22, 188))
+                        .stroke(Stroke::new(1.0_f32, BEZEL_DARK))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.set_max_width(340.0);
+                            for ev in &recent_events {
+                                let col = match ev.kind {
+                                    FlightEventKind::VesselDestroyed
+                                    | FlightEventKind::PartDestroyed
+                                    | FlightEventKind::StructuralFailure
+                                    | FlightEventKind::Impact => KSP_RED,
+                                    FlightEventKind::Overheat => KSP_AMBER,
+                                    FlightEventKind::Touchdown
+                                    | FlightEventKind::Splashdown
+                                    | FlightEventKind::ParachuteDeployed => KSP_GREEN,
+                                    FlightEventKind::LandingGear | FlightEventKind::Liftoff => KSP_CYAN,
+                                    FlightEventKind::Stage => TEXT_MUTED,
+                                };
+                                let t_s = ev.time_s.max(0.0) as u64;
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "T+{:02}:{:02} {}",
+                                        t_s / 60,
+                                        t_s % 60,
+                                        ev.message
+                                    ))
+                                    .monospace()
+                                    .size(9.8)
+                                    .color(col),
+                                );
+                            }
+                        });
+                });
+        }
+
+        // 7c. KSP Mission Summary / Recover / Revert Modal (opens automatically after Touchdown, Splashdown, or Crash)
+        if self.mission_summary_open {
+            let stats = &world.mission_stats;
+            let (title, accent) = if world.vessel.destroyed {
+                ("MISSION FAILED — VESSEL DESTROYED", KSP_RED)
+            } else if world.vessel.splashed {
+                ("SPLASHDOWN COMPLETE — READY TO RECOVER", KSP_CYAN)
+            } else {
+                ("TOUCHDOWN COMPLETE — READY TO RECOVER", KSP_GREEN)
+            };
+            let met_total = world.mission_time_s.max(0.0) as u64;
+            let dv_used = world.vessel.total_dv_expended_m_s;
+
+            egui::Window::new(egui::RichText::new(title).strong().color(accent))
+                .id(egui::Id::new("ksp_mission_summary_modal"))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 246))
+                        .stroke(Stroke::new(1.6_f32, accent))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(14)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(370.0);
+                    ui.monospace(
+                        egui::RichText::new(format!(
+                            "Vessel:        {}\nMission Time:  {:02}:{:02}:{:02}\nMax Altitude:  {:8.2} km\nMax Speed:     {:8.1} m/s\nMax G-Load:    {:8.2} G\nMax-Q:         {:8.1} kPa\nPeak Temp:     {:8.0} K\nΔv Expended:   {:8.0} m/s\nStages Fired:  {}   |   Parts Lost: {}\nMilestones:    Space [{}]   Orbit [{}]",
+                            world.vessel.name,
+                            met_total / 3600,
+                            (met_total % 3600) / 60,
+                            met_total % 60,
+                            stats.max_altitude_m / 1000.0,
+                            stats.max_speed_m_s,
+                            stats.max_gee,
+                            stats.max_q_pa / 1000.0,
+                            stats.max_temp_k,
+                            dv_used,
+                            stats.stages_fired,
+                            stats.parts_lost,
+                            if stats.reached_space { "YES" } else { "NO" },
+                            if stats.achieved_orbit { "YES" } else { "NO" },
+                        ))
+                        .size(11.0)
+                        .color(TEXT_BRIGHT),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        if !world.vessel.destroyed {
+                            let rec_btn = egui::Button::new(
+                                egui::RichText::new("Recover to VAB")
+                                    .strong()
+                                    .color(Color32::from_rgb(14, 24, 16)),
+                            )
+                            .fill(KSP_GREEN);
+                            if ui.add(rec_btn).clicked() {
+                                self.mission_summary_open = false;
+                                go_to_vab = true;
+                            }
+                        }
+                        if ui.button("Revert to Launchpad").clicked() {
+                            self.mission_summary_open = false;
+                            revert_to_pad = true;
+                        }
+                        if ui.button("Revert to VAB").clicked() {
+                            self.mission_summary_open = false;
+                            go_to_vab = true;
+                        }
+                        if ui.button("Continue").clicked() {
+                            self.mission_summary_open = false;
+                            self.mission_summary_dismissed = true;
+                            ui_clicked = true;
+                        }
+                    });
+                });
+        }
+
         if staged_now || ui_clicked {
             self.audio.trigger(SoundEvent::UiClick);
         }
@@ -2039,6 +2320,9 @@ impl eframe::App for OrbitalSimApp {
 
                 if self.scene == AppScene::Hangar {
                     let shift_held = ui.input(|i| i.modifiers.shift);
+                    let holding_anything =
+                        self.dragging_part_id.is_some() || self.dragging_subtree.is_some();
+
                     // Camera navigation: middle-drag / Shift+drag pans vertically; right-drag or left-drag orbits
                     if resp.dragged_by(egui::PointerButton::Middle)
                         || (resp.dragged_by(egui::PointerButton::Primary) && shift_held)
@@ -2048,8 +2332,7 @@ impl eframe::App for OrbitalSimApp {
                         self.hangar_cam.target.y =
                             (self.hangar_cam.target.y + dy * pan_scale).clamp(-35.0, 20.0);
                     } else if resp.dragged_by(egui::PointerButton::Secondary)
-                        || (resp.dragged_by(egui::PointerButton::Primary)
-                            && self.dragging_part_id.is_none())
+                        || (resp.dragged_by(egui::PointerButton::Primary) && !holding_anything)
                     {
                         let delta = resp.drag_delta();
                         self.hangar_cam.drag_orbit(delta.x, delta.y);
@@ -2062,7 +2345,17 @@ impl eframe::App for OrbitalSimApp {
                         let uv_y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                         let (ray_o, ray_d) = self.hangar_cam.screen_ray(aspect, uv_x, uv_y);
 
-                        if let Some(ref pid) = self.dragging_part_id {
+                        if let Some(ref sub) = self.dragging_subtree {
+                            self.hovered_uid = None;
+                            self.current_snap = self.hangar.compute_snap_target_from_ray(
+                                &self.catalog,
+                                &sub.root_part_id,
+                                self.hangar.symmetry_count,
+                                self.angle_snap,
+                                ray_o,
+                                ray_d,
+                            );
+                        } else if let Some(ref pid) = self.dragging_part_id {
                             self.hovered_uid = None;
                             self.current_snap = self.hangar.compute_snap_target_from_ray(
                                 &self.catalog,
@@ -2082,9 +2375,23 @@ impl eframe::App for OrbitalSimApp {
                         self.current_snap = None;
                     }
 
-                    // Left-click in 3D VAB: commit snapped part OR select hovered part
+                    // Left-click in 3D VAB: commit subtree / snapped part OR select hovered part (Alt+Click grabs subtree directly!)
                     if resp.clicked_by(egui::PointerButton::Primary) {
-                        if let Some(pid) = self.dragging_part_id.clone() {
+                        let alt_held = ui.input(|i| i.modifiers.alt);
+                        if let Some(sub) = self.dragging_subtree.take() {
+                            if let Some(snap) = self.current_snap.clone() {
+                                if self.hangar.place_subtree_at_snap(&sub, &snap, &self.catalog) {
+                                    self.current_snap = None;
+                                    self.audio.trigger(SoundEvent::AttachPart);
+                                } else {
+                                    self.dragging_subtree = Some(sub);
+                                    self.audio.trigger(SoundEvent::WarningBeep);
+                                }
+                            } else {
+                                self.dragging_subtree = Some(sub);
+                                self.audio.trigger(SoundEvent::WarningBeep);
+                            }
+                        } else if let Some(pid) = self.dragging_part_id.clone() {
                             if let Some(snap) = self.current_snap.clone() {
                                 self.hangar.attach_at_snap(&pid, &snap, &self.catalog);
                                 self.audio.trigger(SoundEvent::AttachPart);
@@ -2096,17 +2403,31 @@ impl eframe::App for OrbitalSimApp {
                                 self.audio.trigger(SoundEvent::WarningBeep);
                             }
                         } else if let Some(hit_uid) = self.hovered_uid {
-                            self.hangar.selected_uid = Some(hit_uid);
-                            self.paw_anchor = None;
-                            self.audio.trigger(SoundEvent::UiClick);
+                            if alt_held {
+                                if let Some(sub) = self.hangar.grab_subtree(hit_uid, &self.catalog) {
+                                    self.dragging_subtree = Some(sub);
+                                    self.paw_anchor = None;
+                                    self.audio.trigger(SoundEvent::DetachPart);
+                                } else {
+                                    self.audio.trigger(SoundEvent::WarningBeep);
+                                }
+                            } else {
+                                self.hangar.selected_uid = Some(hit_uid);
+                                self.paw_anchor = None;
+                                self.audio.trigger(SoundEvent::UiClick);
+                            }
                         } else {
                             self.paw_anchor = None;
                         }
                     }
 
-                    // Right-click in 3D VAB: cancel held part OR open KSP 1 floating Part Action Window!
+                    // Right-click in 3D VAB: cancel held part/subtree OR open KSP 1 floating Part Action Window!
                     if resp.clicked_by(egui::PointerButton::Secondary) {
-                        if self.dragging_part_id.is_some() {
+                        if let Some(sub) = self.dragging_subtree.take() {
+                            self.hangar.cancel_subtree_grab(sub);
+                            self.current_snap = None;
+                            self.audio.trigger(SoundEvent::UiClick);
+                        } else if self.dragging_part_id.is_some() {
                             self.dragging_part_id = None;
                             self.current_snap = None;
                             self.audio.trigger(SoundEvent::UiClick);
@@ -2153,14 +2474,19 @@ impl eframe::App for OrbitalSimApp {
                 let (scene_geo, planet_params): (SceneGeometry, PlanetRenderParams) =
                     match self.scene {
                         AppScene::Hangar => {
-                            let open_nodes = if self.dragging_part_id.is_some() {
+                            let held_part_id = self
+                                .dragging_subtree
+                                .as_ref()
+                                .map(|s| s.root_part_id.as_str())
+                                .or(self.dragging_part_id.as_deref());
+                            let open_nodes = if held_part_id.is_some() {
                                 self.hangar.open_stack_nodes(&self.catalog)
                             } else {
                                 Vec::new()
                             };
-                            let ghost = self.dragging_part_id.as_ref().and_then(|pid| {
+                            let ghost = held_part_id.and_then(|pid| {
                                 self.current_snap.as_ref().map(|snap| VabGhostPreview {
-                                    part_id: pid.clone(),
+                                    part_id: pid.to_string(),
                                     parent_uid: snap.parent_uid,
                                     attach_mode: snap.attach_mode,
                                     local_offset: snap.local_offset,

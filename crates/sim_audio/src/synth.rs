@@ -196,6 +196,50 @@ enum VoiceKind {
         phase: f32,
         lp: OnePole,
     },
+    /// Visceral multi-layer procedural rocket crash / part detonation explosion.
+    ///
+    /// - Instant broadband pressure-crack transient (`0..35 ms`)
+    /// - Sub-bass shockwave boom (`115 Hz -> 26 Hz` over `0.95 s`) with soft tanh saturation
+    /// - Filtered roaring fireball rumble (brown/pink noise, low-pass `1800 Hz -> 160 Hz` over `1.6 s`)
+    /// - Metallic shrapnel crackle bursts (sparse high-passed impulses `0.05..0.75 s`)
+    Explosion {
+        t: f32,
+        dur: f32,
+        sub_phase: f32,
+        brown: f32,
+        pink: PinkFilter,
+        fire_lp: OnePole,
+        shrapnel_hp: OnePole,
+        shrapnel_bp: SvFilter,
+        shrapnel_env: f32,
+        crack_hp: OnePole,
+        hull_lp: OnePole,
+    },
+    /// Procedural hydrodynamic water splashdown:
+    /// soft low-end hull thump (`95 Hz -> 42 Hz`, `0.25 s`) + foaming bandpass/highpass
+    /// water spray rush (`0.02..1.35 s`) with bubbly amplitude modulation.
+    Splashdown {
+        t: f32,
+        dur: f32,
+        thump_phase: f32,
+        bubble_p1: f32,
+        bubble_p2: f32,
+        spray_bp: SvFilter,
+        spray_hp: OnePole,
+        foam_lp: OnePole,
+    },
+    /// Crisp aerospace hydraulic landing gear actuator whirr (`220 -> 340 Hz`)
+    /// + mechanical end-stop lock clunk (`0.42 s`).
+    LandingGear {
+        t: f32,
+        dur: f32,
+        motor_phase: f32,
+        harm_phase: f32,
+        latch_p1: f32,
+        latch_p2: f32,
+        whirr_bp: SvFilter,
+        latch_bp: SvFilter,
+    },
 }
 
 impl VoiceKind {
@@ -208,7 +252,10 @@ impl VoiceKind {
             | VoiceKind::UiClick { t, dur, .. }
             | VoiceKind::OrbitAchieved { t, dur, .. }
             | VoiceKind::WarningBeep { t, dur, .. }
-            | VoiceKind::MachThump { t, dur, .. } => *t >= *dur,
+            | VoiceKind::MachThump { t, dur, .. }
+            | VoiceKind::Explosion { t, dur, .. }
+            | VoiceKind::Splashdown { t, dur, .. }
+            | VoiceKind::LandingGear { t, dur, .. } => *t >= *dur,
         }
     }
 
@@ -221,7 +268,10 @@ impl VoiceKind {
             | VoiceKind::UiClick { t, .. }
             | VoiceKind::OrbitAchieved { t, .. }
             | VoiceKind::WarningBeep { t, .. }
-            | VoiceKind::MachThump { t, .. } => *t,
+            | VoiceKind::MachThump { t, .. }
+            | VoiceKind::Explosion { t, .. }
+            | VoiceKind::Splashdown { t, .. }
+            | VoiceKind::LandingGear { t, .. } => *t,
         }
     }
 
@@ -236,7 +286,12 @@ impl VoiceKind {
         )
     }
 
-    fn next_sample(&mut self, dt: f32, sr: f32, rng: &mut XorShift64) -> f32 {
+    /// Whether this voice handles its own internal vacuum/atmosphere acoustic shaping.
+    fn has_custom_atmo_acoustics(&self) -> bool {
+        matches!(self, VoiceKind::Explosion { .. })
+    }
+
+    fn next_sample(&mut self, dt: f32, sr: f32, atmo_density: f32, rng: &mut XorShift64) -> f32 {
         match self {
             VoiceKind::StageSeparate {
                 t,
@@ -469,6 +524,231 @@ impl VoiceKind {
                 let puff = lp.lowpass(rng.next_bipolar(), 180.0, sr) * env * 0.85;
                 thump + puff
             }
+            VoiceKind::Explosion {
+                t,
+                dur,
+                sub_phase,
+                brown,
+                pink,
+                fire_lp,
+                shrapnel_hp,
+                shrapnel_bp,
+                shrapnel_env,
+                crack_hp,
+                hull_lp,
+            } => {
+                let time = *t;
+                *t += dt;
+                if time >= *dur {
+                    return 0.0;
+                }
+
+                let white = rng.next_bipolar();
+                let pink_s = pink.process(white);
+                *brown = (*brown * 0.986 + white * 0.145).clamp(-1.5, 1.5);
+
+                // Smooth end-of-voice fade to guarantee click-free decay to exact silence
+                let tail_fade = ((*dur - time) / 0.12).clamp(0.0, 1.0);
+
+                // 1. Instant broadband pressure-crack transient (0..35 ms)
+                let crack = if time < 0.035 {
+                    let attack = (time / 0.0012).min(1.0);
+                    let decay = (-time * 105.0).exp();
+                    let snap = crack_hp.highpass(white, 950.0, sr);
+                    (white * 0.45 + snap * 0.95) * attack * decay * 1.15
+                } else {
+                    0.0
+                };
+
+                // 2. Massive sub-bass shockwave boom: 115 Hz -> 26 Hz over 0.95 s, soft tanh saturation
+                let sub_u = (time / 0.95).clamp(0.0, 1.0);
+                let sub_freq = 26.0 + 89.0 * (1.0 - sub_u).powf(2.2);
+                *sub_phase = (*sub_phase + TAU * sub_freq * dt) % TAU;
+                let sub_env = if time < 0.95 {
+                    let attack = (time / 0.004).min(1.0);
+                    let decay = (-time * 3.1).exp() * (1.0 - sub_u).powf(0.45);
+                    attack * decay
+                } else {
+                    0.0
+                };
+                let sub_raw = (sub_phase.sin() + 0.25 * (2.0 * *sub_phase).sin() * (1.0 - sub_u))
+                    * sub_env
+                    * 1.65;
+                let sub_boom = sub_raw.tanh() * 0.85;
+
+                // 3. Deep filtered roaring fireball rumble: brown/pink noise through time-varying
+                //    lowpass 1800 Hz -> 160 Hz over 1.6 s
+                let fire_u = (time / 1.6).clamp(0.0, 1.0);
+                let fire_cutoff = 160.0 + 1640.0 * (1.0 - fire_u).powf(2.0);
+                let fire_src = *brown * 0.95 + pink_s * 1.15;
+                let fire_filtered = fire_lp.lowpass(fire_src, fire_cutoff, sr);
+                let fire_attack = (time / 0.015).min(1.0);
+                let fire_env = fire_attack * (-time * 1.95).exp() * tail_fade;
+                let fireball = fire_filtered * fire_env * 1.15;
+
+                // 4. Metallic shrapnel crackle bursts: sparse high-passed impulses in 0.05..0.75 s
+                if (0.05..=0.75).contains(&time) {
+                    let shrap_u = (time - 0.05) / 0.70;
+                    // Sparse density tapers down over the burst window
+                    let trigger_thresh = 0.9965 + 0.0022 * shrap_u;
+                    if rng.next_unipolar() > trigger_thresh {
+                        let amp = (0.55 + 0.65 * rng.next_unipolar()) * (1.0 - 0.65 * shrap_u);
+                        *shrapnel_env = (*shrapnel_env + amp).min(1.5);
+                    }
+                }
+                *shrapnel_env *= (-dt * 75.0).exp();
+                let shrap_hp_sig = shrapnel_hp.highpass(white, 2400.0, sr);
+                let (_, shrap_bp_sig, _) = shrapnel_bp.process(shrap_hp_sig, 3800.0, 2.4, sr);
+                let shrapnel = (shrap_hp_sig * 0.45 + shrap_bp_sig * 0.85) * *shrapnel_env * 0.75;
+
+                // Vacuum acoustics consistency:
+                // Full atmosphere: broadband crack + sub boom + roaring fireball + metallic shrapnel.
+                // Vacuum (atmo_density < 0.05): strongly attenuate airborne crackle/shrapnel/highs
+                // and preserve low muffled hull-conducted shockwave thud (KSP / The Expanse feel).
+                let atmo = atmo_density.clamp(0.0, 1.0);
+                let air_scale = if atmo < 0.05 {
+                    (atmo / 0.05) * 0.04
+                } else {
+                    0.04 + 0.96 * ((atmo - 0.05) / 0.95).powf(0.7)
+                };
+
+                let airborne = (crack + fireball * 0.85 + shrapnel) * air_scale;
+                let hull_input = sub_boom + fireball * 0.35;
+                let hull_cutoff = 115.0 + 185.0 * atmo;
+                let hull_muffled = hull_lp.lowpass(hull_input, hull_cutoff, sr);
+
+                let hull_gain = 0.65 + 0.35 * atmo;
+                let direct_sub = sub_boom * (0.20 + 0.80 * air_scale);
+
+                (airborne + hull_muffled * hull_gain * (1.0 - air_scale * 0.65) + direct_sub * 0.55)
+                    * tail_fade
+            }
+            VoiceKind::Splashdown {
+                t,
+                dur,
+                thump_phase,
+                bubble_p1,
+                bubble_p2,
+                spray_bp,
+                spray_hp,
+                foam_lp,
+            } => {
+                let time = *t;
+                *t += dt;
+                if time >= *dur {
+                    return 0.0;
+                }
+
+                let white = rng.next_bipolar();
+                let tail_fade = ((*dur - time) / 0.12).clamp(0.0, 1.0);
+
+                // 1. Soft low-end hull thump: 95 Hz -> 42 Hz over 0.25 s
+                let thump = if time < 0.25 {
+                    let u = (time / 0.25).clamp(0.0, 1.0);
+                    let freq = 42.0 + 53.0 * (1.0 - u).powf(1.6);
+                    *thump_phase = (*thump_phase + TAU * freq * dt) % TAU;
+                    let attack = (time / 0.008).min(1.0);
+                    let decay = (-time * 10.5).exp() * (1.0 - u).powf(0.5);
+                    let body = thump_phase.sin() * 0.78 + foam_lp.lowpass(white, 130.0, sr) * 0.85;
+                    body * attack * decay * 0.90
+                } else {
+                    0.0
+                };
+
+                // 2. Foaming bandpass/highpass white-noise water spray rush (0.02..1.35 s)
+                //    with bubbly amplitude modulation
+                let spray = if (0.02..=1.35).contains(&time) {
+                    let st = time - 0.02;
+                    let su = (st / 1.33).clamp(0.0, 1.0);
+
+                    // Dual asynchronous bubble LFOs create organic turbulent water/foam modulation
+                    let f_b1 = 11.5 - 5.0 * su;
+                    let f_b2 = 19.3 - 7.5 * su;
+                    *bubble_p1 = (*bubble_p1 + TAU * f_b1 * dt) % TAU;
+                    *bubble_p2 = (*bubble_p2 + TAU * f_b2 * dt) % TAU;
+                    let bubble_mod =
+                        0.68 + 0.20 * bubble_p1.sin() + 0.12 * bubble_p2.sin();
+
+                    let center_hz = 1650.0 - 950.0 * su.powf(0.85);
+                    let (_, bp_sig, _) = spray_bp.process(white, center_hz, 1.15, sr);
+                    let hp_sig = spray_hp.highpass(white, 2100.0 + 700.0 * (1.0 - su), sr);
+
+                    let attack = (st / 0.045).min(1.0);
+                    let decay = (-st * 2.15).exp() * (1.0 - su).powf(0.55);
+                    (bp_sig * 0.75 + hp_sig * 0.38) * bubble_mod * attack * decay * 0.85
+                } else {
+                    0.0
+                };
+
+                (thump + spray) * tail_fade
+            }
+            VoiceKind::LandingGear {
+                t,
+                dur,
+                motor_phase,
+                harm_phase,
+                latch_p1,
+                latch_p2,
+                whirr_bp,
+                latch_bp,
+            } => {
+                let time = *t;
+                *t += dt;
+                if time >= *dur {
+                    return 0.0;
+                }
+
+                let white = rng.next_bipolar();
+                let tail_fade = ((*dur - time) / 0.025).clamp(0.0, 1.0);
+
+                // 1. Aerospace hydraulic actuator whirr: 220 Hz -> 340 Hz ramp over 0.00..0.34 s
+                let whirr = if time < 0.35 {
+                    let wu = (time / 0.34).clamp(0.0, 1.0);
+                    let base_hz = 220.0 + 120.0 * wu;
+                    *motor_phase = (*motor_phase + TAU * base_hz * dt) % TAU;
+                    *harm_phase = (*harm_phase + TAU * (base_hz * 2.5) * dt) % TAU;
+
+                    let attack = (time / 0.022).min(1.0);
+                    let release = ((0.35 - time) / 0.04).clamp(0.0, 1.0);
+                    let env = attack * release;
+
+                    // Subtle hydraulic fluid hiss + servo whine harmonics
+                    let (_, fluid_bp, _) = whirr_bp.process(white, 900.0 + 500.0 * wu, 2.0, sr);
+                    let servo = motor_phase.sin() * 0.55
+                        + (2.0 * *motor_phase).sin() * 0.22
+                        + harm_phase.sin() * 0.16;
+                    (servo * 0.38 + fluid_bp * 0.22) * env
+                } else {
+                    0.0
+                };
+
+                // 2. Mechanical end-stop lock clunk + metallic latch click (starts at 0.33 s)
+                let latch = if time >= 0.33 {
+                    let lt = time - 0.33;
+                    *latch_p1 = (*latch_p1 + TAU * 310.0 * dt) % TAU;
+                    *latch_p2 = (*latch_p2 + TAU * 1580.0 * dt) % TAU;
+
+                    // Heavy mechanical end-stop clunk
+                    let clunk_env = (lt / 0.002).min(1.0) * (-lt * 48.0).exp();
+                    let clunk = latch_p1.sin() * clunk_env * 0.58;
+
+                    // Crisp secondary metallic lock-pin click (12 ms after clunk)
+                    let pin_env = if lt >= 0.012 {
+                        let pt = lt - 0.012;
+                        (-pt * 125.0).exp()
+                    } else {
+                        0.0
+                    };
+                    let (_, click_bp, _) = latch_bp.process(white, 2200.0, 2.6, sr);
+                    let pin_click = (latch_p2.sin() * 0.45 + click_bp * 0.75) * pin_env * 0.52;
+
+                    clunk + pin_click
+                } else {
+                    0.0
+                };
+
+                (whirr + latch) * tail_fade
+            }
         }
     }
 }
@@ -664,6 +944,39 @@ impl RocketSynth {
                 dur: 0.26,
                 phase: 0.0,
             },
+            SoundEvent::Explosion => VoiceKind::Explosion {
+                t: 0.0,
+                dur: 1.75,
+                sub_phase: 0.0,
+                brown: 0.0,
+                pink: PinkFilter::default(),
+                fire_lp: OnePole::default(),
+                shrapnel_hp: OnePole::default(),
+                shrapnel_bp: SvFilter::default(),
+                shrapnel_env: 0.0,
+                crack_hp: OnePole::default(),
+                hull_lp: OnePole::default(),
+            },
+            SoundEvent::Splashdown => VoiceKind::Splashdown {
+                t: 0.0,
+                dur: 1.45,
+                thump_phase: 0.0,
+                bubble_p1: 0.0,
+                bubble_p2: 0.0,
+                spray_bp: SvFilter::default(),
+                spray_hp: OnePole::default(),
+                foam_lp: OnePole::default(),
+            },
+            SoundEvent::LandingGear => VoiceKind::LandingGear {
+                t: 0.0,
+                dur: 0.42,
+                motor_phase: 0.0,
+                harm_phase: 0.0,
+                latch_p1: 0.0,
+                latch_p2: 0.0,
+                whirr_bp: SvFilter::default(),
+                latch_bp: SvFilter::default(),
+            },
         };
         self.spawn_voice(voice);
     }
@@ -742,14 +1055,17 @@ impl RocketSynth {
         // 3. One-shot procedural voices
         let mut world_voices = 0.0;
         let mut ui_voices = 0.0;
+        let atmo_density = self.s_atmo;
         for slot in &mut self.voices {
             if let Some(voice) = slot {
-                let sample = voice.next_sample(dt, sr, &mut self.rng);
+                let sample = voice.next_sample(dt, sr, atmo_density, &mut self.rng);
                 if voice.is_ui_or_cockpit() {
                     ui_voices += sample;
+                } else if voice.has_custom_atmo_acoustics() {
+                    world_voices += sample;
                 } else {
                     // World events still transmit muffled vibration through the hull in vacuum
-                    let hull_transmission = 0.25 + 0.75 * self.s_atmo;
+                    let hull_transmission = 0.25 + 0.75 * atmo_density;
                     world_voices += sample * hull_transmission;
                 }
                 if voice.is_done() {
@@ -1019,6 +1335,9 @@ mod tests {
             SoundEvent::UiClick,
             SoundEvent::OrbitAchieved,
             SoundEvent::WarningBeep,
+            SoundEvent::Explosion,
+            SoundEvent::Splashdown,
+            SoundEvent::LandingGear,
         ] {
             synth.trigger(event);
         }
@@ -1243,6 +1562,105 @@ mod tests {
             "transonic Mach 1 crossing should increase buffet/thump energy ({} vs {})",
             rms(&transonic),
             rms(&subsonic)
+        );
+    }
+
+    #[test]
+    fn stage1_events_roundtrip_tags_render_bounded_stereo_and_decay_to_silence() {
+        let cases = [
+            (SoundEvent::Explosion, 9_u8, 1.85_f32),
+            (SoundEvent::Splashdown, 10_u8, 1.55_f32),
+            (SoundEvent::LandingGear, 11_u8, 0.55_f32),
+        ];
+
+        for (event, expected_tag, active_duration_s) in cases {
+            assert_eq!(event.to_tag(), expected_tag);
+            assert_eq!(SoundEvent::from_tag(expected_tag), Some(event));
+
+            let mut synth = RocketSynth::new(TEST_SR);
+            synth.set_telemetry(AudioTelemetry {
+                atmo_density_norm: 1.0,
+                master_volume: 1.0,
+                ..AudioTelemetry::default()
+            });
+            synth.trigger(event);
+
+            let active_frames = (active_duration_s * TEST_SR) as usize;
+            let mut active_stereo = vec![0.0_f32; active_frames * 2];
+            synth.render_interleaved(&mut active_stereo, 2);
+
+            for (i, frame) in active_stereo.as_chunks::<2>().0.iter().enumerate() {
+                assert_eq!(frame[0], frame[1], "{event:?} stereo channel mismatch at frame {i}");
+                assert!(
+                    frame[0].is_finite() && frame[0].abs() <= 1.0,
+                    "{event:?} out-of-bounds/non-finite sample at frame {i}: {}",
+                    frame[0]
+                );
+            }
+            let active_rms = rms(&active_stereo);
+            assert!(
+                active_rms > 0.03,
+                "{event:?} should produce clear audible stereo energy (got rms={active_rms})"
+            );
+
+            // Allow DC blocker (~5 Hz) to settle after voice completion, then verify silence tail
+            let _ = render_samples(&mut synth, 24_000);
+            let mut tail_stereo = vec![0.0_f32; 9_600 * 2];
+            synth.render_interleaved(&mut tail_stereo, 2);
+            let tail_rms = rms(&tail_stereo);
+            assert!(
+                tail_rms < 1e-4,
+                "{event:?} should decay cleanly to silence (got tail_rms={tail_rms})"
+            );
+        }
+
+        // Verify invalid tags still return None
+        assert_eq!(SoundEvent::from_tag(0), None);
+        assert_eq!(SoundEvent::from_tag(12), None);
+    }
+
+    #[test]
+    fn vacuum_muffling_reduces_explosion_high_frequency_energy_vs_sea_level() {
+        // Sea-level detonation (atmo = 1.0): full crack + shockwave + fireball + shrapnel
+        let mut sea_synth = RocketSynth::new(TEST_SR);
+        sea_synth.set_telemetry(AudioTelemetry {
+            atmo_density_norm: 1.0,
+            master_volume: 1.0,
+            ..AudioTelemetry::default()
+        });
+        // Warm up parameter slewers so s_atmo is settled at 1.0
+        let _ = render_samples(&mut sea_synth, 9_600);
+        sea_synth.trigger(SoundEvent::Explosion);
+        let sea_samples = render_samples(&mut sea_synth, 48_000);
+
+        // Vacuum detonation (atmo = 0.0 < 0.05): muffled hull-conducted shockwave thud
+        let mut vac_synth = RocketSynth::new(TEST_SR);
+        vac_synth.set_telemetry(AudioTelemetry {
+            atmo_density_norm: 0.0,
+            master_volume: 1.0,
+            ..AudioTelemetry::default()
+        });
+        // Warm up parameter slewers so s_atmo settles cleanly below 0.05
+        let _ = render_samples(&mut vac_synth, 14_400);
+        vac_synth.trigger(SoundEvent::Explosion);
+        let vac_samples = render_samples(&mut vac_synth, 48_000);
+
+        let sea_hf = high_freq_energy(&sea_samples);
+        let vac_hf = high_freq_energy(&vac_samples);
+        let sea_rms = rms(&sea_samples);
+        let vac_rms = rms(&vac_samples);
+
+        assert!(
+            sea_rms > 0.08,
+            "sea-level Explosion should produce strong energy (got rms={sea_rms})"
+        );
+        assert!(
+            vac_rms > 0.02,
+            "vacuum Explosion should retain muffled hull-conducted shockwave thud (got rms={vac_rms})"
+        );
+        assert!(
+            vac_hf < sea_hf * 0.25,
+            "vacuum Explosion high-frequency energy ({vac_hf}) must be strongly attenuated vs sea level ({sea_hf})"
         );
     }
 }

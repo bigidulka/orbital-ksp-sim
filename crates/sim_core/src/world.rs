@@ -13,6 +13,14 @@ use std::sync::Arc;
 
 /// Maximum number of recent structured flight events retained on `SimWorld::events`.
 const MAX_FLIGHT_EVENTS: usize = 32;
+/// Maximum number of recent explosion records retained on `SimWorld::explosions`.
+const MAX_EXPLOSION_RECORDS: usize = 16;
+/// Retention window (mission seconds) for explosion records before pruning.
+const EXPLOSION_RETENTION_S: f64 = 8.0;
+/// Analytical lateral aerodynamic bending stress threshold (Pa) for structural breakup.
+const STRUCTURAL_BREAK_STRESS_PA: f64 = 52_000.0;
+/// Sustained overload duration (seconds) required above `STRUCTURAL_BREAK_STRESS_PA` before snapping.
+const STRUCTURAL_BREAK_SUSTAIN_S: f64 = 0.35;
 
 /// Structured flight event categories for HUD log, audio triggers, and verification tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,11 +28,37 @@ pub enum FlightEventKind {
     Stage,
     Liftoff,
     ParachuteDeployed,
+    LandingGear,
+    StructuralFailure,
     PartDestroyed,
     Overheat,
     Impact,
     Touchdown,
+    Splashdown,
     VesselDestroyed,
+}
+
+/// Cumulative mission telemetry and milestone summary tracked live by `SimWorld`.
+#[derive(Debug, Clone, Default)]
+pub struct MissionStats {
+    pub max_altitude_m: f64,
+    pub max_speed_m_s: f64,
+    pub max_gee: f64,
+    pub max_q_pa: f64,
+    pub max_temp_k: f64,
+    pub stages_fired: u32,
+    pub parts_lost: u32,
+    pub reached_space: bool,
+    pub achieved_orbit: bool,
+}
+
+/// 3D explosion event emitted whenever a part or vessel is destroyed (overheat, impact, or breakup).
+#[derive(Debug, Clone, Copy)]
+pub struct ExplosionRecord {
+    pub id: u64,
+    pub time_s: f64,
+    pub world_pos: DVec3,
+    pub radius_m: f32,
 }
 
 /// Timestamped flight event recorded by the physics kernel.
@@ -71,6 +105,10 @@ pub struct FlightTelemetry {
     pub autopilot_enabled: bool,
     pub autopilot_phase: AscentPhase,
     pub landed: bool,
+    pub splashed: bool,
+    pub landing_legs_deployed: bool,
+    pub has_landing_legs: bool,
+    pub aero_stress_ratio: f64,
     pub debris_count: usize,
     pub parachute_deploy_frac: f64,
     pub ablator_remaining_kg: f64,
@@ -84,6 +122,14 @@ pub struct SimWorld {
     pub vessel: Vessel,
     pub debris: Vec<DebrisBody>,
     pub events: Vec<FlightEvent>,
+    /// Monotonically incrementing sequence counter incremented on every `record_event`.
+    pub event_seq: u64,
+    /// Cumulative live mission telemetry and milestone summary.
+    pub mission_stats: MissionStats,
+    /// Recent 3D explosion sites (capped at 16, pruned after 8 s of mission time).
+    pub explosions: Vec<ExplosionRecord>,
+    /// Latest analytical lateral aerodynamic bending stress ratio (`>= 1.0` = overload).
+    pub last_aero_stress_ratio: f64,
     pub mission_time_s: f64,
     pub fixed_dt: f64,
     pub warp_levels: Vec<f64>,
@@ -98,6 +144,8 @@ pub struct SimWorld {
     pub launchpad_pos_body_fixed: DVec3,
     pub launchpad_up_body_fixed: DVec3,
     next_debris_id: u64,
+    next_explosion_id: u64,
+    aero_overstress_timer_s: f64,
     orbit_sample_accum_s: f64,
     pub last_step_us: f64,
 }
@@ -175,6 +223,14 @@ impl SimWorld {
             vessel,
             debris: Vec::new(),
             events: Vec::new(),
+            event_seq: 0,
+            mission_stats: MissionStats {
+                max_altitude_m: site_alt.max(0.0),
+                max_temp_k: 288.15,
+                ..MissionStats::default()
+            },
+            explosions: Vec::new(),
+            last_aero_stress_ratio: 0.0,
             mission_time_s: 0.0,
             fixed_dt: 1.0 / 60.0,
             warp_levels: vec![1.0, 2.0, 4.0, 10.0, 50.0, 250.0, 1000.0, 10000.0],
@@ -189,22 +245,57 @@ impl SimWorld {
             launchpad_pos_body_fixed: pad_pos_fixed,
             launchpad_up_body_fixed: up_fixed,
             next_debris_id: 0,
+            next_explosion_id: 0,
+            aero_overstress_timer_s: 0.0,
             orbit_sample_accum_s: 0.0,
             last_step_us: 0.0,
         })
     }
 
-    /// Record a structured flight event (bounded to the most recent 32 events).
+    /// Record a structured flight event (bounded to the most recent 32 events) and advance `event_seq`.
     pub fn record_event(&mut self, kind: FlightEventKind, message: impl Into<String>) {
         if self.events.len() >= MAX_FLIGHT_EVENTS {
             let overflow = self.events.len() + 1 - MAX_FLIGHT_EVENTS;
             self.events.drain(0..overflow);
         }
+        self.event_seq = self.event_seq.saturating_add(1);
         self.events.push(FlightEvent {
             time_s: self.mission_time_s,
             kind,
             message: message.into(),
         });
+    }
+
+    /// Record a 3D explosion event for audio/VFX rendering (bounded to 16 recent records).
+    pub fn record_explosion(&mut self, world_pos: DVec3, radius_m: f32) {
+        if self.explosions.len() >= MAX_EXPLOSION_RECORDS {
+            let overflow = self.explosions.len() + 1 - MAX_EXPLOSION_RECORDS;
+            self.explosions.drain(0..overflow);
+        }
+        self.next_explosion_id = self.next_explosion_id.saturating_add(1);
+        self.explosions.push(ExplosionRecord {
+            id: self.next_explosion_id,
+            time_s: self.mission_time_s,
+            world_pos,
+            radius_m: radius_m.max(0.5),
+        });
+    }
+
+    /// Toggle deployable landing legs (`L` key). Returns the new deployed state.
+    pub fn toggle_landing_legs(&mut self) -> bool {
+        if self.vessel.destroyed || !self.vessel.has_landing_legs() {
+            return self.vessel.landing_legs_deployed;
+        }
+        let next_state = !self.vessel.landing_legs_deployed;
+        self.vessel.set_landing_legs_deployed(next_state);
+        self.vessel.recompute_mass_properties(&self.catalog);
+        let msg = if next_state {
+            "Landing legs deployed"
+        } else {
+            "Landing legs retracted"
+        };
+        self.record_event(FlightEventKind::LandingGear, msg);
+        next_state
     }
 
     /// Borrow the bounded slice of recent flight events.
@@ -309,6 +400,7 @@ impl SimWorld {
             .filter(|p| p.parachute_deployed)
             .count();
         if let Some(s) = stage_fired {
+            self.mission_stats.stages_fired = self.mission_stats.stages_fired.saturating_add(1);
             if chutes_after > chutes_before {
                 self.record_event(
                     FlightEventKind::ParachuteDeployed,
@@ -397,6 +489,8 @@ impl SimWorld {
         let alt = self.vessel.pos.length() - body.radius_m;
         self.last_atmo = sample_atmosphere(body.atmosphere.as_ref(), alt);
         self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, body.mu_m3_s2, body.radius_m);
+        self.update_mission_stats(&body, alt, self.vessel.vel.length(), 0.0);
+        self.prune_explosions();
 
         // Drop back to 1x physics if entering atmosphere!
         let atmo_max = body.atmosphere.as_ref().map(|a| a.max_altitude_m).unwrap_or(0.0);
@@ -634,8 +728,20 @@ impl SimWorld {
         if !overheated_uids.is_empty() {
             let catalog = self.catalog.clone();
             for (uid, part_name, temp_k, max_t) in overheated_uids {
+                let exp_pos = self.vessel.part_world_pos(uid);
+                let exp_radius = self
+                    .vessel
+                    .parts
+                    .iter()
+                    .find(|p| p.uid == uid)
+                    .and_then(|p| catalog.part(&p.part_id))
+                    .map(|d| (d.dimensions.max_radius().max(d.dimensions.height * 0.5) * 2.2) as f32)
+                    .unwrap_or(2.2);
                 let removed = self.vessel.destroy_part(uid, &catalog);
                 if !removed.is_empty() {
+                    self.mission_stats.parts_lost =
+                        self.mission_stats.parts_lost.saturating_add(removed.len() as u32);
+                    self.record_explosion(exp_pos, exp_radius);
                     self.record_event(
                         FlightEventKind::Overheat,
                         format!(
@@ -649,11 +755,74 @@ impl SimWorld {
                 }
             }
             if self.vessel.destroyed {
+                self.record_explosion(self.vessel.pos, 6.0);
                 self.record_event(
                     FlightEventKind::VesselDestroyed,
                     format!("{} lost to thermal overheat", self.vessel.name),
                 );
             }
+        }
+
+        // 3c. Analytical aerodynamic structural breakup (Max-Q * sin(AoA) * slenderness)
+        if !self.vessel.destroyed && !self.vessel.landed && aero.dynamic_pressure_pa > 12_000.0 {
+            let lateral_q = aero.dynamic_pressure_pa * aero.aoa_rad.sin().abs();
+            let slenderness =
+                ((self.vessel.mass_props.top_extent_m - self.vessel.mass_props.bottom_extent_m) / 3.0)
+                    .clamp(1.0, 8.0);
+            let bend_stress_pa = lateral_q * slenderness;
+            let stress_ratio = bend_stress_pa / STRUCTURAL_BREAK_STRESS_PA;
+            self.last_aero_stress_ratio = stress_ratio;
+
+            if stress_ratio >= 1.0 {
+                self.aero_overstress_timer_s += dt;
+                if self.aero_overstress_timer_s >= STRUCTURAL_BREAK_SUSTAIN_S {
+                    self.aero_overstress_timer_s = 0.0;
+                    if let Some((snap_uid, snap_name, snap_radius)) = self.pick_stressed_structural_joint() {
+                        let snap_pos = self.vessel.part_world_pos(snap_uid);
+                        let catalog = self.catalog.clone();
+                        let (removed, detached_debris) = self.vessel.snap_structural_part(
+                            snap_uid,
+                            &catalog,
+                            &mut self.next_debris_id,
+                        );
+                        if let Some(deb) = detached_debris {
+                            self.debris.push(deb);
+                        }
+                        if !removed.is_empty() {
+                            self.mission_stats.parts_lost = self
+                                .mission_stats
+                                .parts_lost
+                                .saturating_add(removed.len() as u32);
+                            self.record_explosion(snap_pos, snap_radius);
+                            self.record_event(
+                                FlightEventKind::StructuralFailure,
+                                format!(
+                                    "Aerodynamic breakup at Max-Q (q={:.1} kPa, AoA={:.1}°): {} snapped!",
+                                    aero.dynamic_pressure_pa / 1000.0,
+                                    aero.aoa_rad.to_degrees(),
+                                    snap_name
+                                ),
+                            );
+                            self.record_event(
+                                FlightEventKind::PartDestroyed,
+                                format!("Structural breakup lost: {}", removed.join(", ")),
+                            );
+                        }
+                        if self.vessel.destroyed {
+                            self.record_explosion(self.vessel.pos, 6.0);
+                            self.record_event(
+                                FlightEventKind::VesselDestroyed,
+                                format!("{} broke apart at Max-Q", self.vessel.name),
+                            );
+                        }
+                    }
+                }
+            } else {
+                self.aero_overstress_timer_s = (self.aero_overstress_timer_s - dt * 2.0).max(0.0);
+            }
+        } else {
+            self.last_aero_stress_ratio = 0.0;
+            self.aero_overstress_timer_s = 0.0;
         }
 
         self.aero_state.dynamic_pressure_pa = aero.dynamic_pressure_pa;
@@ -689,6 +858,10 @@ impl SimWorld {
             self.step_debris(dt, &body, omega_vec);
             self.mission_time_s += dt;
             self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
+            let alt_now = self.vessel.pos.length() - r_body;
+            let spd_now = (self.vessel.vel - omega_vec.cross(self.vessel.pos)).length();
+            self.update_mission_stats(&body, alt_now, spd_now, 0.0);
+            self.prune_explosions();
             return;
         }
 
@@ -708,6 +881,7 @@ impl SimWorld {
             if net_up_accel > 0.15 {
                 // Liftoff!
                 self.vessel.landed = false;
+                self.vessel.splashed = false;
                 self.record_event(FlightEventKind::Liftoff, format!("{} liftoff!", self.vessel.name));
             } else {
                 // Stay cleanly clamped to rotating planetary surface
@@ -718,6 +892,8 @@ impl SimWorld {
                 self.vessel.ang_vel = DVec3::ZERO;
                 self.mission_time_s += dt;
                 self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
+                self.update_mission_stats(&body, ground_h, 0.0, 1.0);
+                self.prune_explosions();
                 return;
             }
         }
@@ -780,12 +956,25 @@ impl SimWorld {
             let v_vert = v_surf_after.dot(up_after);
             let impact_speed = (-v_vert).max(0.0);
 
-            let has_legs = self.vessel.has_landing_legs();
+            let has_active_legs = self.vessel.has_active_landing_legs();
             let has_chute = self.vessel.max_parachute_deploy_frac() > 0.25;
-            let safe_v_limit = if has_legs || has_chute { 14.0 } else { 9.0 };
+            let is_water = ground_height <= 0.05 && body.atmosphere.is_some();
+
+            let base_safe_v = if has_active_legs {
+                14.5
+            } else if has_chute {
+                14.0
+            } else {
+                9.0
+            };
+            let safe_v_limit = if is_water {
+                base_safe_v + 3.0
+            } else {
+                base_safe_v
+            };
 
             if impact_speed > safe_v_limit {
-                // Hard impact: destroy bottom-most impacting part (or whole vessel if root pod > 22 m/s)
+                // Hard impact (ground or water): destroy bottom-most impacting part (or whole vessel if root pod > 22 m/s)
                 let bottom_part = self
                     .vessel
                     .parts
@@ -800,32 +989,52 @@ impl SimWorld {
 
                 let catalog = self.catalog.clone();
                 if let Some((uid, is_root, part_id)) = bottom_part {
+                    let exp_pos = self.vessel.part_world_pos(uid);
+                    let exp_radius = catalog
+                        .part(&part_id)
+                        .map(|d| (d.dimensions.max_radius().max(d.dimensions.height * 0.5) * 2.4) as f32)
+                        .unwrap_or(2.5);
                     let part_name = catalog
                         .part(&part_id)
                         .map(|d| d.name.clone())
                         .unwrap_or(part_id);
+                    let surface_label = if is_water { "water" } else { "surface" };
                     if is_root && impact_speed > 22.0 {
-                        self.vessel.destroy_part(uid, &catalog);
+                        let removed = self.vessel.destroy_part(uid, &catalog);
+                        self.mission_stats.parts_lost = self
+                            .mission_stats
+                            .parts_lost
+                            .saturating_add(removed.len() as u32);
                         self.vessel.destroyed = true;
                         self.vessel.pos = up_after * (r_body + ground_height + 0.5);
                         self.vessel.vel = omega_vec.cross(self.vessel.pos);
                         self.vessel.ang_vel = DVec3::ZERO;
                         self.vessel.landed = true;
+                        self.record_explosion(exp_pos, exp_radius.max(5.5));
                         self.record_event(
                             FlightEventKind::Impact,
                             format!(
-                                "Catastrophic surface impact at {impact_speed:.1} m/s: {part_name} destroyed"
+                                "Catastrophic {surface_label} impact at {impact_speed:.1} m/s: {part_name} destroyed"
                             ),
                         );
                         self.record_event(
                             FlightEventKind::VesselDestroyed,
-                            format!("{} destroyed on impact", self.vessel.name),
+                            format!("{} destroyed on {surface_label} impact", self.vessel.name),
                         );
                     } else {
                         let removed = self.vessel.destroy_part(uid, &catalog);
+                        if !removed.is_empty() {
+                            self.mission_stats.parts_lost = self
+                                .mission_stats
+                                .parts_lost
+                                .saturating_add(removed.len() as u32);
+                            self.record_explosion(exp_pos, exp_radius);
+                        }
                         self.record_event(
                             FlightEventKind::Impact,
-                            format!("Hard impact at {impact_speed:.1} m/s (limit {safe_v_limit:.0} m/s)"),
+                            format!(
+                                "Hard {surface_label} impact at {impact_speed:.1} m/s (limit {safe_v_limit:.1} m/s)"
+                            ),
                         );
                         if !removed.is_empty() {
                             self.record_event(
@@ -848,69 +1057,110 @@ impl SimWorld {
                             self.vessel.vel = omega_vec.cross(self.vessel.pos);
                             self.vessel.ang_vel = DVec3::ZERO;
                             self.vessel.landed = true;
+                            self.record_explosion(self.vessel.pos, 5.5);
                             self.record_event(
                                 FlightEventKind::VesselDestroyed,
-                                format!("{} destroyed on impact", self.vessel.name),
+                                format!("{} destroyed on {surface_label} impact", self.vessel.name),
                             );
                         }
                     }
                 }
             } else if v_vert <= 0.5 {
-                // Safe landing envelope: damped spring-damper settling + surface friction braking
+                // Safe landing / ocean splashdown envelope
                 let v_horiz = v_surf_after - up_after * v_vert;
                 let horiz_speed = v_horiz.length();
-
-                // Landing legs provide softer spring stiffness + strong hydraulic damping
-                let (k_spring, c_damp, mu_fric) = if has_legs {
-                    (24.0, 11.5, 0.85)
-                } else {
-                    (36.0, 14.0, 0.95)
-                };
-
-                // Spring-damper normal acceleration (clamped so thin dt stays rock-solid)
                 let g_local = mu / (r_after * r_after);
-                let a_norm = (k_spring * penetration + c_damp * impact_speed).min(6.0 * g_local);
-                let new_v_vert = (v_vert + a_norm * dt).min(0.6);
 
-                // Coulomb surface friction smoothly brakes horizontal speed to rest
-                let decel_fric = (mu_fric * g_local * dt).max(0.0);
-                let new_v_horiz = if horiz_speed > decel_fric {
-                    v_horiz * ((horiz_speed - decel_fric) / horiz_speed)
-                } else {
-                    DVec3::ZERO
-                };
+                if is_water {
+                    // Hydrodynamic buoyancy + heavy water damping + strong horizontal water drag
+                    let k_buoy = 16.0;
+                    let c_water = 14.0;
+                    let a_norm = (k_buoy * penetration + c_water * impact_speed).min(5.0 * g_local);
+                    let new_v_vert = (v_vert + a_norm * dt).min(0.45);
+                    let water_horiz_damp = (1.0 - 4.5 * dt).clamp(0.0, 1.0);
+                    let new_v_horiz = v_horiz * water_horiz_damp;
 
-                // Clamp position onto ground deck so vessel never sinks beneath terrain
-                self.vessel.pos = up_after * min_r;
-                self.vessel.vel = omega_vec.cross(self.vessel.pos)
-                    + up_after * new_v_vert.max(0.0)
-                    + new_v_horiz;
-                // Damp tipping angular velocity smoothly on surface contact
-                self.vessel.ang_vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
+                    self.vessel.pos = up_after * min_r;
+                    self.vessel.vel = omega_vec.cross(self.vessel.pos)
+                        + up_after * new_v_vert.max(0.0)
+                        + new_v_horiz;
+                    self.vessel.ang_vel *= (1.0 - 7.5 * dt).clamp(0.0, 1.0);
 
-                // Settle cleanly into landed state once vertical + horizontal motion is absorbed
-                if new_v_vert.abs() < 0.75 && new_v_horiz.length() < 0.85 {
-                    self.vessel.vel = omega_vec.cross(self.vessel.pos);
-                    self.vessel.ang_vel = DVec3::ZERO;
-                    self.vessel.landed = true;
-                    // Collapse parachutes upon touchdown
-                    let mut had_chutes = false;
-                    for p in &mut self.vessel.parts {
-                        if p.parachute_deploy_frac > 0.0 {
-                            p.parachute_deploy_frac = 0.0;
-                            had_chutes = true;
+                    if new_v_vert.abs() < 0.75 && new_v_horiz.length() < 0.85 {
+                        self.vessel.vel = omega_vec.cross(self.vessel.pos);
+                        self.vessel.ang_vel = DVec3::ZERO;
+                        self.vessel.landed = true;
+                        self.vessel.splashed = true;
+                        let mut had_chutes = false;
+                        for p in &mut self.vessel.parts {
+                            if p.parachute_deploy_frac > 0.0 {
+                                p.parachute_deploy_frac = 0.0;
+                                had_chutes = true;
+                            }
                         }
+                        if had_chutes {
+                            self.vessel.mark_mass_dirty();
+                            self.vessel.recompute_mass_properties(&self.catalog);
+                        }
+                        self.record_event(
+                            FlightEventKind::Splashdown,
+                            format!("Safe splashdown at {impact_speed:.1} m/s!"),
+                        );
                     }
-                    if had_chutes {
-                        self.vessel.mark_mass_dirty();
-                        self.vessel.recompute_mass_properties(&self.catalog);
+                } else {
+                    // Dry terrain: damped spring-damper settling + surface friction braking
+                    // Deployed landing legs provide softer spring stiffness + hydraulic damping
+                    let (k_spring, c_damp, mu_fric) = if has_active_legs {
+                        (24.0, 11.5, 0.85)
+                    } else {
+                        (36.0, 14.0, 0.95)
+                    };
+
+                    // Spring-damper normal acceleration (clamped so thin dt stays rock-solid)
+                    let a_norm = (k_spring * penetration + c_damp * impact_speed).min(6.0 * g_local);
+                    let new_v_vert = (v_vert + a_norm * dt).min(0.6);
+
+                    // Coulomb surface friction smoothly brakes horizontal speed to rest
+                    let decel_fric = (mu_fric * g_local * dt).max(0.0);
+                    let new_v_horiz = if horiz_speed > decel_fric {
+                        v_horiz * ((horiz_speed - decel_fric) / horiz_speed)
+                    } else {
+                        DVec3::ZERO
+                    };
+
+                    // Clamp position onto ground deck so vessel never sinks beneath terrain
+                    self.vessel.pos = up_after * min_r;
+                    self.vessel.vel = omega_vec.cross(self.vessel.pos)
+                        + up_after * new_v_vert.max(0.0)
+                        + new_v_horiz;
+                    // Damp tipping angular velocity smoothly on surface contact
+                    self.vessel.ang_vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
+
+                    // Settle cleanly into landed state once vertical + horizontal motion is absorbed
+                    if new_v_vert.abs() < 0.75 && new_v_horiz.length() < 0.85 {
+                        self.vessel.vel = omega_vec.cross(self.vessel.pos);
+                        self.vessel.ang_vel = DVec3::ZERO;
+                        self.vessel.landed = true;
+                        self.vessel.splashed = false;
+                        // Collapse parachutes upon touchdown
+                        let mut had_chutes = false;
+                        for p in &mut self.vessel.parts {
+                            if p.parachute_deploy_frac > 0.0 {
+                                p.parachute_deploy_frac = 0.0;
+                                had_chutes = true;
+                            }
+                        }
+                        if had_chutes {
+                            self.vessel.mark_mass_dirty();
+                            self.vessel.recompute_mass_properties(&self.catalog);
+                        }
+                        self.record_event(
+                            FlightEventKind::Touchdown,
+                            format!(
+                                "Safe touchdown at {impact_speed:.1} m/s (ground alt {ground_height:.1} m)"
+                            ),
+                        );
                     }
-                    self.record_event(
-                        FlightEventKind::Touchdown,
-                        format!(
-                            "Safe touchdown at {impact_speed:.1} m/s (ground alt {ground_height:.1} m)"
-                        ),
-                    );
                 }
             }
         }
@@ -920,6 +1170,100 @@ impl SimWorld {
 
         self.mission_time_s += dt;
         self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
+        let alt_end = self.vessel.pos.length() - r_body;
+        let v_srf_end = (self.vessel.vel - omega_vec.cross(self.vessel.pos)).length();
+        let speed_for_stats = v_srf_end.max(self.vessel.vel.length());
+        let felt_gee = non_grav_accel.length() / crate::G0;
+        self.update_mission_stats(&body, alt_end, speed_for_stats, felt_gee);
+        self.prune_explosions();
+    }
+
+    fn update_mission_stats(&mut self, body: &BodyDef, alt_m: f64, speed_m_s: f64, gee: f64) {
+        if alt_m > self.mission_stats.max_altitude_m {
+            self.mission_stats.max_altitude_m = alt_m;
+        }
+        if speed_m_s > self.mission_stats.max_speed_m_s {
+            self.mission_stats.max_speed_m_s = speed_m_s;
+        }
+        if gee > self.mission_stats.max_gee {
+            self.mission_stats.max_gee = gee;
+        }
+        if self.aero_state.dynamic_pressure_pa > self.mission_stats.max_q_pa {
+            self.mission_stats.max_q_pa = self.aero_state.dynamic_pressure_pa;
+        }
+        if self.aero_state.max_part_temp_k > self.mission_stats.max_temp_k {
+            self.mission_stats.max_temp_k = self.aero_state.max_part_temp_k;
+        }
+        let atmo_max = body
+            .atmosphere
+            .as_ref()
+            .map(|a| a.max_altitude_m)
+            .unwrap_or(0.0);
+        if alt_m > atmo_max {
+            self.mission_stats.reached_space = true;
+        }
+        if self.orbit.periapsis_alt_m > atmo_max && self.orbit.eccentricity < 1.0 {
+            self.mission_stats.achieved_orbit = true;
+        }
+    }
+
+    fn prune_explosions(&mut self) {
+        let cutoff = self.mission_time_s - EXPLOSION_RETENTION_S;
+        self.explosions.retain(|e| e.time_s >= cutoff);
+    }
+
+    /// Pick the weakest stressed non-root structural joint for aerodynamic Max-Q breakup:
+    /// prefers an inline decoupler or mid/lower stack tank with children or below CoM.
+    fn pick_stressed_structural_joint(&self) -> Option<(u64, String, f32)> {
+        let com_y = self.vessel.mass_props.com_body.y;
+        let mut child_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for p in &self.vessel.parts {
+            if let Some(pid) = p.parent_uid {
+                *child_counts.entry(pid).or_insert(0) += 1;
+            }
+        }
+
+        let mut best: Option<(f64, u64, String, f32)> = None;
+        for p in &self.vessel.parts {
+            if p.parent_uid.is_none() {
+                continue;
+            }
+            let Some(def) = self.catalog.part(&p.part_id) else {
+                continue;
+            };
+            let has_children = child_counts.get(&p.uid).copied().unwrap_or(0) > 0;
+            let below_com = p.vessel_pos.y <= com_y + 0.5;
+            let dist_from_com = (p.vessel_pos.y - com_y).abs();
+
+            // Priority score: inline decouplers with children are classic bending weakpoints,
+            // followed by mid/lower-stack tanks/parts carrying lower subtrees.
+            let mut score = 0.0;
+            if def.is_decoupler() && p.attach_mode != sim_data::AttachMode::Radial {
+                score += 100.0;
+            } else if def.is_decoupler() {
+                score += 65.0;
+            } else if def.modules.iter().any(|m| matches!(m, PartModule::Tank { .. })) {
+                score += 50.0;
+            } else {
+                score += 20.0;
+            }
+            if has_children {
+                score += 35.0;
+            }
+            if below_com {
+                score += 15.0;
+            }
+            // Prefer joints near peak bending moment (closer to mid-stack / slightly below CoM)
+            score += (12.0 - dist_from_com).max(0.0);
+
+            let radius =
+                (def.dimensions.max_radius().max(def.dimensions.height * 0.5) * 2.5) as f32;
+            if best.as_ref().map_or(true, |b| score > b.0) {
+                best = Some((score, p.uid, def.name.clone(), radius.max(2.0)));
+            }
+        }
+        best.map(|(_, uid, name, r)| (uid, name, r))
     }
 
     fn step_debris(&mut self, dt: f64, body: &BodyDef, omega_vec: DVec3) {
@@ -1095,6 +1439,10 @@ impl SimWorld {
             autopilot_enabled: self.autopilot.enabled,
             autopilot_phase: self.autopilot.phase,
             landed: self.vessel.landed,
+            splashed: self.vessel.splashed,
+            landing_legs_deployed: self.vessel.landing_legs_deployed,
+            has_landing_legs: self.vessel.has_landing_legs(),
+            aero_stress_ratio: self.last_aero_stress_ratio,
             debris_count: self.debris.len(),
             parachute_deploy_frac: self.vessel.max_parachute_deploy_frac(),
             ablator_remaining_kg: self.vessel.total_ablator_kg(),

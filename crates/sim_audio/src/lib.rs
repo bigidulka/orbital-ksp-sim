@@ -58,6 +58,12 @@ pub enum SoundEvent {
     OrbitAchieved,
     /// Dual-pulse master caution cockpit warning beep.
     WarningBeep,
+    /// Multi-layer procedural rocket crash / part detonation explosion.
+    Explosion,
+    /// Hydrodynamic water splashdown thump and foaming spray rush.
+    Splashdown,
+    /// Aerospace hydraulic landing gear actuator whirr + end-stop mechanical lock clunk.
+    LandingGear,
 }
 
 impl SoundEvent {
@@ -73,6 +79,9 @@ impl SoundEvent {
             SoundEvent::UiClick => 6,
             SoundEvent::OrbitAchieved => 7,
             SoundEvent::WarningBeep => 8,
+            SoundEvent::Explosion => 9,
+            SoundEvent::Splashdown => 10,
+            SoundEvent::LandingGear => 11,
         }
     }
 
@@ -88,6 +97,9 @@ impl SoundEvent {
             6 => Some(SoundEvent::UiClick),
             7 => Some(SoundEvent::OrbitAchieved),
             8 => Some(SoundEvent::WarningBeep),
+            9 => Some(SoundEvent::Explosion),
+            10 => Some(SoundEvent::Splashdown),
+            11 => Some(SoundEvent::LandingGear),
             _ => None,
         }
     }

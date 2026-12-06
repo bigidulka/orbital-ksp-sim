@@ -1457,6 +1457,7 @@ pub fn draw_vab_bottom_dock(
 pub enum PawAction {
     None,
     Changed,
+    GrabSubtree,
     Duplicated,
     Deleted,
     Closed,
@@ -1629,11 +1630,52 @@ pub fn draw_part_action_window(
                         });
                     }
 
-                    // 5. Duplicate & Delete action buttons (disabled cleanly on root pod)
+                    // 4b. Fine Move / Offset Gizmo Nudges (X / Y / Z ±0.20 m + Reset Snap)
+                    if !is_root {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                            ui.label(egui::RichText::new("Move").small().color(TEXT_MUTED));
+                            if ui.small_button("Y-").on_hover_text("Shift down 0.20 m").clicked() {
+                                hangar.nudge_part_offset(inst.uid, [0.0, -0.20, 0.0], catalog);
+                                result = PawAction::Changed;
+                            }
+                            if ui.small_button("Y+").on_hover_text("Shift up 0.20 m").clicked() {
+                                hangar.nudge_part_offset(inst.uid, [0.0, 0.20, 0.0], catalog);
+                                result = PawAction::Changed;
+                            }
+                            if is_radial {
+                                if ui.small_button("In").on_hover_text("Shift inward 0.15 m").clicked() {
+                                    hangar.nudge_part_offset(inst.uid, [-0.15, 0.0, 0.0], catalog);
+                                    result = PawAction::Changed;
+                                }
+                                if ui.small_button("Out").on_hover_text("Shift outward 0.15 m").clicked() {
+                                    hangar.nudge_part_offset(inst.uid, [0.15, 0.0, 0.0], catalog);
+                                    result = PawAction::Changed;
+                                }
+                            }
+                            if ui.small_button("Reset").on_hover_text("Re-snap to canonical node").clicked() {
+                                hangar.reset_part_offset(inst.uid, catalog);
+                                result = PawAction::Changed;
+                            }
+                        });
+                    }
+
+                    // 5. Detach/Move Subtree, Duplicate & Delete action buttons (disabled cleanly on root pod)
                     ui.separator();
                     ui.horizontal(|ui| {
+                        let grab_btn = ui
+                            .add_enabled(
+                                !is_root,
+                                egui::Button::new(egui::RichText::new("Detach").color(KSP_CYAN)),
+                            )
+                            .on_hover_text("Grab this part & all child parts to re-attach elsewhere (KSP 1 subtree move)")
+                            .on_disabled_hover_text("Cannot detach root pod");
+                        if grab_btn.clicked() {
+                            result = PawAction::GrabSubtree;
+                        }
+
                         let dup_btn = ui
-                            .add_enabled(!is_root, egui::Button::new("Duplicate"))
+                            .add_enabled(!is_root, egui::Button::new("Dup"))
                             .on_disabled_hover_text("Cannot duplicate root pod");
                         if dup_btn.clicked() {
                             hangar.duplicate_selected(catalog);
@@ -1643,7 +1685,7 @@ pub fn draw_part_action_window(
                         let del_btn = ui
                             .add_enabled(
                                 !is_root,
-                                egui::Button::new(egui::RichText::new("Delete").color(KSP_RED)),
+                                egui::Button::new(egui::RichText::new("Del").color(KSP_RED)),
                             )
                             .on_disabled_hover_text("Cannot delete root pod");
                         if del_btn.clicked() {

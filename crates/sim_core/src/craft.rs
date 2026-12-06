@@ -101,6 +101,10 @@ pub struct Vessel {
     pub next_stage: Option<u32>,
     pub throttle: f64,
     pub landed: bool,
+    /// True when the vessel has safely splashed down (or come to rest) on an ocean surface.
+    pub splashed: bool,
+    /// Deployable landing-leg extension state (`L` key). True = extended for touchdown (+drag, softer/higher safe touchdown speed).
+    pub landing_legs_deployed: bool,
     /// True when the vessel has been completely destroyed (root pod or all parts lost).
     pub destroyed: bool,
     pub mass_props: MassProperties,
@@ -192,6 +196,8 @@ impl Vessel {
             .map(|p| p.stage_index)
             .max();
 
+        let has_legs = parts.iter().any(|p| p.part_id.contains("landing_leg"));
+
         let mut vessel = Self {
             name: blueprint.name.clone(),
             parts,
@@ -202,6 +208,8 @@ impl Vessel {
             next_stage,
             throttle: 0.0,
             landed: true,
+            splashed: false,
+            landing_legs_deployed: has_legs,
             destroyed: false,
             mass_props: MassProperties::default(),
             mass_dirty: true,
@@ -337,9 +345,14 @@ impl Vessel {
                 }
             }
 
+            let is_landing_leg = p.part_id.contains("landing_leg");
+
             // Realistic vertical stack aerodynamic shielding:
             // Find the part immediately above this one in the same vertical column (or parent/child stack).
-            let part_drag_contrib = if is_fin {
+            let part_drag_contrib = if is_landing_leg {
+                // Retracted landing legs stow flush (0 extra drag); deployed legs add +0.35 m^2 below.
+                0.0
+            } else if is_fin {
                 def.drag_cd * def.cross_section_m2 * sym * 0.65
             } else {
                 let r_self = def.dimensions.max_radius().max(0.05);
@@ -414,6 +427,11 @@ impl Vessel {
             drag_area += part_drag_contrib;
             weighted_cop += centroid * part_aero_weight;
             cop_weight += part_aero_weight;
+        }
+
+        // Deployed landing legs protrude into the airstream and add +0.35 m^2 drag area (zero when retracted).
+        if self.has_active_landing_legs() {
+            drag_area += 0.35;
         }
 
         let total_mass = total_mass.max(10.0);
@@ -767,6 +785,120 @@ impl Vessel {
     /// True if the vessel carries at least one intact landing leg part.
     pub fn has_landing_legs(&self) -> bool {
         self.parts.iter().any(|p| p.part_id.contains("landing_leg"))
+    }
+
+    /// True if the vessel carries intact landing legs AND they are currently deployed.
+    pub fn has_active_landing_legs(&self) -> bool {
+        self.landing_legs_deployed && self.has_landing_legs()
+    }
+
+    /// Deploy or retract landing legs, invalidating cached aerodynamic drag properties.
+    pub fn set_landing_legs_deployed(&mut self, deployed: bool) {
+        if self.landing_legs_deployed != deployed {
+            self.landing_legs_deployed = deployed;
+            self.mark_mass_dirty();
+        }
+    }
+
+    /// Compute the current inertial world position of a part by UID (relative to vessel CoM).
+    pub fn part_world_pos(&self, uid: u64) -> DVec3 {
+        if let Some(p) = self.parts.iter().find(|p| p.uid == uid) {
+            self.pos + self.rot * (p.vessel_pos - self.mass_props.com_body)
+        } else {
+            self.pos
+        }
+    }
+
+    /// Structurally snap a non-root part under excessive lateral aerodynamic bending load:
+    /// detaches any intact child parts hanging beneath it as a tumbling `DebrisBody`,
+    /// destroys the snapped joint (and removes the subtree from the vessel), and returns
+    /// `(removed_part_names, optional_detached_debris)`.
+    pub fn snap_structural_part(
+        &mut self,
+        uid: u64,
+        catalog: &GameCatalog,
+        next_debris_id: &mut u64,
+    ) -> (Vec<String>, Option<DebrisBody>) {
+        // Gather strictly descendant UIDs (children below the snapped joint) for debris spawning
+        let mut children_map: HashMap<u64, Vec<u64>> = HashMap::new();
+        for p in &self.parts {
+            if let Some(pid) = p.parent_uid {
+                children_map.entry(pid).or_default().push(p.uid);
+            }
+        }
+        let mut descendant_uids = HashSet::new();
+        if let Some(direct_children) = children_map.get(&uid) {
+            let mut stack: Vec<u64> = direct_children.clone();
+            while let Some(u) = stack.pop() {
+                if descendant_uids.insert(u) {
+                    if let Some(ch) = children_map.get(&u) {
+                        stack.extend(ch.iter().copied());
+                    }
+                }
+            }
+        }
+
+        let snapped_name = self
+            .parts
+            .iter()
+            .find(|p| p.uid == uid)
+            .and_then(|p| catalog.part(&p.part_id).map(|d| d.name.clone()))
+            .unwrap_or_else(|| format!("Part #{uid}"));
+
+        let detached_debris = if !descendant_uids.is_empty() {
+            let mut debris_parts = Vec::new();
+            let mut d_mass = 0.0;
+            let mut d_com_local = DVec3::ZERO;
+            let mut d_drag = 0.0;
+
+            for p in &self.parts {
+                if descendant_uids.contains(&p.uid) {
+                    let mut dp = p.clone();
+                    dp.engine_active = false;
+                    dp.current_throttle = 0.0;
+                    if let Some(def) = catalog.part(&dp.part_id) {
+                        let sym = dp.symmetry_count.max(1) as f64;
+                        let mut m = def.dry_mass_kg * sym;
+                        for (rid, &vol) in &dp.resources_m3 {
+                            if let Some(res) = catalog.resource(rid) {
+                                m += vol * res.density_kg_per_m3;
+                            }
+                        }
+                        d_mass += m;
+                        d_com_local += dp.vessel_pos * m;
+                        d_drag += def.drag_cd * def.cross_section_m2 * sym * 0.45;
+                    }
+                    debris_parts.push(dp);
+                }
+            }
+
+            if !debris_parts.is_empty() {
+                let d_mass = d_mass.max(10.0);
+                d_com_local /= d_mass;
+                let debris_world_pos = self.pos + self.rot * (d_com_local - self.mass_props.com_body);
+                let lateral_kick = self.rot * DVec3::new(3.5, -2.0, 1.5);
+                *next_debris_id += 1;
+                Some(DebrisBody {
+                    id: *next_debris_id,
+                    name: format!("{} Breakup Debris ({})", self.name, snapped_name),
+                    parts: debris_parts,
+                    pos: debris_world_pos,
+                    vel: self.vel + lateral_kick,
+                    rot: self.rot,
+                    ang_vel: self.ang_vel + DVec3::new(0.85, 0.25, -0.65),
+                    mass_kg: d_mass,
+                    drag_area: d_drag.max(0.5),
+                    age_s: 0.0,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let removed = self.destroy_part(uid, catalog);
+        (removed, detached_debris)
     }
 
     /// Destroy and remove a part by UID (along with any child parts hanging strictly beneath it
