@@ -9,8 +9,8 @@ dry_mass_kg = 240.0
 drag_cd = 0.16
 cross_section_m2 = 1.23
 max_temp_k = 2000.0
-color_rgb = [0.90, 0.91, 0.93]
-accent_rgb = [0.20, 0.55, 0.48]
+color_rgb = [0.89, 0.90, 0.93]
+accent_rgb = [0.18, 0.48, 0.46]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -47,8 +47,8 @@ dry_mass_kg = 420.0
 drag_cd = 0.16
 cross_section_m2 = 1.23
 max_temp_k = 2000.0
-color_rgb = [0.92, 0.92, 0.94]
-accent_rgb = [0.16, 0.48, 0.68]
+color_rgb = [0.89, 0.90, 0.93]
+accent_rgb = [0.16, 0.42, 0.62]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -85,8 +85,8 @@ dry_mass_kg = 1150.0
 drag_cd = 0.18
 cross_section_m2 = 2.54
 max_temp_k = 2000.0
-color_rgb = [0.94, 0.93, 0.90]
-accent_rgb = [0.82, 0.42, 0.16]
+color_rgb = [0.87, 0.85, 0.82]
+accent_rgb = [0.72, 0.41, 0.20]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -124,7 +124,7 @@ drag_cd = 0.19
 cross_section_m2 = 4.91
 max_temp_k = 2100.0
 color_rgb = [0.88, 0.90, 0.93]
-accent_rgb = [0.22, 0.36, 0.62]
+accent_rgb = [0.20, 0.34, 0.54]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -161,8 +161,8 @@ dry_mass_kg = 5600.0
 drag_cd = 0.20
 cross_section_m2 = 11.04
 max_temp_k = 2400.0
-color_rgb = [0.80, 0.83, 0.87]
-accent_rgb = [0.22, 0.26, 0.34]
+color_rgb = [0.73, 0.76, 0.81]
+accent_rgb = [0.14, 0.16, 0.20]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -199,8 +199,8 @@ dry_mass_kg = 1550.0
 drag_cd = 0.18
 cross_section_m2 = 4.91
 max_temp_k = 2400.0
-color_rgb = [0.82, 0.85, 0.89]
-accent_rgb = [0.20, 0.44, 0.68]
+color_rgb = [0.76, 0.79, 0.84]
+accent_rgb = [0.18, 0.38, 0.58]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -237,8 +237,8 @@ dry_mass_kg = 440.0
 drag_cd = 0.18
 cross_section_m2 = 0.79
 max_temp_k = 2000.0
-color_rgb = [0.95, 0.92, 0.88]
-accent_rgb = [0.85, 0.38, 0.14]
+color_rgb = [0.89, 0.88, 0.86]
+accent_rgb = [0.72, 0.41, 0.20]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -275,8 +275,8 @@ dry_mass_kg = 95.0
 drag_cd = 0.16
 cross_section_m2 = 1.23
 max_temp_k = 1900.0
-color_rgb = [0.76, 0.78, 0.84]
-accent_rgb = [0.24, 0.74, 0.94]
+color_rgb = [0.72, 0.75, 0.80]
+accent_rgb = [0.22, 0.58, 0.74]
 
 [parts.dimensions]
 kind = "Cylinder"

@@ -9,8 +9,8 @@ dry_mass_kg = 95.0
 drag_cd = 0.18
 cross_section_m2 = 1.40
 max_temp_k = 2000.0
-color_rgb = [0.26, 0.28, 0.30]
-accent_rgb = [0.92, 0.72, 0.14]
+color_rgb = [0.14, 0.16, 0.20]
+accent_rgb = [0.84, 0.64, 0.16]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -41,8 +41,8 @@ dry_mass_kg = 240.0
 drag_cd = 0.20
 cross_section_m2 = 4.91
 max_temp_k = 2100.0
-color_rgb = [0.24, 0.26, 0.30]
-accent_rgb = [0.92, 0.70, 0.16]
+color_rgb = [0.13, 0.15, 0.19]
+accent_rgb = [0.84, 0.62, 0.16]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -73,8 +73,8 @@ dry_mass_kg = 65.0
 drag_cd = 0.08
 cross_section_m2 = 0.55
 max_temp_k = 2300.0
-color_rgb = [0.94, 0.94, 0.96]
-accent_rgb = [0.82, 0.22, 0.18]
+color_rgb = [0.89, 0.90, 0.93]
+accent_rgb = [0.72, 0.24, 0.18]
 
 [parts.dimensions]
 kind = "Cone"
@@ -102,8 +102,8 @@ dry_mass_kg = 48.0
 drag_cd = 0.10
 cross_section_m2 = 0.42
 max_temp_k = 2200.0
-color_rgb = [0.85, 0.87, 0.90]
-accent_rgb = [0.84, 0.26, 0.18]
+color_rgb = [0.76, 0.79, 0.83]
+accent_rgb = [0.68, 0.30, 0.18]
 
 [parts.dimensions]
 kind = "Fin"
@@ -131,8 +131,8 @@ dry_mass_kg = 140.0
 drag_cd = 0.16
 cross_section_m2 = 1.23
 max_temp_k = 1900.0
-color_rgb = [0.34, 0.38, 0.44]
-accent_rgb = [0.22, 0.72, 0.88]
+color_rgb = [0.24, 0.27, 0.32]
+accent_rgb = [0.20, 0.58, 0.72]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -164,8 +164,8 @@ dry_mass_kg = 135.0
 drag_cd = 0.30
 cross_section_m2 = 1.25
 max_temp_k = 3400.0
-color_rgb = [0.28, 0.24, 0.22]
-accent_rgb = [0.65, 0.42, 0.24]
+color_rgb = [0.22, 0.19, 0.18]
+accent_rgb = [0.58, 0.38, 0.22]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -197,8 +197,8 @@ dry_mass_kg = 85.0
 drag_cd = 0.14
 cross_section_m2 = 0.36
 max_temp_k = 2100.0
-color_rgb = [0.92, 0.92, 0.94]
-accent_rgb = [0.90, 0.36, 0.14]
+color_rgb = [0.89, 0.90, 0.92]
+accent_rgb = [0.78, 0.38, 0.18]
 
 [parts.dimensions]
 kind = "Cone"
@@ -226,8 +226,8 @@ dry_mass_kg = 55.0
 drag_cd = 0.14
 cross_section_m2 = 0.20
 max_temp_k = 2000.0
-color_rgb = [0.45, 0.48, 0.52]
-accent_rgb = [0.85, 0.68, 0.20]
+color_rgb = [0.32, 0.35, 0.40]
+accent_rgb = [0.78, 0.60, 0.20]
 
 [parts.dimensions]
 kind = "Fin"
@@ -249,8 +249,8 @@ dry_mass_kg = 55.0
 drag_cd = 0.22
 cross_section_m2 = 0.28
 max_temp_k = 2100.0
-color_rgb = [0.34, 0.36, 0.40]
-accent_rgb = [0.94, 0.72, 0.14]
+color_rgb = [0.24, 0.27, 0.32]
+accent_rgb = [0.84, 0.64, 0.16]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -276,8 +276,8 @@ dry_mass_kg = 480.0
 drag_cd = 0.22
 cross_section_m2 = 11.04
 max_temp_k = 2600.0
-color_rgb = [0.22, 0.25, 0.30]
-accent_rgb = [0.94, 0.68, 0.16]
+color_rgb = [0.13, 0.15, 0.19]
+accent_rgb = [0.84, 0.62, 0.16]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -308,8 +308,8 @@ dry_mass_kg = 145.0
 drag_cd = 0.14
 cross_section_m2 = 0.92
 max_temp_k = 2800.0
-color_rgb = [0.34, 0.37, 0.42]
-accent_rgb = [0.68, 0.72, 0.78]
+color_rgb = [0.26, 0.29, 0.34]
+accent_rgb = [0.64, 0.68, 0.74]
 
 [parts.dimensions]
 kind = "Fin"
@@ -337,8 +337,8 @@ dry_mass_kg = 185.0
 drag_cd = 0.11
 cross_section_m2 = 1.25
 max_temp_k = 2500.0
-color_rgb = [0.84, 0.86, 0.90]
-accent_rgb = [0.20, 0.24, 0.32]
+color_rgb = [0.82, 0.85, 0.89]
+accent_rgb = [0.14, 0.16, 0.20]
 
 [parts.dimensions]
 kind = "Fin"
@@ -366,8 +366,8 @@ dry_mass_kg = 210.0
 drag_cd = 0.09
 cross_section_m2 = 4.91
 max_temp_k = 2400.0
-color_rgb = [0.95, 0.95, 0.97]
-accent_rgb = [0.20, 0.45, 0.78]
+color_rgb = [0.90, 0.91, 0.94]
+accent_rgb = [0.18, 0.38, 0.64]
 
 [parts.dimensions]
 kind = "Cone"

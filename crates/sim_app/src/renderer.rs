@@ -124,13 +124,16 @@ vec3 sample_env_ibl(vec3 r_dir, float roughness, vec3 sun_dir, vec3 up_dir, floa
         env = mix(env, ceil_col, smoothstep(0.25, 0.85, r_up));
 
         // Overhead fluorescent/daylight skylight bays + clerestory window reflection
-        float sky_band = smoothstep(0.60 - blur * 0.22, 0.86, r_up);
+        float sky_band = smoothstep(0.56 - blur * 0.22, 0.84, r_up);
         float strip_x = 0.5 + 0.5 * cos(r_dir.x * 11.0);
         float strip_z = smoothstep(-0.85, -0.35, -abs(r_dir.z));
-        env += vec3(0.95, 0.98, 1.05) * sky_band * mix(0.42, 0.85, strip_x * (1.0 - blur * 0.55));
+        env += vec3(1.05, 1.08, 1.14) * sky_band * mix(0.46, 0.98, strip_x * (1.0 - blur * 0.55));
         // Back clerestory sunlit window (-Z)
-        float back_win = smoothstep(0.35, 0.82, -r_dir.z) * smoothstep(-0.05, 0.45, r_up) * (1.0 - smoothstep(0.55, 0.85, r_up));
-        env += vec3(0.92, 0.96, 1.04) * back_win * (1.0 - blur * 0.5) * 0.72 * (0.4 + 0.6 * strip_z);
+        float back_win = smoothstep(0.32, 0.80, -r_dir.z) * smoothstep(-0.05, 0.45, r_up) * (1.0 - smoothstep(0.55, 0.85, r_up));
+        env += vec3(0.98, 1.02, 1.10) * back_win * (1.0 - blur * 0.48) * 0.85 * (0.4 + 0.6 * strip_z);
+        // Subtle warm-concrete specular horizon reflection band on vertical cylindrical tanks
+        float floor_bounce = exp(-abs(r_up + 0.14) * mix(9.0, 2.5, blur));
+        env += vec3(0.28, 0.29, 0.30) * floor_bounce * (0.55 - blur * 0.30);
         return env;
     }
 
@@ -139,23 +142,26 @@ vec3 sample_env_ibl(vec3 r_dir, float roughness, vec3 sun_dir, vec3 up_dir, floa
 
     // Atmospheric sky + horizon + coastal ground
     vec3 atmo_zenith  = vec3(0.14, 0.36, 0.76) * (0.35 + 0.65 * sun_lit);
-    vec3 atmo_horizon = vec3(0.62, 0.78, 0.94) * (0.30 + 0.70 * sun_lit);
-    vec3 atmo_ground  = vec3(0.16, 0.19, 0.14) * (0.25 + 0.75 * sun_lit);
-    float h_band = exp(-abs(r_up) * mix(10.0, 2.4, blur));
+    vec3 atmo_horizon = vec3(0.66, 0.80, 0.96) * (0.30 + 0.70 * sun_lit);
+    vec3 atmo_ground  = vec3(0.16, 0.19, 0.15) * (0.25 + 0.75 * sun_lit);
+    float h_band = exp(-abs(r_up) * mix(11.0, 2.4, blur));
     vec3 atmo_env = mix(atmo_ground, atmo_zenith, smoothstep(-0.08 - blur * 0.2, 0.12 + blur * 0.25, r_up));
-    atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.82 - blur * 0.28));
+    atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.86 - blur * 0.28));
 
-    // Orbital space + vivid sunlit curved Earthshine hemisphere below
+    // Orbital space + vivid sunlit curved blue-and-white Earthshine hemisphere below
     vec3 space_sky = vec3(0.012, 0.018, 0.032);
-    vec3 earth_hemi = mix(vec3(0.08, 0.18, 0.38), vec3(0.36, 0.64, 1.02), sun_lit);
-    float limb_glow = exp(-abs(r_up + 0.18) * mix(11.0, 3.0, blur)) * (0.35 + 0.65 * sun_lit);
-    vec3 orbit_env = mix(earth_hemi, space_sky, smoothstep(-0.24 - blur * 0.22, 0.04 + blur * 0.22, r_up));
-    orbit_env += vec3(0.42, 0.74, 1.15) * limb_glow * (0.75 - blur * 0.35);
+    float cloud_swirl = smoothstep(0.35, 0.75, 0.5 + 0.5 * sin(r_dir.x * 5.2 + r_dir.z * 3.8));
+    vec3 earth_ocean = mix(vec3(0.08, 0.20, 0.44), vec3(0.32, 0.62, 1.06), sun_lit);
+    vec3 earth_cloud = mix(vec3(0.16, 0.26, 0.42), vec3(0.76, 0.86, 0.98), sun_lit);
+    vec3 earth_hemi = mix(earth_ocean, earth_cloud, cloud_swirl * (0.38 * (1.0 - blur * 0.6)));
+    float limb_glow = exp(-abs(r_up + 0.16) * mix(12.0, 3.0, blur)) * (0.35 + 0.65 * sun_lit);
+    vec3 orbit_env = mix(earth_hemi, space_sky, smoothstep(-0.22 - blur * 0.22, 0.04 + blur * 0.22, r_up));
+    orbit_env += vec3(0.46, 0.78, 1.22) * limb_glow * (0.82 - blur * 0.35);
 
     vec3 env = mix(atmo_env, orbit_env, sp);
     // Crisp specular solar glint inside IBL reflection
-    float sun_exp = mix(96.0, 10.0, blur);
-    env += vec3(1.45, 1.38, 1.25) * pow(r_sun, sun_exp) * mix(1.1, 0.18, blur);
+    float sun_exp = mix(110.0, 10.0, blur);
+    env += vec3(1.55, 1.46, 1.32) * pow(r_sun, sun_exp) * mix(1.25, 0.18, blur);
     return env;
 }
 
@@ -278,38 +284,38 @@ void main() {
 
         // Suppress panel seams on flat horizontal ground/floor & bright saturated structures so towers look sleek
         float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(n.y)) * 0.65;
-        float sat_damp = 1.0 - smoothstep(0.25, 0.65, sat) * 0.55;
+        float sat_damp = 1.0 - smoothstep(0.22, 0.58, sat) * 0.78;
         float seam_scale = detail_lod * horiz_damp * sat_damp;
 
         float seam = det.x * seam_scale;
         float rivets = det.y * seam_scale;
-        float grain = det.z * detail_lod;
+        float grain = det.z * detail_lod * mix(1.0, 0.45, smoothstep(0.30, 0.65, sat));
         float bevel = det.w * seam_scale;
 
-        float horiz_band = 1.0 - smoothstep(0.008, 0.026, abs(fract(v_world_pos.y * 0.52) - 0.5));
-        float weld_seam = horiz_band * (1.0 - abs(n.y)) * seam_scale * 0.50;
-        float total_seam = clamp(seam * 0.72 + weld_seam, 0.0, 1.0);
+        float horiz_band = 1.0 - smoothstep(0.008, 0.024, abs(fract(v_world_pos.y * 0.52) - 0.5));
+        float weld_seam = horiz_band * (1.0 - abs(n.y)) * seam_scale * 0.45;
+        float total_seam = clamp(seam * 0.68 + weld_seam, 0.0, 1.0);
 
-        float foam_tex = (vnoise2(v_world_pos.xz * 7.5 + v_world_pos.y * 5.2) - 0.5) * (1.0 - metallic) * detail_lod;
+        float foam_tex = (vnoise2(v_world_pos.xz * 7.5 + v_world_pos.y * 5.2) - 0.5) * (1.0 - metallic) * detail_lod * 0.55;
         float dark_metal = smoothstep(0.40, 0.15, max_c) * (1.0 - sat);
         float patina = vnoise2(v_world_pos.xy * 2.8 + v_world_pos.zy * 2.8) * dark_metal * detail_lod;
 
-        // Subtle machined aerospace seams (0.05..0.08 darkening, never heavy brick outlines)
-        albedo *= 1.0 - total_seam * 0.075 - rivets * 0.035 + bevel * 0.025 + grain * 0.065 - patina * 0.08;
+        // Subtle machined aerospace seams (0.04..0.075 darkening, never heavy brick outlines)
+        albedo *= 1.0 - total_seam * 0.070 - rivets * 0.032 + bevel * 0.022 + grain * 0.055 - patina * 0.075;
         albedo = max(albedo, vec3(0.01));
 
         roughness = clamp(
-            roughness + total_seam * 0.14 + rivets * 0.06 + foam_tex * 0.10 - grain * 0.07 * metallic + patina * 0.10,
+            roughness + total_seam * 0.13 + rivets * 0.05 + foam_tex * 0.08 - grain * 0.065 * metallic + patina * 0.09,
             0.08,
             0.86
         );
-        micro_ao = 1.0 - total_seam * 0.10 - rivets * 0.04;
+        micro_ao = 1.0 - total_seam * 0.09 - rivets * 0.035;
 
         vec3 up_ref = abs(n.y) < 0.94 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 t_u = normalize(cross(up_ref, n));
         vec3 t_v = cross(n, t_u);
-        float bump_u = (grain * 0.09 + foam_tex * 0.10) * (0.35 + 0.65 * detail_lod);
-        float bump_v = ((bevel - total_seam * 0.45) * 0.10 + rivets * 0.07) * detail_lod;
+        float bump_u = (grain * 0.075 + foam_tex * 0.07) * (0.35 + 0.65 * detail_lod);
+        float bump_v = ((bevel - total_seam * 0.42) * 0.09 + rivets * 0.06) * detail_lod;
         shaded_n = normalize(n + t_u * bump_u + t_v * bump_v);
     }
 
@@ -381,9 +387,11 @@ void main() {
     vec3 earth_bounce_tint = mix(vec3(0.08, 0.20, 0.40), vec3(0.24, 0.54, 0.96), planet_sunlit);
     vec3 earthshine = albedo * earth_bounce_tint * nadir_facing * u_earthshine_strength * 0.28 * micro_ao;
 
-    // Reentry / aerodynamic heating glow detection (orange-red hot nosecones/leading edges -> HDR bloom!)
-    float heat_sig = smoothstep(0.32, 0.68, albedo.r - albedo.b) * smoothstep(0.68, 0.96, albedo.r);
-    vec3 heat_emissive = vec3(1.25, 0.42, 0.08) * heat_sig * mix(0.32, 0.95, u_hdr_enabled) * u_earthshine_strength;
+    // Reentry / aerodynamic heating glow detection: restrict to high-altitude flight (`u_space_blend > 0.08`)
+    // so painted red/orange launch towers & booster stripes on the pad never falsely glow!
+    float heat_alt = smoothstep(0.06, 0.22, u_space_blend);
+    float heat_sig = smoothstep(0.38, 0.72, albedo.r - albedo.b) * smoothstep(0.72, 0.96, albedo.r);
+    vec3 heat_emissive = vec3(1.25, 0.42, 0.08) * heat_sig * mix(0.32, 0.95, u_hdr_enabled) * u_earthshine_strength * heat_alt;
 
     vec3 hdr_lit = (ambient + direct + engine_lit + earthshine + rim_light + heat_emissive) * 1.04;
 
@@ -581,6 +589,7 @@ pub struct GlSceneRenderer {
     line_vao: glow::VertexArray,
     line_vbo: glow::Buffer,
     line_vbo_cap: Cell<usize>,
+    engine_light_override: Cell<Option<(Vec3, Vec3)>>,
 }
 
 impl GlSceneRenderer {
@@ -652,7 +661,19 @@ impl GlSceneRenderer {
                 line_vao,
                 line_vbo,
                 line_vbo_cap: Cell::new(0),
+                engine_light_override: Cell::new(None),
             })
+        }
+    }
+
+    /// Optional runtime override for the dynamic engine exhaust point light (`pos` in render space,
+    /// `color_intensity` in linear HDR RGB; pass `Vec3::ZERO` to clear/fallback to `SceneGeometry`).
+    #[allow(dead_code)]
+    pub fn set_engine_light(&self, pos: Vec3, color_intensity: Vec3) {
+        if color_intensity.length_squared() > 1e-6 {
+            self.engine_light_override.set(Some((pos, color_intensity)));
+        } else {
+            self.engine_light_override.set(None);
         }
     }
 
@@ -784,9 +805,14 @@ impl GlSceneRenderer {
             );
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 
+            // Resolve dynamic rocket exhaust orange point light (explicit override wins, else SceneGeometry)
+            let (eng_light_pos, eng_light_col) = self
+                .engine_light_override
+                .get()
+                .unwrap_or((scene.engine_light_pos, scene.engine_light_col));
+
             // Sync dynamic rocket exhaust orange point light into terrain shader
-            self.planet_gfx
-                .set_engine_light(scene.engine_light_pos, scene.engine_light_col);
+            self.planet_gfx.set_engine_light(eng_light_pos, eng_light_col);
 
             // 1. Background sky dome / Milky Way / Sun corona + 3D multi-magnitude starfield
             if planet.draw_stars || planet.enabled {
@@ -859,17 +885,17 @@ impl GlSceneRenderer {
                 if let Some(loc) = &self.solid_uniforms.engine_light_pos {
                     gl.uniform_3_f32(
                         Some(loc),
-                        scene.engine_light_pos.x,
-                        scene.engine_light_pos.y,
-                        scene.engine_light_pos.z,
+                        eng_light_pos.x,
+                        eng_light_pos.y,
+                        eng_light_pos.z,
                     );
                 }
                 if let Some(loc) = &self.solid_uniforms.engine_light_col {
                     gl.uniform_3_f32(
                         Some(loc),
-                        scene.engine_light_col.x,
-                        scene.engine_light_col.y,
-                        scene.engine_light_col.z,
+                        eng_light_col.x,
+                        eng_light_col.y,
+                        eng_light_col.z,
                     );
                 }
                 if let Some(loc) = &self.solid_uniforms.additive_mode {

@@ -44,8 +44,8 @@ out vec4 frag_color;
 float linearize_depth(float d) {
     float n = u_proj_params.x;
     float f = u_proj_params.y;
-    float z_ndc = d * 2.0 - 1.0;
-    return (2.0 * n * f) / max(f + n - z_ndc * (f - n), 1e-4);
+    // Cancellation-free depth linearization for wide flight frustums (0.2m .. 2500km)
+    return (n * f) / max(f * (1.0 - d) + n * d, 1e-5);
 }
 
 // Jimenez Interleaved Gradient Noise (fast, artifact-free per-pixel rotation)

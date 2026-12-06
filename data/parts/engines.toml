@@ -9,8 +9,8 @@ dry_mass_kg = 680.0
 drag_cd = 0.25
 cross_section_m2 = 1.50
 max_temp_k = 2500.0
-color_rgb = [0.32, 0.34, 0.38]
-accent_rgb = [0.78, 0.45, 0.22]
+color_rgb = [0.24, 0.26, 0.30]
+accent_rgb = [0.66, 0.40, 0.22]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -49,8 +49,8 @@ dry_mass_kg = 320.0
 drag_cd = 0.24
 cross_section_m2 = 1.10
 max_temp_k = 2600.0
-color_rgb = [0.28, 0.30, 0.34]
-accent_rgb = [0.32, 0.66, 0.88]
+color_rgb = [0.20, 0.22, 0.26]
+accent_rgb = [0.30, 0.52, 0.72]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -89,8 +89,8 @@ dry_mass_kg = 1850.0
 drag_cd = 0.28
 cross_section_m2 = 4.20
 max_temp_k = 2700.0
-color_rgb = [0.26, 0.28, 0.32]
-accent_rgb = [0.35, 0.58, 0.90]
+color_rgb = [0.20, 0.22, 0.26]
+accent_rgb = [0.28, 0.48, 0.72]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -129,8 +129,8 @@ dry_mass_kg = 140.0
 drag_cd = 0.20
 cross_section_m2 = 0.65
 max_temp_k = 2400.0
-color_rgb = [0.36, 0.38, 0.42]
-accent_rgb = [0.40, 0.78, 0.64]
+color_rgb = [0.30, 0.33, 0.38]
+accent_rgb = [0.30, 0.58, 0.52]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -169,8 +169,8 @@ dry_mass_kg = 520.0
 drag_cd = 0.24
 cross_section_m2 = 0.79
 max_temp_k = 2400.0
-color_rgb = [0.92, 0.91, 0.89]
-accent_rgb = [0.88, 0.34, 0.14]
+color_rgb = [0.89, 0.90, 0.92]
+accent_rgb = [0.74, 0.36, 0.18]
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -219,8 +219,8 @@ dry_mass_kg = 3400.0
 drag_cd = 0.30
 cross_section_m2 = 10.20
 max_temp_k = 2850.0
-color_rgb = [0.24, 0.27, 0.32]
-accent_rgb = [0.36, 0.64, 0.96]
+color_rgb = [0.19, 0.21, 0.26]
+accent_rgb = [0.30, 0.52, 0.76]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -259,8 +259,8 @@ dry_mass_kg = 1150.0
 drag_cd = 0.26
 cross_section_m2 = 4.50
 max_temp_k = 2750.0
-color_rgb = [0.26, 0.29, 0.35]
-accent_rgb = [0.28, 0.62, 0.94]
+color_rgb = [0.20, 0.23, 0.28]
+accent_rgb = [0.26, 0.50, 0.76]
 
 [parts.dimensions]
 kind = "Frustum"
@@ -299,8 +299,8 @@ dry_mass_kg = 195.0
 drag_cd = 0.22
 cross_section_m2 = 0.95
 max_temp_k = 2000.0
-color_rgb = [0.34, 0.37, 0.44]
-accent_rgb = [0.24, 0.82, 1.0]
+color_rgb = [0.30, 0.33, 0.39]
+accent_rgb = [0.24, 0.76, 0.94]
 
 [parts.dimensions]
 kind = "Frustum"
