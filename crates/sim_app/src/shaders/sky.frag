@@ -1,0 +1,198 @@
+#version 330 core
+in vec2 v_ndc;
+
+uniform mat4 u_inv_vp_centered;
+uniform vec3 u_sun_dir;
+uniform vec3 u_local_up;
+uniform float u_altitude_norm;
+uniform float u_planet_enabled;
+uniform float u_time_s;
+
+out vec4 frag_color;
+
+// Compact 3D value noise for Milky Way dust lanes and high-altitude cirrus veil
+float hash31(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    float nxy0 = mix(nx00, nx10, f.y);
+    float nxy1 = mix(nx01, nx11, f.y);
+    return mix(nxy0, nxy1, f.z);
+}
+
+float fbm3(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        v += a * vnoise3(p);
+        p = p * 2.03 + vec3(7.1, -3.7, 5.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm_cirrus2(vec2 p) {
+    mat2 rot = mat2(0.84, -0.54, 0.54, 0.84);
+    float v = 0.62 * vnoise2(p);
+    p = rot * p * 2.08 + vec2(9.2, -5.4);
+    v += 0.38 * vnoise2(p);
+    return v;
+}
+
+void main() {
+    vec4 ray_h = u_inv_vp_centered * vec4(v_ndc, 0.0, 1.0);
+    vec3 dir = normalize(ray_h.xyz / max(abs(ray_h.w), 1e-6) * sign(ray_h.w));
+
+    vec3 sun_d = normalize(u_sun_dir);
+    vec3 up_d = normalize(u_local_up);
+    float alt = clamp(u_altitude_norm, 0.0, 1.0);
+
+    // Physical Rayleigh zenith-to-horizon atmospheric sky dome (computed early to gate Milky Way ALU)
+    float atmo_weight = u_planet_enabled * pow(1.0 - alt, 1.55);
+    float sun_elev = dot(up_d, sun_d);
+    float day_sky = smoothstep(-0.14, 0.20, sun_elev);
+
+    // Deep space background with subtle Milky Way galactic band (skipped on bright daytime launchpad skies)
+    vec3 space_col = vec3(0.004, 0.006, 0.014);
+    if (atmo_weight < 0.92 || day_sky < 0.35) {
+        vec3 gal_n = normalize(vec3(0.42, 0.78, -0.46));
+        float gal_lat = abs(dot(dir, gal_n));
+        float gal_band = exp(-gal_lat * gal_lat * 19.0);
+        if (gal_band > 0.015) {
+            float mw_cloud = fbm3(dir * 5.2 + vec3(1.3, 2.7, -0.9));
+            float mw_dust = smoothstep(0.36, 0.72, fbm3(dir * 11.5 - vec3(2.4, 0.8, 3.1)));
+            float core_d = max(dot(dir, normalize(vec3(-0.75, 0.14, -0.64))), 0.0);
+            float core_d2 = core_d * core_d;
+            float mw_core = core_d2 * core_d2;
+            vec3 mw_tint = mix(vec3(0.052, 0.070, 0.118), vec3(0.115, 0.095, 0.082), mw_core);
+            space_col += mw_tint * gal_band * smoothstep(0.24, 0.85, mw_cloud) * (1.0 - 0.62 * mw_dust) * 0.78;
+        }
+    }
+
+    float twilight_sky = exp(-pow((sun_elev + 0.01) / 0.14, 2.0));
+    float view_elev = dot(dir, up_d);
+    float pos_elev = clamp(view_elev, 0.0, 1.0);
+    float horizon_t = pow(1.0 - pos_elev, 3.2);
+    float horizon_glow_band = exp(-abs(view_elev) * 14.0);
+
+    // Rich deep cobalt aerospace zenith -> crisp luminous pale-azure horizon (matches terrain aerial perspective!)
+    vec3 zenith_col = mix(vec3(0.018, 0.068, 0.22), vec3(0.042, 0.165, 0.49), smoothstep(0.0, 0.50, sun_elev));
+    vec3 mid_sky_col = mix(vec3(0.10, 0.24, 0.48), vec3(0.18, 0.43, 0.76), smoothstep(-0.02, 0.35, sun_elev));
+    vec3 horizon_col = mix(vec3(0.66, 0.36, 0.18), vec3(0.56, 0.74, 0.90), smoothstep(-0.04, 0.26, sun_elev));
+
+    vec3 sky_col = mix(zenith_col, mid_sky_col, pow(1.0 - pos_elev, 1.35));
+    sky_col = mix(sky_col, horizon_col, horizon_t);
+    sky_col += mix(vec3(0.12, 0.16, 0.20), vec3(0.22, 0.13, 0.07), twilight_sky) * horizon_glow_band * 0.42;
+
+    // Silky Mie solar aureole & warm sunward horizon scattering
+    float cos_sun = dot(dir, sun_d);
+    float cos_sun_pos = max(cos_sun, 0.0);
+    float cs2 = cos_sun_pos * cos_sun_pos;
+    float cs6 = cs2 * cs2 * cs2;
+    float mie_wide = cs6 * 0.16;
+    float mie_aureole = pow(cos_sun_pos, 18.0) * 0.34 + pow(cos_sun_pos, 96.0) * 0.58;
+    vec3 mie_tint = mix(vec3(1.0, 0.52, 0.22), vec3(1.0, 0.92, 0.78), smoothstep(-0.02, 0.26, sun_elev));
+    sky_col += mie_tint * (mie_wide * (0.35 + 0.65 * horizon_t) + mie_aureole) * day_sky;
+
+    // Subtle wispy high-altitude cirrus cloud veil in the upper sky dome (altitude_norm < 0.45)
+    float cirrus_vis = (1.0 - smoothstep(0.18, 0.45, alt)) * smoothstep(0.03, 0.18, view_elev) * u_planet_enabled;
+    if (cirrus_vis > 0.005 && day_sky > 0.02) {
+        vec3 ref_axis = abs(up_d.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 sky_e = normalize(cross(ref_axis, up_d));
+        vec3 sky_n = cross(up_d, sky_e);
+        // Project ray onto an 11 km altitude cirrus plane (smoothly damped near horizon to avoid stretching)
+        float denom = max(view_elev + 0.08, 0.10);
+        vec2 c_uv = vec2(dot(dir, sky_e), dot(dir, sky_n)) / denom;
+        // Shear & wind-drift along jetstream direction for long delicate cirrus streaks
+        vec2 wind = vec2(u_time_s * 0.0045, u_time_s * 0.0014);
+        vec2 streak_uv = vec2(c_uv.x * 0.42 + c_uv.y * 0.16, c_uv.y * 1.38 - c_uv.x * 0.24) + wind;
+        // Fast 2x 2-octave FBM + 1 fine vnoise2 (60% less ALU than 3x 4-octave FBM, identical silky streaks)
+        float warp = fbm_cirrus2(streak_uv * 0.95 + vec2(3.1, -1.7));
+        float veil = fbm_cirrus2(streak_uv * 1.65 + vec2(warp * 1.15, -warp * 0.65));
+        float wisp = vnoise2(streak_uv * 4.2 - vec2(warp * 0.9, warp * 1.3));
+        float cirrus = smoothstep(0.50, 0.78, veil + (wisp - 0.48) * 0.32);
+        // Fade cirrus gracefully near horizon and directly overhead so zenith stays deep cobalt
+        float elev_mask = smoothstep(0.04, 0.24, view_elev) * (1.0 - smoothstep(0.68, 0.96, view_elev) * 0.35);
+        cirrus *= elev_mask * cirrus_vis;
+        // Silver-lining forward scatter when near Sun + warm twilight tint
+        float silver_lining = pow(cos_sun_pos, 10.0) * 0.45;
+        vec3 cirrus_col = mix(vec3(0.84, 0.89, 0.96), vec3(1.0, 0.72, 0.48), twilight_sky * 0.82);
+        cirrus_col += mie_tint * silver_lining;
+        sky_col = mix(sky_col, cirrus_col, clamp(cirrus * 0.48, 0.0, 0.52));
+    }
+
+    // Darken upper sky faster than horizon as the rocket climbs into the stratosphere
+    float strat_fade = mix(1.0, 0.16 + 0.84 * horizon_t, smoothstep(0.08, 0.72, alt));
+    vec3 col = mix(space_col, sky_col * day_sky * strat_fade + space_col * (1.0 - day_sky * 0.88), atmo_weight);
+
+    // Crisp HDR Sun disc (~4.5 radiance to trigger post_fx bloom cleanly!) + multi-layered solar corona
+    float sun_disc = smoothstep(0.99950, 0.99985, cos_sun);
+    float sun_inner = pow(max(cos_sun, 0.0), 460.0) * 1.65;
+    float sun_corona = pow(max(cos_sun, 0.0), 36.0) * 0.28;
+    float sun_haze = pow(max(cos_sun, 0.0), 7.0) * 0.045;
+    vec3 sun_rgb = vec3(1.0, 0.98, 0.93) * sun_disc * 4.5
+                 + vec3(1.0, 0.93, 0.78) * sun_inner
+                 + vec3(0.96, 0.84, 0.65) * sun_corona
+                 + vec3(0.52, 0.68, 0.92) * sun_haze;
+
+    // Subtle cinematic horizontal anamorphic optical sun flare streak in space (altitude_norm > 0.5)
+    float space_flare_w = smoothstep(0.50, 0.82, alt);
+    if (space_flare_w > 0.005 && cos_sun > 0.55) {
+        vec3 flare_ref = abs(up_d.y) < 0.92 ? up_d : vec3(0.0, 1.0, 0.0);
+        vec3 sun_right = normalize(cross(flare_ref, sun_d));
+        vec3 sun_up = normalize(cross(sun_d, sun_right));
+        vec3 delta = dir - sun_d * cos_sun;
+        float dx = dot(delta, sun_right);
+        float dy = dot(delta, sun_up);
+        float anam_core = exp(-abs(dy) * 165.0) * exp(-abs(dx) * 8.5);
+        float anam_wide = exp(-abs(dy) * 58.0) * exp(-abs(dx) * 3.8) * 0.32;
+        vec3 flare_tint = mix(vec3(0.62, 0.82, 1.0), vec3(1.0, 0.94, 0.84), exp(-abs(dx) * 22.0));
+        sun_rgb += flare_tint * (anam_core + anam_wide) * space_flare_w * 0.95;
+    }
+
+    // Slight warm attenuation when viewing sun low through thick launchpad atmosphere
+    float sun_atmo_warm = atmo_weight * (1.0 - smoothstep(-0.05, 0.35, sun_elev));
+    sun_rgb *= mix(vec3(1.0), vec3(1.0, 0.68, 0.38), sun_atmo_warm * 0.65);
+
+    col += sun_rgb;
+
+    // Preserve true HDR radiance (post_fx.rs runs Bloom + ACES Filmic on the RGBA16F target)
+    frag_color = vec4(max(col, vec3(0.0)), 1.0);
+}

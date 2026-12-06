@@ -441,14 +441,27 @@ impl OrbitalPlaneBasis {
 /// Renders two stacked, always-visible instruments:
 /// - **View A**: 2D Planet + Atmosphere + Target Orbit + Orbital-Plane Trajectory Radar
 /// - **View B**: Live Gravity-Turn Altitude-vs-Pitch Mini-Plot + Circularization Burn Calculator + Flight Coach
+#[allow(dead_code)]
 pub fn draw_ascent_helper_2d(
     ui: &mut egui::Ui,
     world: &SimWorld,
     target_orbit_alt_m: f64,
     width: f32,
 ) {
-    let panel_w = width.clamp(220.0, 420.0);
     let guidance = compute_ascent_guidance(world, target_orbit_alt_m);
+    draw_ascent_helper_2d_with_guidance(ui, world, &guidance, target_orbit_alt_m, width);
+}
+
+/// Same as `draw_ascent_helper_2d`, reusing an already-computed `&AscentGuidance` so callers
+/// (e.g. `flight_hud.rs`) only run `compute_ascent_guidance` ONCE per frame for both Navball & 2D Helper!
+pub fn draw_ascent_helper_2d_with_guidance(
+    ui: &mut egui::Ui,
+    world: &SimWorld,
+    guidance: &AscentGuidance,
+    target_orbit_alt_m: f64,
+    width: f32,
+) {
+    let panel_w = width.clamp(220.0, 420.0);
 
     ui.set_width(panel_w);
 
@@ -490,14 +503,14 @@ pub fn draw_ascent_helper_2d(
     // VIEW A: 2D Planet + Orbit Cross-Section Radar
     // =========================================================================
     let radar_size = panel_w.clamp(220.0, 276.0);
-    draw_orbital_radar_2d(ui, world, &guidance, target_orbit_alt_m, Vec2::new(panel_w, radar_size));
+    draw_orbital_radar_2d(ui, world, guidance, target_orbit_alt_m, Vec2::new(panel_w, radar_size));
 
     ui.add_space(6.0);
 
     // =========================================================================
     // VIEW B: Gravity-Turn Pitch Profile Plot + Circularization Burn + Coach
     // =========================================================================
-    draw_pitch_profile_plot(ui, world, &guidance, panel_w);
+    draw_pitch_profile_plot(ui, world, guidance, panel_w);
 
     ui.add_space(5.0);
 

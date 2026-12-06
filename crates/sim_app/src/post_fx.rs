@@ -104,18 +104,32 @@ void main() {
     float world_range = clamp(z_c * 0.10, 0.35, 2.8);
     float bias = max(0.022 * z_c, 0.030) + (abs(dz_dx) + abs(dz_dy)) * 0.35;
 
-    // 8-tap rotated Poisson/spiral hemisphere pattern (2 concentric rings x 4 directions)
+    // 8-tap precomputed golden-angle spiral rotated by a single mat2 (eliminates 16x trig/pixel!)
+    const vec2 SPIRAL[8] = vec2[8](
+        vec2( 0.075145,  0.000000),
+        vec2(-0.140759,  0.128812),
+        vec2( 0.026853, -0.305176),
+        vec2( 0.289698,  0.307798),
+        vec2(-0.517998, -0.143809),
+        vec2( 0.562174, -0.333572),
+        vec2(-0.340846,  0.688948),
+        vec2(-0.165359, -0.868559)
+    );
+    const float R_NORM[8] = float[8](
+        0.075145, 0.190751, 0.306358, 0.421965,
+        0.537572, 0.653179, 0.768786, 0.884393
+    );
+
     float angle0 = ign(gl_FragCoord.xy) * 6.2831853;
+    float cs = cos(angle0);
+    float sn = sin(angle0);
+    mat2 rot = mat2(cs, sn, -sn, cs);
+
     float occ = 0.0;
     float weight_sum = 0.0;
 
     for (int i = 0; i < 8; ++i) {
-        float fi = float(i);
-        // Golden-angle spiral spacing for low-discrepancy coverage with just 8 taps
-        float theta = angle0 + fi * 2.39996323;
-        float r_norm = (fi + 0.65) / 8.65;
-        vec2 dir = vec2(cos(theta), sin(theta));
-        vec2 px_off = dir * (r_norm * radius_px);
+        vec2 px_off = (rot * SPIRAL[i]) * radius_px;
         vec2 sample_uv = v_uv + px_off * u_inv_full_res;
 
         if (sample_uv.x <= 0.001 || sample_uv.x >= 0.999 || sample_uv.y <= 0.001 || sample_uv.y >= 0.999) {
@@ -138,7 +152,7 @@ void main() {
         float contrib = smoothstep(bias, bias + world_range * 0.32, delta) * range_w;
 
         // Emphasize tight contact crevices slightly more than wide taps
-        float tap_w = mix(1.25, 0.72, r_norm);
+        float tap_w = mix(1.25, 0.72, R_NORM[i]);
         occ += contrib * tap_w;
         weight_sum += tap_w;
     }
@@ -286,6 +300,7 @@ uniform sampler2D u_bloom_quarter_tex;
 uniform float u_bloom_strength;
 uniform float u_vignette_strength;
 uniform float u_ssao_strength;
+uniform float u_encode_sky_alpha; // 1.0 when SHARPEN_AA runs after composite; 0.0 when direct-to-caller (Map)
 
 out vec4 frag_color;
 
@@ -305,17 +320,22 @@ void main() {
     // Zero chromatic aberration: keeps all corners, VAB trusses, and orbital views razor-sharp
     vec3 hdr = max(texture(u_hdr_tex, v_uv).rgb, vec3(0.0));
 
-    // Apply depth-based SSAO contact darkening (skip sky depth >= 0.9999 & protect bright HDR plumes/stars!)
-    float scene_depth = texture(u_depth_tex, v_uv).r;
-    if (u_ssao_strength > 0.001 && scene_depth < 0.9999) {
-        float ao = clamp(texture(u_ssao_tex, v_uv).r, 0.20, 1.0);
-        float luma_hdr = max(hdr.r, max(hdr.g, hdr.b));
-        // Emissive plumes, beacons, and hot specular highlights (> 1.0) stay luminous
-        float emissive_protect = 1.0 - smoothstep(0.88, 1.45, luma_hdr);
-        float ao_factor = mix(1.0, ao, u_ssao_strength * emissive_protect);
-        // Slightly warm-neutral shadow preservation (subtle bounce in deep crevices, never muddy grey)
-        vec3 ao_tint = mix(vec3(0.95, 0.97, 1.02), vec3(1.0), ao_factor);
-        hdr *= ao_factor * ao_tint;
+    // Fetch scene depth ONLY when SSAO or FXAA/CAS sky-mask encoding actually needs it!
+    // In Map mode (`u_ssao_strength == 0` && `u_encode_sky_alpha == 0`), u_depth_tex is NEVER fetched!
+    bool is_sky = false;
+    if (u_ssao_strength > 0.001 || u_encode_sky_alpha > 0.5) {
+        float scene_depth = texture(u_depth_tex, v_uv).r;
+        is_sky = scene_depth >= 0.99985;
+        if (u_ssao_strength > 0.001 && !is_sky) {
+            float ao = clamp(texture(u_ssao_tex, v_uv).r, 0.20, 1.0);
+            float luma_hdr = max(hdr.r, max(hdr.g, hdr.b));
+            // Emissive plumes, beacons, and hot specular highlights (> 1.0) stay luminous
+            float emissive_protect = 1.0 - smoothstep(0.88, 1.45, luma_hdr);
+            float ao_factor = mix(1.0, ao, u_ssao_strength * emissive_protect);
+            // Slightly warm-neutral shadow preservation (subtle bounce in deep crevices, never muddy grey)
+            vec3 ao_tint = mix(vec3(0.95, 0.97, 1.02), vec3(1.0), ao_factor);
+            hdr *= ao_factor * ao_tint;
+        }
     }
 
     vec3 bloom_tight = max(texture(u_bloom_half_tex, v_uv).rgb, vec3(0.0));
@@ -323,12 +343,15 @@ void main() {
     vec3 bloom = bloom_tight * 0.56 + bloom_wide * 0.44;
 
     // Combine linear/HDR scene with multi-scale photographic bloom
-    vec3 combined = hdr + bloom * u_bloom_strength;
+    vec3 combined = max(hdr + bloom * u_bloom_strength, vec3(0.0));
 
-    // Hybrid aerospace filmic curve: preserves crisp Earth/Sky midtone clarity
-    // while giving true HDR plumes, Sun corona, and metallic IBL speculars a clean ACES shoulder
-    vec3 pseudo_lin = pow(max(combined, vec3(0.0)), vec3(1.42));
-    vec3 mapped = pow(aces_filmic(pseudo_lin * 1.25), vec3(1.0 / 1.50));
+    // Fast polynomial/quadratic filmic contrast curve (zero pow() calls per pixel!):
+    // Matches the original pow(1.42) -> ACES -> pow(1/1.50) midtone clarity & bright HDR shoulder!
+    vec3 c_soft = combined * (0.64 + 0.36 * combined / (combined + 0.38));
+    vec3 aces = aces_filmic(c_soft * 1.42);
+    // Gentle midtone lift + smooth S-curve polish matching the 1/1.50 shoulder curve
+    vec3 lifted = aces * (1.28 - 0.28 * aces);
+    vec3 mapped = mix(lifted, lifted * lifted * (3.0 - 2.0 * lifted), 0.12);
 
     // Subtle cinematic aerospace color grading:
     // cool clean shadows, neutral-crisp white highlights, slight saturation lift on deep blues & fire
@@ -343,8 +366,13 @@ void main() {
     mapped *= vig;
 
     mapped = clamp(mapped, 0.0, 1.0);
-    float out_luma = dot(mapped, vec3(0.299, 0.587, 0.114));
-    frag_color = vec4(mapped, out_luma);
+    // When feeding SHARPEN_AA (`ldr_fbo`), pack sky flag as alpha == 0.0 and geometry luma in [0.004..1.0]
+    // so SHARPEN_AA skips ALL 5 u_depth_tex fetches! When writing directly to caller FBO (Map mode),
+    // output opaque alpha = 1.0 so framebuffer compositing stays pristine.
+    float out_alpha = (u_encode_sky_alpha > 0.5)
+        ? (is_sky ? 0.0 : max(dot(mapped, vec3(0.299, 0.587, 0.114)), 0.004))
+        : 1.0;
+    frag_color = vec4(mapped, out_alpha);
 }
 "#;
 
@@ -357,7 +385,6 @@ const SHARPEN_AA_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
 
 uniform sampler2D u_ldr_tex;
-uniform sampler2D u_depth_tex;
 uniform vec2 u_inv_full_res;
 uniform float u_sharpness;
 
@@ -371,6 +398,8 @@ void main() {
     vec2 px = u_inv_full_res;
 
     // 3x3 neighborhood fetch (reused across both Luma FXAA 3.11 and FidelityFX CAS!)
+    // Alpha channel encodes `0.0` for sky pixels and `max(luma, 0.004)` for geometry,
+    // eliminating ALL 5 full-res `u_depth_tex` fetches per pixel!
     vec4 c_m  = texture(u_ldr_tex, v_uv);
     vec4 c_n  = texture(u_ldr_tex, v_uv + vec2( 0.0,  px.y));
     vec4 c_s  = texture(u_ldr_tex, v_uv + vec2( 0.0, -px.y));
@@ -395,8 +424,7 @@ void main() {
     float l_max = max(l_m, max(max(l_n, l_s), max(l_e, l_w)));
     float l_range = l_max - l_min;
 
-    float depth_c = texture(u_depth_tex, v_uv).r;
-    bool is_sky = depth_c >= 0.99985;
+    bool is_sky = l_m <= 0.001;
 
     // --- Step A: Lightweight FXAA 3.11 Edge Smoothing ---
     // Conservative threshold preserves crisp texture detail & bright pin-point stars while smoothing
@@ -515,12 +543,8 @@ void main() {
         float peak = -1.0 / mix(8.0, 5.0, clamp(u_sharpness, 0.0, 1.0));
         vec3 w = amp * peak;
 
-        // Also damp slightly if any neighbor is sky so rocket-against-space silhouettes stay clean
-        float d_n = texture(u_depth_tex, v_uv + vec2( 0.0,  px.y)).r;
-        float d_s = texture(u_depth_tex, v_uv + vec2( 0.0, -px.y)).r;
-        float d_e = texture(u_depth_tex, v_uv + vec2( px.x,  0.0)).r;
-        float d_w = texture(u_depth_tex, v_uv + vec2(-px.x,  0.0)).r;
-        bool near_sky_edge = (d_n >= 0.99985) || (d_s >= 0.99985) || (d_e >= 0.99985) || (d_w >= 0.99985);
+        // Also damp slightly if any neighbor is sky (packed as alpha <= 0.001, zero extra fetches!)
+        bool near_sky_edge = (l_n <= 0.001) || (l_s <= 0.001) || (l_e <= 0.001) || (l_w <= 0.001);
         if (near_sky_edge) {
             w *= 0.35;
         }
@@ -588,11 +612,11 @@ struct CompositeUniforms {
     bloom_strength: Option<glow::UniformLocation>,
     vignette_strength: Option<glow::UniformLocation>,
     ssao_strength: Option<glow::UniformLocation>,
+    encode_sky_alpha: Option<glow::UniformLocation>,
 }
 
 struct SharpenAaUniforms {
     ldr_tex: Option<glow::UniformLocation>,
-    depth_tex: Option<glow::UniformLocation>,
     inv_full_res: Option<glow::UniformLocation>,
     sharpness: Option<glow::UniformLocation>,
 }
@@ -1090,10 +1114,10 @@ impl PostFxPipeline {
                 bloom_strength: gl.get_uniform_location(composite_program, "u_bloom_strength"),
                 vignette_strength: gl.get_uniform_location(composite_program, "u_vignette_strength"),
                 ssao_strength: gl.get_uniform_location(composite_program, "u_ssao_strength"),
+                encode_sky_alpha: gl.get_uniform_location(composite_program, "u_encode_sky_alpha"),
             };
             let sharpen_aa_uniforms = SharpenAaUniforms {
                 ldr_tex: gl.get_uniform_location(sharpen_aa_program, "u_ldr_tex"),
-                depth_tex: gl.get_uniform_location(sharpen_aa_program, "u_depth_tex"),
                 inv_full_res: gl.get_uniform_location(sharpen_aa_program, "u_inv_full_res"),
                 sharpness: gl.get_uniform_location(sharpen_aa_program, "u_sharpness"),
             };
@@ -1121,14 +1145,26 @@ impl PostFxPipeline {
     }
 
     /// Capture caller (`egui_glow`) FBO/viewport/scissor state and bind the HDR `RGBA16F` FBO.
+    /// When `viewport_override` is `Some((vp_rect, clip_rect, scissor_enabled))`, skips the 3
+    /// synchronous `glGetIntegerv(VIEWPORT/SCISSOR_BOX)` + `glIsEnabled(SCISSOR_TEST)` queries!
     /// If FBO creation fails or viewport is empty, leaves the caller FBO bound with `hdr_active = false`.
-    pub unsafe fn begin_hdr_pass(&self, gl: &glow::Context) -> SavedFrameState {
+    pub unsafe fn begin_hdr_pass(
+        &self,
+        gl: &glow::Context,
+        viewport_override: Option<([i32; 4], [i32; 4], bool)>,
+    ) -> SavedFrameState {
         let prev_fbo = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
-        let mut prev_viewport = [0_i32; 4];
-        gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_viewport);
-        let mut prev_scissor = [0_i32; 4];
-        gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut prev_scissor);
-        let scissor_was_enabled = gl.is_enabled(glow::SCISSOR_TEST);
+        let (prev_viewport, prev_scissor, scissor_was_enabled) =
+            if let Some((vp, sc, sc_en)) = viewport_override {
+                (vp, sc, sc_en)
+            } else {
+                let mut vp = [0_i32; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut vp);
+                let mut sc = [0_i32; 4];
+                gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut sc);
+                let sc_en = gl.is_enabled(glow::SCISSOR_TEST);
+                (vp, sc, sc_en)
+            };
 
         let vp_w = prev_viewport[2];
         let vp_h = prev_viewport[3];
@@ -1212,8 +1248,49 @@ impl PostFxPipeline {
         }
     }
 
+    /// Re-bind the active HDR scene FBO (or caller FBO on fallback) + viewport/scissor directly
+    /// from `SavedFrameState` without issuing any synchronous `glGet*` queries (used after the
+    /// directional shadow pass).
+    pub unsafe fn bind_scene_target(&self, gl: &glow::Context, saved: &SavedFrameState) {
+        if saved.hdr_active {
+            if let Some(t) = self.targets.borrow().as_ref() {
+                if let Some(m) = t.msaa.as_ref() {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(m.fbo));
+                    gl.enable(glow::MULTISAMPLE);
+                } else {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.hdr_fbo));
+                }
+                gl.viewport(0, 0, t.width, t.height);
+                gl.disable(glow::SCISSOR_TEST);
+                return;
+            }
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, saved.prev_fbo);
+        gl.viewport(
+            saved.prev_viewport[0],
+            saved.prev_viewport[1],
+            saved.prev_viewport[2],
+            saved.prev_viewport[3],
+        );
+        if saved.scissor_was_enabled {
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                saved.prev_scissor[0],
+                saved.prev_scissor[1],
+                saved.prev_scissor[2],
+                saved.prev_scissor[3],
+            );
+        } else {
+            gl.disable(glow::SCISSOR_TEST);
+        }
+    }
+
     /// Run half-res depth SSAO + bilateral blur, 5-stage dual-scale bloom, and ACES Filmic
     /// composite back into the caller's saved framebuffer & viewport/scissor rect.
+    ///
+    /// When `skip_fxaa_cas` is true (e.g. Map mode where geometry is already 4× MSAA stars+lines),
+    /// skips the intermediate `ldr_fbo` + full-res FXAA/CAS pass and writes `COMPOSITE_FRAG_SRC`
+    /// directly into the caller's framebuffer!
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn end_hdr_and_composite(
         &self,
@@ -1224,6 +1301,7 @@ impl PostFxPipeline {
         ssao_strength: f32,
         near_plane: f32,
         far_plane: f32,
+        skip_fxaa_cas: bool,
     ) {
         if !saved.hdr_active {
             return;
@@ -1239,9 +1317,15 @@ impl PostFxPipeline {
         gl.disable(glow::CULL_FACE);
         gl.disable(glow::SCISSOR_TEST);
 
-        // Resolve hardware 4× MSAA HDR color & depth into resolved texture-backed `hdr_fbo`
-        // so SSAO, Bloom, and Composite sample crisp anti-aliased scene textures at zero extra cost.
+        // Resolve hardware 4× MSAA HDR color (and depth ONLY when SSAO or FXAA/CAS sky mask needs it!)
+        // In Map mode (`ssao_strength <= 0.001 && skip_fxaa_cas`), skip DEPTH_BUFFER_BIT 4× MSAA resolve completely!
+        let need_depth_resolve = ssao_strength > 0.001 || !skip_fxaa_cas;
         if let Some(m) = t.msaa.as_ref() {
+            let blit_mask = if need_depth_resolve {
+                glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT
+            } else {
+                glow::COLOR_BUFFER_BIT
+            };
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m.fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(t.hdr_fbo));
             gl.blit_framebuffer(
@@ -1253,7 +1337,7 @@ impl PostFxPipeline {
                 0,
                 t.width,
                 t.height,
-                glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT,
+                blit_mask,
                 glow::NEAREST,
             );
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
@@ -1380,10 +1464,33 @@ impl PostFxPipeline {
         }
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-        // 5. ACES Filmic + SSAO + Bloom Composite into full-res LDR `RGBA8` target (`ldr_fbo`)
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.ldr_fbo));
-        gl.viewport(0, 0, t.width, t.height);
-        gl.disable(glow::SCISSOR_TEST);
+        // 5. ACES Filmic + SSAO + Bloom Composite
+        // In Map mode (`skip_fxaa_cas`), composite directly into the caller's framebuffer and skip
+        // the full-res 9-tap FXAA+CAS pass completely (Map mode already has 4x MSAA lines+stars!).
+        if skip_fxaa_cas {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, saved.prev_fbo);
+            gl.viewport(
+                saved.prev_viewport[0],
+                saved.prev_viewport[1],
+                saved.prev_viewport[2],
+                saved.prev_viewport[3],
+            );
+            if saved.scissor_was_enabled {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    saved.prev_scissor[0],
+                    saved.prev_scissor[1],
+                    saved.prev_scissor[2],
+                    saved.prev_scissor[3],
+                );
+            } else {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+        } else {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.ldr_fbo));
+            gl.viewport(0, 0, t.width, t.height);
+            gl.disable(glow::SCISSOR_TEST);
+        }
 
         gl.use_program(Some(self.composite_program));
         gl.active_texture(glow::TEXTURE0);
@@ -1421,46 +1528,47 @@ impl PostFxPipeline {
         if let Some(loc) = &self.composite_uniforms.ssao_strength {
             gl.uniform_1_f32(Some(loc), ssao_strength);
         }
+        if let Some(loc) = &self.composite_uniforms.encode_sky_alpha {
+            gl.uniform_1_f32(Some(loc), if skip_fxaa_cas { 0.0 } else { 1.0 });
+        }
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
         // 6. Final Luma FXAA 3.11 + AMD FidelityFX CAS pass directly into caller's framebuffer & viewport/scissor
-        gl.bind_framebuffer(glow::FRAMEBUFFER, saved.prev_fbo);
-        gl.viewport(
-            saved.prev_viewport[0],
-            saved.prev_viewport[1],
-            saved.prev_viewport[2],
-            saved.prev_viewport[3],
-        );
-        if saved.scissor_was_enabled {
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(
-                saved.prev_scissor[0],
-                saved.prev_scissor[1],
-                saved.prev_scissor[2],
-                saved.prev_scissor[3],
+        // (Zero u_depth_tex fetches: sky mask is already packed in `ldr_tex.a == 0.0`!)
+        if !skip_fxaa_cas {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, saved.prev_fbo);
+            gl.viewport(
+                saved.prev_viewport[0],
+                saved.prev_viewport[1],
+                saved.prev_viewport[2],
+                saved.prev_viewport[3],
             );
-        } else {
-            gl.disable(glow::SCISSOR_TEST);
-        }
+            if saved.scissor_was_enabled {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    saved.prev_scissor[0],
+                    saved.prev_scissor[1],
+                    saved.prev_scissor[2],
+                    saved.prev_scissor[3],
+                );
+            } else {
+                gl.disable(glow::SCISSOR_TEST);
+            }
 
-        gl.use_program(Some(self.sharpen_aa_program));
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.ldr_tex));
-        gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(t.hdr_depth_tex));
-        if let Some(loc) = &self.sharpen_aa_uniforms.ldr_tex {
-            gl.uniform_1_i32(Some(loc), 0);
+            gl.use_program(Some(self.sharpen_aa_program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(t.ldr_tex));
+            if let Some(loc) = &self.sharpen_aa_uniforms.ldr_tex {
+                gl.uniform_1_i32(Some(loc), 0);
+            }
+            if let Some(loc) = &self.sharpen_aa_uniforms.inv_full_res {
+                gl.uniform_2_f32(Some(loc), inv_w, inv_h);
+            }
+            if let Some(loc) = &self.sharpen_aa_uniforms.sharpness {
+                gl.uniform_1_f32(Some(loc), 0.42);
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
-        if let Some(loc) = &self.sharpen_aa_uniforms.depth_tex {
-            gl.uniform_1_i32(Some(loc), 1);
-        }
-        if let Some(loc) = &self.sharpen_aa_uniforms.inv_full_res {
-            gl.uniform_2_f32(Some(loc), inv_w, inv_h);
-        }
-        if let Some(loc) = &self.sharpen_aa_uniforms.sharpness {
-            gl.uniform_1_f32(Some(loc), 0.42);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
         // Unbind texture units cleanly
         gl.active_texture(glow::TEXTURE4);

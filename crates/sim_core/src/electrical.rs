@@ -22,6 +22,35 @@ pub struct PowerState {
     pub powered: bool,
 }
 
+/// Zero-allocation ASCII case-insensitive substring match (`haystack` contains `needle`).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Update an existing resource entry in-place without allocating a `String`, inserting only if absent.
+#[inline]
+fn set_resource_in_place(
+    map: &mut std::collections::BTreeMap<String, f64>,
+    key: &str,
+    val: f64,
+) {
+    if let Some(slot) = map.get_mut(key) {
+        *slot = val;
+    } else {
+        map.insert(key.to_string(), val);
+    }
+}
+
 /// Exact geometric cylinder umbral shadow test against a spherical planetary body centered at origin.
 ///
 /// - `vessel_pos_m`: vessel position in planet-centered inertial coordinates (meters).
@@ -104,7 +133,7 @@ pub fn step_electrical_system(
             .part(&p.part_id)
             .map(|d| d.has_command())
             .unwrap_or(false);
-        let is_dedicated_solar = p.part_id.to_ascii_lowercase().contains("solar");
+        let is_dedicated_solar = contains_ascii_icase(&p.part_id, "solar");
 
         if is_command {
             command_part_count += sym;
@@ -162,7 +191,7 @@ pub fn step_electrical_system(
                     if headroom > 0.0 {
                         let add = to_add * (headroom / total_headroom);
                         let updated = (cur + add).clamp(0.0, cap);
-                        p.resources_m3.insert("ec".to_string(), updated);
+                        set_resource_in_place(&mut p.resources_m3, "ec", updated);
                     }
                 }
             }
@@ -183,7 +212,7 @@ pub fn step_electrical_system(
                     if cur > 0.0 {
                         let take = need * (cur / ec_stored);
                         let updated = (cur - take).clamp(0.0, cap);
-                        p.resources_m3.insert("ec".to_string(), updated);
+                        set_resource_in_place(&mut p.resources_m3, "ec", updated);
                     }
                 }
             }
@@ -284,12 +313,16 @@ pub fn transfer_propellant(
         return 0.0;
     }
 
-    vessel.parts[from_idx]
-        .resources_m3
-        .insert(resource_id.to_string(), (src_avail - moved).max(0.0));
-    vessel.parts[to_idx]
-        .resources_m3
-        .insert(resource_id.to_string(), (dst_cur + moved).min(dst_cap));
+    set_resource_in_place(
+        &mut vessel.parts[from_idx].resources_m3,
+        resource_id,
+        (src_avail - moved).max(0.0),
+    );
+    set_resource_in_place(
+        &mut vessel.parts[to_idx].resources_m3,
+        resource_id,
+        (dst_cur + moved).min(dst_cap),
+    );
     vessel.mark_mass_dirty();
     moved
 }
@@ -305,13 +338,68 @@ pub fn step_asparagus_crossfeed(vessel: &mut Vessel, catalog: &GameCatalog) {
     if vessel.destroyed || vessel.parts.len() < 2 {
         return;
     }
-    // Zero-allocation fast path: if the vessel has NO radially mounted parts at all, no crossfeed is possible!
-    if !vessel
-        .parts
-        .iter()
-        .any(|p| p.attach_mode == AttachMode::Radial)
-    {
-        return;
+    // Zero-allocation fast path: only run crossfeed when at least one radial part
+    // (or a part mounted beneath a radial decoupler) actually carries propellant capacity!
+    // In particular, if no radial part has propellant capacity AND no part is a child of a radial
+    // part that has propellant capacity, skip all HashMap allocations completely.
+    let mut has_radial_propellant = false;
+    let mut has_radial_non_prop = false;
+    for p in &vessel.parts {
+        if p.attach_mode == AttachMode::Radial {
+            let has_prop = p.capacities_m3.iter().any(|(res_id, &cap)| {
+                cap > 1e-9
+                    && catalog
+                        .resource(res_id)
+                        .is_some_and(|r| r.density_kg_per_m3 > 0.0)
+            });
+            if has_prop {
+                has_radial_propellant = true;
+                break;
+            } else {
+                has_radial_non_prop = true;
+            }
+        }
+    }
+    if !has_radial_propellant {
+        if !has_radial_non_prop {
+            return;
+        }
+        // Check zero-alloc whether any part with propellant capacity has a radial ancestor
+        // (e.g. a stack tank hanging under a radial decoupler). Core rockets with radial fins
+        // exit right here with zero allocations!
+        let mut any_tank_under_radial = false;
+        for p in &vessel.parts {
+            let has_prop = p.capacities_m3.iter().any(|(res_id, &cap)| {
+                cap > 1e-9
+                    && catalog
+                        .resource(res_id)
+                        .is_some_and(|r| r.density_kg_per_m3 > 0.0)
+            });
+            if !has_prop {
+                continue;
+            }
+            let mut cur_parent = p.parent_uid;
+            for _ in 0..16 {
+                let Some(pid) = cur_parent else {
+                    break;
+                };
+                if let Some(parent) = vessel.parts.iter().find(|q| q.uid == pid) {
+                    if parent.attach_mode == AttachMode::Radial {
+                        any_tank_under_radial = true;
+                        break;
+                    }
+                    cur_parent = parent.parent_uid;
+                } else {
+                    break;
+                }
+            }
+            if any_tank_under_radial {
+                break;
+            }
+        }
+        if !any_tank_under_radial {
+            return;
+        }
     }
 
     // Build quick lookup uid -> (parent_uid, attach_mode, has_propellant_capacity)

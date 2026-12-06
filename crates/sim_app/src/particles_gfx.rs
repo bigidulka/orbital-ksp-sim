@@ -152,54 +152,12 @@ in vec3 v_cam_up;
 in vec3 v_cam_fwd;
 in float v_cam_dist;
 
+uniform sampler2D u_noise_tex;
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
 uniform float u_time_s;
 
 out vec4 frag_color;
-
-float hash21(vec2 p) {
-    p = fract(p * vec2(127.1, 311.7));
-    p += dot(p, p + 34.23);
-    return fract(p.x * p.y);
-}
-
-float vnoise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-// 4-octave rotated FBM for organic billowing smoke & cloud wisps
-float fbm4(vec2 p) {
-    const mat2 ROT = mat2(0.80, -0.60, 0.60, 0.80);
-    float sum = 0.0;
-    float amp = 0.52;
-    for (int i = 0; i < 4; ++i) {
-        sum += amp * vnoise(p);
-        p = ROT * (p * 2.04) + vec2(11.3, 7.1);
-        amp *= 0.50;
-    }
-    return sum;
-}
-
-// 3-octave FBM for fine turbulence & vapor filaments
-float fbm3(vec2 p) {
-    const mat2 ROT = mat2(0.80, -0.60, 0.60, 0.80);
-    float sum = 0.0;
-    float amp = 0.55;
-    for (int i = 0; i < 3; ++i) {
-        sum += amp * vnoise(p);
-        p = ROT * (p * 2.07) + vec2(5.7, 9.2);
-        amp *= 0.50;
-    }
-    return sum;
-}
 
 // Henyey-Greenstein phase function (normalized-ish for volumetric silver lining)
 float hg_phase(float cos_theta, float g) {
@@ -225,28 +183,25 @@ void main() {
         discard;
     }
 
-    vec3 sun_dir = normalize(u_sun_dir + vec3(1e-6));
-    vec3 view_dir = normalize(v_world_pos - u_camera_pos);
-    float cos_sun = dot(view_dir, sun_dir);
-    float forward_scatter = clamp(hg_phase(cos_sun, 0.58) * 1.45, 0.0, 2.2);
+    // Near-camera gentle fade so flying directly through smoke/cloud billboards never pops
+    float near_fade = smoothstep(0.65, 3.2, v_cam_dist);
+    if (near_fade < 0.005) {
+        discard;
+    }
 
     // Deterministic per-puff noise offset & slow billowing swirl
     vec2 seed_ofs = vec2(
-        fract(seed * 0.1373) * 31.7,
-        fract(seed * 0.2917) * 29.3
+        fract(seed * 0.1373),
+        fract(seed * 0.2917)
     );
     float spin = v_glow_color.a * 0.65;
     vec2 swirl_uv = rotate2d(v_uv, spin);
-
-    // Near-camera gentle fade so flying directly through smoke/cloud billboards never pops
-    float near_fade = smoothstep(0.65, 3.2, v_cam_dist);
 
     // =========================================================================
     // KIND 3: Hot Rocket Sparks / Embers (HDR pinpoint fiery streaks for Bloom)
     // =========================================================================
     if (kind > 2.5) {
         vec2 spark_uv = rotate2d(v_uv, v_glow_color.a);
-        // Slightly elongated glowing hot ember core + soft halo
         vec2 stretched = vec2(spark_uv.x * 2.15, spark_uv.y * 0.72);
         float sr2 = dot(stretched, stretched);
         float core = exp(-sr2 * 18.0);
@@ -254,7 +209,7 @@ void main() {
         float flicker = 0.78 + 0.22 * sin(u_time_s * 34.0 + seed * 6.2831);
         float intensity = (core + halo) * flicker;
         float alpha = clamp(intensity * v_color.a, 0.0, 1.0) * near_fade;
-        if (alpha < 0.008) {
+        if (alpha < 0.01) {
             discard;
         }
         vec3 col = v_color.rgb * (0.65 + 1.65 * core) + v_glow_color.rgb * (core * 1.35 + halo * 0.5);
@@ -263,21 +218,26 @@ void main() {
     }
 
     // =========================================================================
-    // KIND 2: Prandtl-Glauert Mach 1 Condensation Vapor Cone
+    // KIND 2: Prandtl-Glauert Mach 1 Condensation Vapor Cone (2 bilinear taps)
     // =========================================================================
     if (kind > 1.5) {
-        vec2 flow_uv = swirl_uv * 2.6 + seed_ofs + vec2(u_time_s * 1.15, -u_time_s * 0.85);
-        float wisp = fbm3(flow_uv);
-        float fine = fbm3(flow_uv * 2.1 - vec2(u_time_s * 1.7, 0.0));
+        vec2 flow_uv = swirl_uv * 0.42 + seed_ofs + vec2(u_time_s * 0.19, -u_time_s * 0.14);
+        vec4 s0 = texture(u_noise_tex, flow_uv);
+        vec4 s1 = texture(u_noise_tex, flow_uv * 2.1 - vec2(u_time_s * 0.28, 0.0));
+        float wisp = s0.r;
+        float fine = s1.a;
         float gauss = exp(-r2 * (2.25 + 0.45 / softness));
         float edge_tatter = smoothstep(0.24, 0.82, wisp * 0.72 + fine * 0.28 + gauss * 0.42 - r2 * 0.35);
         float density = gauss * edge_tatter;
         float alpha = clamp(density * v_color.a * 1.15, 0.0, 0.82) * near_fade;
-        if (alpha < 0.006) {
+        if (alpha < 0.01) {
             discard;
         }
 
-        // Pseudo-3D translucent mist normal with bright silver-cyan sunlit scattering
+        vec3 sun_dir = normalize(u_sun_dir + vec3(1e-6));
+        vec3 view_dir = normalize(v_world_pos - u_camera_pos);
+        float forward_scatter = clamp(hg_phase(dot(view_dir, sun_dir), 0.58) * 1.45, 0.0, 2.2);
+
         float nz = sqrt(max(0.0, 1.0 - r2));
         vec3 n_world = normalize(
             v_cam_right * (v_uv.x + (wisp - 0.5) * 0.55)
@@ -295,16 +255,14 @@ void main() {
     }
 
     // =========================================================================
-    // KIND 1: Atmospheric Cumulus Cloud Wisp (Multi-lobe soft volumetric cloud)
+    // KIND 1: Atmospheric Cumulus Cloud Wisp (2 domain-warped LUT lookups!)
     // =========================================================================
     if (kind > 0.5) {
-        vec2 warp_uv = swirl_uv * 1.95 + seed_ofs + vec2(u_time_s * 0.015, u_time_s * 0.008);
-        vec2 q = vec2(fbm3(warp_uv), fbm3(warp_uv + vec2(5.2, 1.3)));
-        vec2 cloud_uv = warp_uv + (q - 0.5) * 0.85;
-        float n0 = fbm4(cloud_uv);
-        float nx = fbm3(cloud_uv + vec2(0.14, 0.0));
-        float ny = fbm3(cloud_uv + vec2(0.0, 0.14));
-        vec2 grad = vec2(nx - n0, ny - n0) * 4.2;
+        vec2 warp_uv = swirl_uv * 0.32 + seed_ofs + vec2(u_time_s * 0.0028, u_time_s * 0.0015);
+        vec4 w_s = texture(u_noise_tex, warp_uv);
+        vec2 cloud_uv = warp_uv * 1.25 + (vec2(w_s.r, w_s.a) - 0.5) * 0.16;
+        vec4 c_s = texture(u_noise_tex, cloud_uv);
+        float n0 = c_s.r * 0.72 + c_s.a * 0.28;
 
         // Multi-lobe billowing cumulus envelope: broader horizontal base, puffy top domes
         vec2 lobe_a = (v_uv - vec2(-0.24, -0.06)) * vec2(1.08, 1.22);
@@ -317,17 +275,20 @@ void main() {
         float radial = exp(-r2 * (2.10 / max(softness, 0.35)));
         float base_shape = mix(radial, envelope, 0.62);
 
-        // Organic tattered wisps around perimeter, denser cauliflower core inside
         float wisp_mask = smoothstep(0.24, 0.78, base_shape * 0.84 + n0 * 0.58 - r2 * 0.34);
         float density = base_shape * wisp_mask;
-        // Fade cleanly to zero well before quad boundary (and prevent square-corner artifacts)
         float border_fade = smoothstep(0.96, 0.42, r2);
         float alpha = clamp(density * border_fade * v_color.a * 1.15, 0.0, 0.88) * near_fade;
-        if (alpha < 0.012) {
+        if (alpha < 0.01) {
             discard;
         }
 
-        // Pseudo-3D perturbed normal for crisp sunlit cumulus top + soft blue-gray belly
+        // Pre-baked analytical FBM gradient (G = dFbm/dx, B = dFbm/dy unpacked from [0..1] -> [-1..1])
+        vec2 grad = (c_s.gb * 2.0 - 1.0) * 1.45;
+        vec3 sun_dir = normalize(u_sun_dir + vec3(1e-6));
+        vec3 view_dir = normalize(v_world_pos - u_camera_pos);
+        float forward_scatter = clamp(hg_phase(dot(view_dir, sun_dir), 0.58) * 1.45, 0.0, 2.2);
+
         float nz = sqrt(max(0.0, 1.0 - r2));
         vec3 n_world = normalize(
             v_cam_right * (v_uv.x * 0.75 + grad.x)
@@ -338,7 +299,6 @@ void main() {
         float sun_wrap = smoothstep(-0.35, 0.85, ndotl);
         float top_grad = smoothstep(-0.70, 0.65, v_uv.y + (n0 - 0.5) * 0.38);
 
-        // Beer-Lambert-inspired self-shadowing: thicker core slightly cooler, thin rims glow
         float powder = 1.0 - exp(-density * 3.0);
         float rim_silver = (1.0 - density * 0.55) * (0.25 + 0.75 * forward_scatter);
 
@@ -355,37 +315,37 @@ void main() {
     }
 
     // =========================================================================
-    // KIND 0: Launchpad Steam & Billowing Exhaust Smoke (Default)
+    // KIND 0: Launchpad Steam & Billowing Exhaust Smoke (2 domain-warped LUT lookups!)
     // =========================================================================
-    // Swirling rising turbulence animated with u_time_s and unique per-puff seed
     vec2 flow = vec2(
-        sin(seed * 1.7 + u_time_s * 0.45) * 0.35,
-        -u_time_s * (0.55 + 0.25 * fract(seed * 0.19))
+        sin(seed * 1.7 + u_time_s * 0.45) * 0.06,
+        -u_time_s * (0.092 + 0.042 * fract(seed * 0.19))
     );
-    vec2 p_uv = swirl_uv * (2.05 + 0.45 * age) + seed_ofs + flow;
-    vec2 warp = vec2(fbm3(p_uv), fbm3(p_uv + vec2(4.7, 2.9)));
-    vec2 turb_uv = p_uv + (warp - 0.5) * 0.95;
+    vec2 p_uv = swirl_uv * (0.34 + 0.075 * age) + seed_ofs + flow;
+    vec4 w_s = texture(u_noise_tex, p_uv);
+    vec2 turb_uv = p_uv * 1.18 + (vec2(w_s.r, w_s.a) - 0.5) * 0.18;
+    vec4 n_s = texture(u_noise_tex, turb_uv);
+    float fbm = n_s.r * 0.74 + n_s.a * 0.26;
 
-    float fbm = fbm4(turb_uv);
-    float fbm_dx = fbm3(turb_uv + vec2(0.12, 0.0));
-    float fbm_dy = fbm3(turb_uv + vec2(0.0, 0.12));
-    vec2 fbm_grad = vec2(fbm_dx - fbm, fbm_dy - fbm) * 4.8;
-
-    // Smooth radial Gaussian envelope carved by multi-octave FBM -> zero hard sphere edges!
+    // Smooth radial Gaussian envelope carved by pre-baked FBM -> zero hard sphere edges!
     float gauss = exp(-r2 * (2.40 / clamp(softness, 0.45, 1.85)));
     float tatter = smoothstep(0.20 + age * 0.14, 0.84, fbm * 0.72 + gauss * 0.56 - r2 * 0.32);
     float border_fade = smoothstep(1.0, 0.64, r2);
     float density = gauss * tatter * border_fade;
 
-    // Smooth lifecycle fade-in (young steam erupting) and feathered fade-out (dispersing plume)
     float life_in = smoothstep(0.0, 0.08, age);
     float life_out = 1.0 - smoothstep(0.68, 1.0, age);
     float alpha = clamp(density * life_in * life_out * v_color.a * 1.45, 0.0, 0.96) * near_fade;
-    if (alpha < 0.006) {
+    if (alpha < 0.01) {
         discard;
     }
 
-    // Pseudo-3D volumetric smoke normal perturbed by FBM gradient
+    // Early-out passed: compute volumetric fire-lit smoke normal & scattering!
+    vec2 fbm_grad = (n_s.gb * 2.0 - 1.0) * 1.65;
+    vec3 sun_dir = normalize(u_sun_dir + vec3(1e-6));
+    vec3 view_dir = normalize(v_world_pos - u_camera_pos);
+    float forward_scatter = clamp(hg_phase(dot(view_dir, sun_dir), 0.58) * 1.45, 0.0, 2.2);
+
     float nz = sqrt(max(0.0, 1.0 - r2));
     vec3 n_world = normalize(
         v_cam_right * (v_uv.x * 0.82 + fbm_grad.x)
@@ -393,7 +353,6 @@ void main() {
         + v_cam_fwd * nz
     );
 
-    // Directional sunlight + Henyey-Greenstein silver-lining rim + cool blue-gray underside
     float ndotl = dot(n_world, sun_dir);
     float sun_wrap = smoothstep(-0.32, 0.88, ndotl);
     float vert_amb = smoothstep(-0.80, 0.75, v_uv.y + (fbm - 0.5) * 0.35);
@@ -402,12 +361,9 @@ void main() {
     vec3 lit_col = vec3(1.06, 1.02, 0.96);
     vec3 smoke_col = v_color.rgb * mix(shadow_col, lit_col, clamp(sun_wrap * 0.72 + vert_amb * 0.34, 0.0, 1.0));
 
-    // Sunlit silver-lining scatter along wispy outer edges
     float edge_scatter = (1.0 - density * 0.50) * forward_scatter;
     smoke_col += vec3(0.28, 0.26, 0.23) * edge_scatter * smoothstep(0.10, 0.85, sun_wrap);
 
-    // Internal blazing orange-amber fire scattering from rocket exhaust inside young steam billows,
-    // weighted strongly toward the lower-core of the puff so the base glows like real launch footage!
     float core_weight = exp(-r2 * 1.85);
     float lower_bias = smoothstep(0.65, -0.75, v_uv.y + (fbm - 0.5) * 0.40);
     float young_fire = 1.0 - smoothstep(0.08, 0.52, age);
@@ -419,7 +375,93 @@ void main() {
 }
 "#;
 
+const NOISE_TEX_SIZE: usize = 256;
+
+/// Deterministic tileable 2D lattice value noise on an integer period `period`.
+#[inline]
+fn tile_hash2(ix: i32, iy: i32, period: i32, seed: u32) -> f32 {
+    let x = ix.rem_euclid(period) as u32;
+    let y = iy.rem_euclid(period) as u32;
+    let mut h = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(1_442_695_041));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+#[inline]
+fn tile_vnoise2(u: f32, v: f32, period: i32, seed: u32) -> f32 {
+    let px = u * period as f32;
+    let py = v * period as f32;
+    let ix = px.floor() as i32;
+    let iy = py.floor() as i32;
+    let fx = px - ix as f32;
+    let fy = py - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+
+    let a = tile_hash2(ix, iy, period, seed);
+    let b = tile_hash2(ix + 1, iy, period, seed);
+    let c = tile_hash2(ix, iy + 1, period, seed);
+    let d = tile_hash2(ix + 1, iy + 1, period, seed);
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uy
+}
+
+/// Generate a 256x256 tileable RGBA8 procedural volumetric noise texture once at startup:
+/// - `R`: 3-octave tileable FBM (base billow density)
+/// - `G`: `dFbm/dx` normalized to `[0..255]` (`0.5` = zero slope)
+/// - `B`: `dFbm/dy` normalized to `[0..255]` (`0.5` = zero slope)
+/// - `A`: high-frequency fine turbulence detail (octaves 3..4)
+fn build_tileable_noise_rgba8() -> Vec<u8> {
+    let n = NOISE_TEX_SIZE;
+    let mut fbm = vec![0.0_f32; n * n];
+    let mut fine = vec![0.0_f32; n * n];
+
+    let inv_n = 1.0 / n as f32;
+    for y in 0..n {
+        let v = (y as f32 + 0.5) * inv_n;
+        for x in 0..n {
+            let u = (x as f32 + 0.5) * inv_n;
+            // 3-octave tileable FBM (periods 6, 12, 24)
+            let o0 = tile_vnoise2(u, v, 6, 17);
+            let o1 = tile_vnoise2(u, v, 12, 53);
+            let o2 = tile_vnoise2(u, v, 24, 97);
+            fbm[y * n + x] = (o0 * 0.54 + o1 * 0.30 + o2 * 0.16).clamp(0.0, 1.0);
+
+            // Fine wispy detail (periods 16, 32, 64)
+            let f0 = tile_vnoise2(u, v, 16, 191);
+            let f1 = tile_vnoise2(u, v, 32, 277);
+            let f2 = tile_vnoise2(u, v, 64, 389);
+            fine[y * n + x] = (f0 * 0.52 + f1 * 0.32 + f2 * 0.16).clamp(0.0, 1.0);
+        }
+    }
+
+    let mut rgba = vec![0_u8; n * n * 4];
+    for y in 0..n {
+        let ym = (y + n - 1) % n;
+        let yp = (y + 1) % n;
+        for x in 0..n {
+            let xm = (x + n - 1) % n;
+            let xp = (x + 1) % n;
+            let idx = y * n + x;
+            let gx = (fbm[y * n + xp] - fbm[y * n + xm]) * 6.5;
+            let gy = (fbm[yp * n + x] - fbm[ym * n + x]) * 6.5;
+            let base = idx * 4;
+            rgba[base] = (fbm[idx].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba[base + 1] = ((gx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba[base + 2] = ((gy * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba[base + 3] = (fine[idx].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+    rgba
+}
+
 struct ParticleUniforms {
+    noise_tex: Option<glow::UniformLocation>,
     view_proj: Option<glow::UniformLocation>,
     camera_pos: Option<glow::UniformLocation>,
     sun_dir: Option<glow::UniformLocation>,
@@ -430,6 +472,7 @@ struct ParticleUniforms {
 pub struct ParticleGfx {
     program: glow::Program,
     uniforms: ParticleUniforms,
+    noise_tex: glow::Texture,
     vao: glow::VertexArray,
     quad_vbo: glow::Buffer,
     instance_vbo: glow::Buffer,
@@ -440,16 +483,56 @@ pub struct ParticleGfx {
 }
 
 impl ParticleGfx {
-    /// Compile the volumetric soft-particle shaders and create the instanced VAO/VBOs.
+    /// Compile the volumetric soft-particle shaders, bake the 256×256 tileable noise LUT,
+    /// and create the instanced VAO/VBOs.
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let program = compile_particle_program(gl, PARTICLE_VERT_SRC, PARTICLE_FRAG_SRC)?;
             let uniforms = ParticleUniforms {
+                noise_tex: gl.get_uniform_location(program, "u_noise_tex"),
                 view_proj: gl.get_uniform_location(program, "u_view_proj"),
                 camera_pos: gl.get_uniform_location(program, "u_camera_pos"),
                 sun_dir: gl.get_uniform_location(program, "u_sun_dir"),
                 time_s: gl.get_uniform_location(program, "u_time_s"),
             };
+
+            // Pre-bake 256x256 tileable RGBA8 noise texture (R=fbm3, G=dFbm/dx, B=dFbm/dy, A=fine)
+            let noise_pixels = build_tileable_noise_rgba8();
+            let noise_tex = gl.create_texture().map_err(|e| e.to_string())?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(noise_tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                NOISE_TEX_SIZE as i32,
+                NOISE_TEX_SIZE as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&noise_pixels)),
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR_MIPMAP_LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::REPEAT as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::REPEAT as i32,
+            );
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            gl.bind_texture(glow::TEXTURE_2D, None);
 
             let vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let quad_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
@@ -510,6 +593,7 @@ impl ParticleGfx {
             Ok(Self {
                 program,
                 uniforms,
+                noise_tex,
                 vao,
                 quad_vbo,
                 instance_vbo,
@@ -579,6 +663,11 @@ impl ParticleGfx {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
 
             gl.use_program(Some(self.program));
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.noise_tex));
+            if let Some(loc) = &self.uniforms.noise_tex {
+                gl.uniform_1_i32(Some(loc), 2);
+            }
             if let Some(loc) = &self.uniforms.view_proj {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, &vp);
             }
@@ -595,18 +684,22 @@ impl ParticleGfx {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
             let byte_len = bytes.len();
-            if byte_len <= self.instance_vbo_cap.get() {
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+            // Buffer orphaning before upload so Mesa Iris never stalls waiting for previous frame
+            let alloc_bytes = if byte_len <= self.instance_vbo_cap.get() {
+                self.instance_vbo_cap.get()
             } else {
-                // Grow with a little headroom to avoid frequent reallocations while plumes expand
-                let alloc_bytes = byte_len.next_power_of_two().max(byte_len);
-                gl.buffer_data_size(glow::ARRAY_BUFFER, alloc_bytes as i32, glow::STREAM_DRAW);
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
-                self.instance_vbo_cap.set(alloc_bytes);
-            }
+                let next = byte_len.next_power_of_two().max(byte_len);
+                self.instance_vbo_cap.set(next);
+                next
+            };
+            gl.buffer_data_size(glow::ARRAY_BUFFER, alloc_bytes as i32, glow::STREAM_DRAW);
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
 
             gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6, count);
 
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_vertex_array(None);
             gl.use_program(None);
@@ -617,6 +710,7 @@ impl ParticleGfx {
     /// Release GPU resources owned by `ParticleGfx`.
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
+            gl.delete_texture(self.noise_tex);
             gl.delete_program(self.program);
             gl.delete_vertex_array(self.vao);
             gl.delete_buffer(self.quad_vbo);

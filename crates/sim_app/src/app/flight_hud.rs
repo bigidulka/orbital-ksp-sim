@@ -1,0 +1,757 @@
+use super::{
+    short_ap_phase, AppScene, OrbitalSimApp, BEZEL_DARK, BEZEL_LIGHT, KSP_AMBER, KSP_CYAN,
+    KSP_GREEN, KSP_ORANGE, KSP_ORANGE_BRIGHT, PANEL_BG, TARGET_ORBIT_PRESETS_KM, TEXT_BRIGHT,
+    TEXT_MUTED, TILE_BG, TILE_BG_HOVER, WARP_CHEVRONS,
+};
+use crate::ascent_hud::{compute_ascent_guidance, draw_ascent_helper_2d_with_guidance};
+use crate::ksp_ui::{draw_ksp_altimeter, draw_ksp_staging_column, StagingAction};
+use crate::navball::draw_navball_with_guidance;
+use eframe::egui;
+use egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Vec2};
+use glam::DVec3;
+use sim_audio::SoundEvent;
+use sim_core::{FlightEventKind, RuntimePart, SasMode, StageDeltaV, WarpMode};
+use std::cell::RefCell;
+
+thread_local! {
+    /// Reusable per-frame scratch buffer for flight staging display (OPT-4: zero BTreeSet / Vec realloc!).
+    static FLIGHT_STAGE_SCRATCH: RefCell<(Vec<u32>, Vec<StageDeltaV>)> =
+        RefCell::new((Vec::with_capacity(8), Vec::with_capacity(8)));
+}
+
+/// Populate `out_stages` in-place from active `parts` and cached `prop_stages` without heap allocation!
+fn fill_flight_stages_into(
+    parts: &[RuntimePart],
+    prop_stages: &[StageDeltaV],
+    indices_buf: &mut Vec<u32>,
+    out_stages: &mut Vec<StageDeltaV>,
+) {
+    indices_buf.clear();
+    for p in parts {
+        indices_buf.push(p.stage_index);
+    }
+    indices_buf.sort_unstable();
+    indices_buf.dedup();
+    out_stages.clear();
+    for &s in indices_buf.iter() {
+        if let Some(st) = prop_stages.iter().find(|st| st.stage_index == s) {
+            out_stages.push(st.clone());
+        } else {
+            out_stages.push(StageDeltaV {
+                stage_index: s,
+                wet_mass_kg: 0.0,
+                dry_mass_kg: 0.0,
+                propellant_kg: 0.0,
+                thrust_sl_n: 0.0,
+                thrust_vac_n: 0.0,
+                isp_sl_s: 0.0,
+                isp_vac_s: 0.0,
+                twr_sl: 0.0,
+                twr_vac: 0.0,
+                dv_sl_m_s: 0.0,
+                dv_vac_m_s: 0.0,
+                burn_time_s: 0.0,
+            });
+        }
+    }
+}
+
+impl OrbitalSimApp {
+    /// Clean KSP 1 Flight & Map HUD (85%+ open sky & planet!).
+    pub(super) fn draw_flight_hud(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: Rect,
+        map_vp: glam::Mat4,
+    ) {
+        if !self.ascent_helper_user_toggled {
+            self.show_ascent_helper = viewport_rect.width() >= 1180.0;
+        }
+        if self.cached_flight_dv.is_none() {
+            self.refresh_flight_dv_cache();
+        }
+        let focus_id = self.effective_map_focus_id();
+        let mut focus_change: Option<Option<String>> = None;
+        let mut cycle_focus_dir: Option<bool> = None;
+
+        let cached_stages: &[StageDeltaV] = self
+            .cached_flight_dv
+            .as_ref()
+            .map(|dv| dv.stages.as_slice())
+            .unwrap_or(&[]);
+        let ordered_bodies: &[String] = &self.ordered_solar_bodies;
+        let Some(world) = &mut self.world else {
+            return;
+        };
+        world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+        let telem = world.telemetry();
+        // P0-4: Compute AscentGuidance ONCE per frame and reuse it for both Navball & 2D Ascent Helper!
+        let guidance = compute_ascent_guidance(world, self.target_orbit_alt_m);
+        let atmo_max = world
+            .body()
+            .atmosphere
+            .as_ref()
+            .map(|a| a.max_altitude_m)
+            .unwrap_or(0.0);
+
+        let mut staged_now = false;
+        let mut ui_clicked = false;
+        let mut revert_to_pad = false;
+        let mut go_to_vab = false;
+        let mut toggle_map = false;
+
+        // 1. Top-Center: Mechanical Altimeter + Atmosphere Strip + V/S Analog Dial
+        egui::Area::new(egui::Id::new("ksp_flight_altimeter"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 42.0))
+            .show(ctx, |ui| {
+                draw_ksp_altimeter(ui, &telem, atmo_max);
+            });
+
+        // 2. Top-Left: Compact MET + Clickable Warp Chevrons + Pause Pill
+        let can_rails = world.can_on_rails_warp();
+        let cur_warp_idx = world.warp_index;
+        let warp_mode = world.effective_warp_mode();
+        let met_s = telem.mission_time_s.max(0.0) as u64;
+        let hrs = met_s / 3600;
+        let mins = (met_s % 3600) / 60;
+        let secs = met_s % 60;
+
+        egui::Area::new(egui::Id::new("ksp_flight_met_warp"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 42.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                            ui.label(
+                                egui::RichText::new(format!("T+{hrs:02}:{mins:02}:{secs:02}"))
+                                    .monospace()
+                                    .strong()
+                                    .size(11.5)
+                                    .color(KSP_GREEN),
+                            );
+                            ui.separator();
+
+                            let pause_lbl = if self.flight_paused { "▶" } else { "⏸" };
+                            if ui
+                                .selectable_label(self.flight_paused, pause_lbl)
+                                .on_hover_text("Pause / Resume [P]")
+                                .clicked()
+                            {
+                                self.flight_paused = !self.flight_paused;
+                                ui_clicked = true;
+                            }
+
+                            for &(idx, lbl) in &WARP_CHEVRONS {
+                                let allowed = idx <= 2 || can_rails;
+                                let active = cur_warp_idx == idx;
+                                let active_col = if active {
+                                    if warp_mode == WarpMode::OnRails {
+                                        KSP_CYAN
+                                    } else {
+                                        KSP_GREEN
+                                    }
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(lbl)
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(if allowed { active_col } else { BEZEL_DARK }),
+                                )
+                                .fill(if active {
+                                    Color32::from_rgb(36, 48, 62)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .min_size(Vec2::new(22.0, 18.0));
+
+                                if ui.add_enabled(allowed, btn).clicked() {
+                                    world.warp_index = idx;
+                                    ui_clicked = true;
+                                }
+                            }
+                        });
+                    });
+            });
+
+        // 3. Left Edge: Slim Orange-Tabbed KSP 1 Staging Column (zero-alloc scratch + cached `flight_dv`!)
+        let next_stage = world.vessel.next_stage.unwrap_or(0);
+
+        let mut flight_stage_action: Option<StagingAction> = None;
+        FLIGHT_STAGE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (ref mut idx_buf, ref mut rem_stages) = *scratch;
+            fill_flight_stages_into(&world.vessel.parts, cached_stages, idx_buf, rem_stages);
+            egui::Area::new(egui::Id::new("ksp_flight_staging"))
+                .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 82.0))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("flight_stage_scroll")
+                        .max_height((viewport_rect.height() - 160.0).max(160.0))
+                        .show(ui, |ui| {
+                            flight_stage_action = draw_ksp_staging_column(
+                                ui,
+                                rem_stages,
+                                next_stage,
+                                telem.active_stage_fuel_frac,
+                                false,
+                            );
+                        });
+                });
+        });
+        if matches!(flight_stage_action, Some(StagingAction::TriggerStage)) {
+            let prev_next = world.vessel.next_stage;
+            world.trigger_stage();
+            if world.vessel.next_stage != prev_next {
+                staged_now = true;
+            }
+        }
+
+        // 4. Top-Right Slim Vertical KSP 1 App Toolbar
+        let toolbar_w = 42.0;
+        egui::Area::new(egui::Id::new("ksp_flight_app_toolbar"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-8.0, 42.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                            if draw_toolbar_icon(
+                                ui,
+                                "2D",
+                                self.show_ascent_helper,
+                                KSP_CYAN,
+                                "2D Orbit Helper [H]",
+                            )
+                            .clicked()
+                            {
+                                self.show_ascent_helper = !self.show_ascent_helper;
+                                self.ascent_helper_user_toggled = true;
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "TEL",
+                                self.show_telemetry_card,
+                                KSP_AMBER,
+                                "Telemetry Readout [I]",
+                            )
+                            .clicked()
+                            {
+                                self.show_telemetry_card = !self.show_telemetry_card;
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "MAP",
+                                self.scene == AppScene::Map,
+                                KSP_GREEN,
+                                "3D Orbital Map [M]",
+                            )
+                            .clicked()
+                            {
+                                toggle_map = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "MNV",
+                                self.show_maneuver_planner || world.maneuver_node.is_some(),
+                                Color32::from_rgb(122, 162, 255),
+                                "Maneuver Node & Transfer Planner",
+                            )
+                            .clicked()
+                            {
+                                self.show_maneuver_planner = !self.show_maneuver_planner;
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "RCS",
+                                telem.rcs_enabled,
+                                KSP_CYAN,
+                                "Toggle 6DOF RCS Thrusters [U] (H/N/I/J/K/L translation)",
+                            )
+                            .clicked()
+                            {
+                                world.toggle_rcs();
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "SOL",
+                                world.solar_deployed,
+                                KSP_AMBER,
+                                "Deploy / Retract Solar Arrays (charges EC in sunlight)",
+                            )
+                            .clicked()
+                            {
+                                world.toggle_solar_panels();
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "DCK",
+                                self.show_fleet_docking || telem.tracked_vessel_count > 1,
+                                KSP_GREEN,
+                                "Fleet, Rendezvous & Docking Control",
+                            )
+                            .clicked()
+                            {
+                                self.show_fleet_docking = !self.show_fleet_docking;
+                                ui_clicked = true;
+                            }
+                            if telem.has_landing_legs {
+                                if draw_toolbar_icon(
+                                    ui,
+                                    "LEG",
+                                    telem.landing_legs_deployed,
+                                    KSP_AMBER,
+                                    if telem.landing_legs_deployed {
+                                        "Landing Legs DEPLOYED — click or [L] to retract"
+                                    } else {
+                                        "Landing Legs RETRACTED — click or [L] to deploy"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    world.toggle_landing_legs();
+                                    ui_clicked = true;
+                                }
+                            }
+                            ui.separator();
+                            if draw_toolbar_icon(
+                                ui,
+                                "F5",
+                                false,
+                                KSP_GREEN,
+                                "Quicksave Flight State [F5]",
+                            )
+                            .clicked()
+                            {
+                                if world.quicksave_to_path(&self.quicksave_path).is_ok() {
+                                    world.record_event(
+                                        FlightEventKind::Stage,
+                                        format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s),
+                                    );
+                                    ui_clicked = true;
+                                }
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "PAD",
+                                false,
+                                KSP_ORANGE_BRIGHT,
+                                "Revert to Launchpad",
+                            )
+                            .clicked()
+                            {
+                                revert_to_pad = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "VAB",
+                                false,
+                                TEXT_BRIGHT,
+                                "Return to VAB [Esc]",
+                            )
+                            .clicked()
+                            {
+                                go_to_vab = true;
+                            }
+                        });
+                    });
+            });
+
+        // 5. Optional 2D Orbit / Ascent Helper (reuses already-computed `&guidance`!)
+        let mut right_drawer_bottom = 42.0_f32;
+        if self.show_ascent_helper {
+            let helper_resp = egui::Area::new(egui::Id::new("ksp_flight_ascent_helper"))
+                .anchor(Align2::RIGHT_TOP, Vec2::new(-(toolbar_w + 16.0), 42.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(12, 16, 24, 224))
+                        .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(276.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Target:").small().color(TEXT_MUTED));
+                                for km in TARGET_ORBIT_PRESETS_KM {
+                                    let alt_m = km * 1000.0;
+                                    let selected = (self.target_orbit_alt_m - alt_m).abs() < 500.0;
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            egui::RichText::new(format!("{km:.0}k"))
+                                                .monospace()
+                                                .size(10.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.target_orbit_alt_m = alt_m;
+                                        world.autopilot.target_orbit_alt_m = alt_m;
+                                        ui_clicked = true;
+                                    }
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            self.show_ascent_helper = false;
+                                            self.ascent_helper_user_toggled = true;
+                                            ui_clicked = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
+                            draw_ascent_helper_2d_with_guidance(
+                                ui,
+                                world,
+                                &guidance,
+                                self.target_orbit_alt_m,
+                                272.0,
+                            );
+                        });
+                });
+            right_drawer_bottom = helper_resp.response.rect.bottom() + 8.0;
+        }
+
+        // 6. Telemetry / Maneuver / Fleet-Docking drawers & 11-body Map Focus HUD
+        if self.show_telemetry_card {
+            super::flight_drawers::draw_telemetry_card(
+                ctx,
+                &telem,
+                toolbar_w,
+                right_drawer_bottom,
+                &mut self.show_telemetry_card,
+                &mut ui_clicked,
+            );
+        }
+
+        if self.show_maneuver_planner || (self.scene == AppScene::Map && world.maneuver_node.is_some()) {
+            super::flight_drawers::draw_maneuver_planner_drawer(
+                ctx,
+                world,
+                &telem,
+                toolbar_w,
+                right_drawer_bottom,
+                &mut self.show_maneuver_planner,
+                &mut ui_clicked,
+            );
+        }
+
+        if self.show_fleet_docking {
+            super::flight_drawers::draw_fleet_docking_drawer(
+                ctx,
+                world,
+                &telem,
+                &mut self.show_fleet_docking,
+                &mut ui_clicked,
+            );
+        }
+
+        if self.scene == AppScene::Map {
+            super::flight_drawers::draw_map_focus_hud(
+                ctx,
+                world,
+                &focus_id,
+                ordered_bodies,
+                &mut focus_change,
+                &mut cycle_focus_dir,
+                &mut ui_clicked,
+            );
+            super::viewport::with_cached_map_helio(world, |helio| {
+                super::flight_drawers::draw_map_overlay_badges(
+                    ctx,
+                    world,
+                    &telem,
+                    &focus_id,
+                    viewport_rect,
+                    map_vp,
+                    Some(helio),
+                );
+            });
+        }
+
+        // 7. Bottom-Center: Navball + Vertical Throttle + SAS Pills + Auto-Orbit [G]
+        let (nav_target_pitch, nav_target_heading) = if guidance.phase_label == "STABLE ORBIT ✓" {
+            (None, 90.0)
+        } else if guidance.phase_label == "REENTRY" {
+            let omega_vec = DVec3::new(0.0, world.body().angular_velocity_rad_s(), 0.0);
+            let v_srf = world.vessel.vel - omega_vec.cross(world.vessel.pos);
+            let speed = v_srf.length();
+            if speed > 5.0 {
+                let retro = -v_srf / speed;
+                let up = world.vessel.pos.normalize();
+                let east = DVec3::Y.cross(up).normalize_or(DVec3::NEG_Z);
+                let north = up.cross(east).normalize_or(DVec3::Y);
+                let pitch = retro.dot(up).clamp(-1.0, 1.0).asin().to_degrees();
+                let heading = retro
+                    .dot(east)
+                    .atan2(retro.dot(north))
+                    .to_degrees()
+                    .rem_euclid(360.0);
+                (Some(pitch), heading)
+            } else {
+                (None, 90.0)
+            }
+        } else {
+            (Some(guidance.recommended_pitch_deg), 90.0)
+        };
+
+        egui::Area::new(egui::Id::new("ksp_flight_navball"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -6.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PANEL_BG)
+                    .stroke(Stroke::new(1.2_f32, BEZEL_LIGHT))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_size(Vec2::new(352.0, 194.0));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+
+                            // Vertical throttle bar
+                            ui.vertical(|ui| {
+                                ui.set_width(34.0);
+                                ui.label(
+                                    egui::RichText::new("THR")
+                                        .monospace()
+                                        .size(9.0)
+                                        .color(TEXT_MUTED),
+                                );
+                                let mut thr = world.vessel.throttle as f32;
+                                ui.scope(|ui| {
+                                    ui.style_mut().spacing.slider_width = 110.0;
+                                    ui.add(
+                                        egui::Slider::new(&mut thr, 0.0..=1.0)
+                                            .vertical()
+                                            .show_value(false),
+                                    );
+                                });
+                                world.vessel.throttle = thr as f64;
+                                ui.label(
+                                    egui::RichText::new(format!("{:3.0}%", thr * 100.0))
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(KSP_ORANGE_BRIGHT),
+                                );
+                            });
+
+                            // Center Navball + speed header
+                            ui.vertical(|ui| {
+                                ui.set_width(176.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                let in_orbit_ref = telem.altitude_m > 36_000.0;
+                                let (spd_lbl, spd_val) = if in_orbit_ref {
+                                    ("ORBIT", telem.orbital_speed_m_s)
+                                } else {
+                                    ("SURF", telem.surface_speed_m_s)
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{spd_lbl} {spd_val:6.1} m/s"))
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5)
+                                        .color(KSP_GREEN),
+                                );
+                                if let (Some(rem_dv), Some(t_node)) = (
+                                    telem.maneuver_remaining_dv_m_s,
+                                    telem.maneuver_time_to_node_s,
+                                ) {
+                                    let bt = telem.maneuver_burn_time_s.unwrap_or(0.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "MNVR {rem_dv:5.0}m/s · T{:+.0}s ({bt:.0}s)",
+                                            -t_node
+                                        ))
+                                        .monospace()
+                                        .size(9.2)
+                                        .color(Color32::from_rgb(130, 174, 255)),
+                                    );
+                                }
+                                draw_navball_with_guidance(
+                                    ui,
+                                    &telem,
+                                    nav_target_pitch,
+                                    nav_target_heading,
+                                );
+                            });
+
+                            // SAS pills + Auto-Orbit [G]
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                ui.label(
+                                    egui::RichText::new("SAS")
+                                        .monospace()
+                                        .strong()
+                                        .size(9.5)
+                                        .color(KSP_CYAN),
+                                );
+                                let nose = (world.vessel.rot * DVec3::Y).normalize();
+                                let modes = [
+                                    [(SasMode::Off, "OFF"), (SasMode::Hold, "HOLD")],
+                                    [(SasMode::Prograde, "PRO"), (SasMode::Retrograde, "RETRO")],
+                                    [
+                                        (SasMode::RadialOut, "RAD"),
+                                        if world.maneuver_node.is_some() {
+                                            (SasMode::Maneuver, "NODE")
+                                        } else {
+                                            (SasMode::Normal, "NRM")
+                                        },
+                                    ],
+                                ];
+                                for row in modes {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                                        for (mode, lbl) in row {
+                                            let active = world.sas.mode == mode;
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(lbl)
+                                                    .monospace()
+                                                    .size(9.5)
+                                                    .color(if active {
+                                                        Color32::from_rgb(14, 20, 26)
+                                                    } else {
+                                                        TEXT_BRIGHT
+                                                    }),
+                                            )
+                                            .fill(if active { KSP_CYAN } else { TILE_BG })
+                                            .min_size(Vec2::new(44.0, 22.0));
+                                            if ui.add(btn).clicked() {
+                                                world.sas.set_mode(mode, nose);
+                                                ui_clicked = true;
+                                            }
+                                        }
+                                    });
+                                }
+
+                                ui.add_space(4.0);
+                                let ap_on = world.autopilot.enabled;
+                                let ap_txt = if ap_on {
+                                    format!("AP: {}", short_ap_phase(world.autopilot.phase))
+                                } else {
+                                    "Auto-Orbit [G]".into()
+                                };
+                                let ap_btn = egui::Button::new(
+                                    egui::RichText::new(ap_txt)
+                                        .monospace()
+                                        .strong()
+                                        .size(10.0)
+                                        .color(if ap_on {
+                                            Color32::from_rgb(14, 24, 16)
+                                        } else {
+                                            TEXT_BRIGHT
+                                        }),
+                                )
+                                .fill(if ap_on { KSP_GREEN } else { TILE_BG })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if ap_on { KSP_GREEN } else { KSP_ORANGE },
+                                ))
+                                .min_size(Vec2::new(91.0, 26.0));
+                                if ui.add(ap_btn).clicked() {
+                                    world.autopilot.enabled = !world.autopilot.enabled;
+                                    world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+                                    if world.autopilot.enabled && world.vessel.landed {
+                                        world.autopilot.reset();
+                                    }
+                                    ui_clicked = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        // 8-10. Aero stress banner, zero-clone Flight Event Feed & Mission Summary Modal
+        super::flight_modals::draw_flight_alerts_and_modals(
+            ctx,
+            world,
+            &telem,
+            &mut self.mission_summary_open,
+            &mut self.mission_summary_dismissed,
+            &mut revert_to_pad,
+            &mut go_to_vab,
+            &mut ui_clicked,
+        );
+
+        // Apply deferred actions outside mutable `world` borrow
+        if staged_now {
+            self.refresh_flight_dv_cache();
+        }
+        if let Some(dir) = cycle_focus_dir {
+            self.cycle_map_focus(dir);
+        } else if let Some(target_opt) = focus_change {
+            self.set_map_focus(target_opt);
+        }
+        if staged_now || ui_clicked {
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if toggle_map {
+            self.scene = match self.scene {
+                AppScene::Flight => AppScene::Map,
+                AppScene::Map => AppScene::Flight,
+                AppScene::Hangar => AppScene::Hangar,
+            };
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if revert_to_pad {
+            self.launch_current_vessel();
+        }
+        if go_to_vab {
+            self.scene = AppScene::Hangar;
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+    }
+}
+
+fn draw_toolbar_icon(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    active: bool,
+    accent: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter_at(rect);
+        let bg = if active {
+            Color32::from_rgb(38, 52, 68)
+        } else if resp.hovered() {
+            TILE_BG_HOVER
+        } else {
+            TILE_BG
+        };
+        p.rect_filled(rect, CornerRadius::same(4), bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(
+                if active { 1.5_f32 } else { 1.0_f32 },
+                if active { accent } else { BEZEL_DARK },
+            ),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(15.0),
+            if active { accent } else { TEXT_BRIGHT },
+        );
+    }
+    resp.on_hover_text(tooltip)
+}

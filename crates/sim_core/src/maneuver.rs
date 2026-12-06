@@ -987,8 +987,14 @@ mod tests {
             "Expected ~2,429,559 m for Selene SOI, got {soi_selene}"
         );
 
-        // Root body has infinite SOI.
-        assert!(body_soi_radius_m(terran, terran).is_infinite());
+        // Root body (`sol`) has infinite SOI; `terran` has finite Laplace SOI inside `sol`.
+        let sol = catalog.body("sol").expect("sol root body");
+        assert!(body_soi_radius_m(sol, sol).is_infinite());
+        let soi_terran = body_soi_radius_m(terran, sol);
+        assert!(
+            soi_terran > 80_000_000.0 && soi_terran < 90_000_000.0,
+            "Expected ~84,160 km for Terran SOI around Sol, got {soi_terran}"
+        );
     }
 
     #[test]

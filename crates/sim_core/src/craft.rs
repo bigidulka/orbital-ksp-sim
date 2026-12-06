@@ -279,6 +279,108 @@ impl Vessel {
         self.mass_dirty = true;
     }
 
+    /// Fast O(N) zero-allocation mass/CoM/inertia update used during propellant burning.
+    ///
+    /// Updates `total_mass_kg`, `dry_mass_kg`, `propellant_mass_kg`, `com_body`,
+    /// `inertia_diag_body`, and `inv_inertia_diag_body` in two linear passes without any heap
+    /// allocation and without rerunning the O(N²) aerodynamic stack-shielding pass.
+    pub fn recompute_mass_and_inertia_fast(&mut self, catalog: &GameCatalog) {
+        self.mass_dirty = false;
+        if self.parts.is_empty() {
+            self.mass_props = MassProperties::default();
+            return;
+        }
+
+        let mut total_mass = 0.0;
+        let mut dry_mass = 0.0;
+        let mut prop_mass = 0.0;
+        let mut weighted_com = DVec3::ZERO;
+
+        for p in &self.parts {
+            let Some(def) = catalog.part(&p.part_id) else {
+                continue;
+            };
+            let sym = p.symmetry_count.max(1) as f64;
+            let p_dry = def.dry_mass_kg * sym;
+            let mut p_prop = 0.0;
+            for (res_id, &vol) in &p.resources_m3 {
+                if let Some(res) = catalog.resource(res_id) {
+                    p_prop += vol.max(0.0) * res.density_kg_per_m3;
+                }
+            }
+            let p_total = p_dry + p_prop;
+            total_mass += p_total;
+            dry_mass += p_dry;
+            prop_mass += p_prop;
+
+            let centroid = if p.symmetry_count > 1 {
+                DVec3::new(0.0, p.vessel_pos.y, 0.0)
+            } else {
+                p.vessel_pos
+            };
+            weighted_com += centroid * p_total;
+        }
+
+        let total_mass = total_mass.max(10.0);
+        let com_body = weighted_com / total_mass;
+
+        let mut ixx = 0.0;
+        let mut iyy = 0.0;
+        let mut izz = 0.0;
+        for p in &self.parts {
+            let Some(def) = catalog.part(&p.part_id) else {
+                continue;
+            };
+            let sym_u8 = p.symmetry_count.max(1);
+            let sym = sym_u8 as f64;
+            let mut m = def.dry_mass_kg * sym;
+            for (res_id, &vol) in &p.resources_m3 {
+                if let Some(res) = catalog.resource(res_id) {
+                    m += vol.max(0.0) * res.density_kg_per_m3;
+                }
+            }
+            let r = def.dimensions.max_radius();
+            let h = def.dimensions.height;
+            let local_iyy = 0.5 * m * r * r;
+            let local_ixx = (1.0 / 12.0) * m * (3.0 * r * r + h * h);
+
+            let radial_r = if sym_u8 > 1 {
+                (p.vessel_pos.x * p.vessel_pos.x + p.vessel_pos.z * p.vessel_pos.z).sqrt()
+            } else {
+                0.0
+            };
+            let dy = p.vessel_pos.y - com_body.y;
+            let dx = if sym_u8 > 1 {
+                0.0
+            } else {
+                p.vessel_pos.x - com_body.x
+            };
+            let dz = if sym_u8 > 1 {
+                0.0
+            } else {
+                p.vessel_pos.z - com_body.z
+            };
+
+            ixx += local_ixx + m * (dy * dy + dz * dz + 0.5 * radial_r * radial_r);
+            izz += local_ixx + m * (dy * dy + dx * dx + 0.5 * radial_r * radial_r);
+            iyy += local_iyy + m * (dx * dx + dz * dz + radial_r * radial_r);
+        }
+
+        let inertia_diag = DVec3::new(ixx.max(25.0), iyy.max(12.0), izz.max(25.0));
+        let inv_inertia = DVec3::new(
+            1.0 / inertia_diag.x,
+            1.0 / inertia_diag.y,
+            1.0 / inertia_diag.z,
+        );
+
+        self.mass_props.total_mass_kg = total_mass;
+        self.mass_props.dry_mass_kg = dry_mass;
+        self.mass_props.propellant_mass_kg = prop_mass;
+        self.mass_props.com_body = com_body;
+        self.mass_props.inertia_diag_body = inertia_diag;
+        self.mass_props.inv_inertia_diag_body = inv_inertia;
+    }
+
     /// Recompute total mass, CoM, CoP, inertia tensor, stack-shielded drag/lift areas only when `mass_dirty` is set.
     pub fn recompute_mass_properties(&mut self, catalog: &GameCatalog) {
         if !self.mass_dirty {
@@ -1046,42 +1148,47 @@ impl Vessel {
         let cmd_throttle = self.throttle.clamp(0.0, 1.0);
         let com = self.mass_props.com_body;
 
-        // Collect indices of active engines first so we can draw fuel from connected tanks cleanly.
-        let mut engine_indices = Vec::new();
-        for (idx, p) in self.parts.iter().enumerate() {
-            if p.engine_active {
-                engine_indices.push(idx);
-            }
-        }
-
         let mut total_thrust_body = DVec3::ZERO;
         let mut total_torque_body = DVec3::ZERO;
         let mut total_thrust_mag = 0.0;
         let mut total_mdot = 0.0;
         let mut burned_any = false;
 
-        for idx in engine_indices {
-            let (part_id, sym_u8, stage_idx, eng_pos, prev_thr) = {
+        let n_parts = self.parts.len();
+        for idx in 0..n_parts {
+            if !self.parts[idx].engine_active {
+                continue;
+            }
+            let (sym_u8, stage_idx, eng_pos, prev_thr, engine_cfg) = {
                 let p = &self.parts[idx];
+                let Some(def) = catalog.part(&p.part_id) else {
+                    continue;
+                };
+                let Some((thrust_vac, thrust_sl, isp_vac, _isp_sl, gimbal_deg, min_thr, mixture)) =
+                    extract_engine_spec(def)
+                else {
+                    continue;
+                };
                 (
-                    p.part_id.clone(),
                     p.symmetry_count.max(1),
                     p.stage_index,
                     p.vessel_pos,
                     p.current_throttle,
+                    (
+                        thrust_vac,
+                        thrust_sl,
+                        isp_vac,
+                        gimbal_deg,
+                        min_thr,
+                        is_solid_rocket_booster(def, min_thr),
+                        def.dimensions.height,
+                        mixture,
+                    ),
                 )
             };
+            let (thrust_vac, thrust_sl, isp_vac, gimbal_deg, min_thr, is_srb, part_height, mixture) =
+                engine_cfg;
             let sym = sym_u8 as f64;
-            let Some(def) = catalog.part(&part_id) else {
-                continue;
-            };
-            let Some((thrust_vac, thrust_sl, isp_vac, _isp_sl, gimbal_deg, min_thr, mixture)) =
-                extract_engine_spec(def)
-            else {
-                continue;
-            };
-
-            let is_srb = is_solid_rocket_booster(def, min_thr);
 
             // Compute target throttle & turbopump/grain spool-up/down rate:
             // - Liquid engines spool smoothly at ~2.8/s (0 -> 100% in ~0.36 s).
@@ -1152,7 +1259,7 @@ impl Vessel {
             //   their lateral X/Z lever offsets cancel identically to zero, keeping only the axial Y lever!
             // - Unbalanced / off-center single engines (`sym_u8 == 1`) preserve full (x, y, z) offset
             //   relative to CoM, physically generating pitch/yaw torque that gimbal/SAS must fight!
-            let nozzle_y = eng_pos.y - 0.5 * def.dimensions.height;
+            let nozzle_y = eng_pos.y - 0.5 * part_height;
             let lever = if sym_u8 >= 2 {
                 DVec3::new(0.0, nozzle_y - com.y, 0.0)
             } else {
@@ -1163,8 +1270,7 @@ impl Vessel {
 
         if burned_any {
             let m0 = self.mass_props.total_mass_kg;
-            self.mark_mass_dirty();
-            self.recompute_mass_properties(catalog);
+            self.recompute_mass_and_inertia_fast(catalog);
             let m1 = self.mass_props.total_mass_kg;
             if total_mdot > 1e-9 && m1 > 0.0 && m0 > m1 {
                 let eff_isp = total_thrust_mag / (total_mdot * G0);

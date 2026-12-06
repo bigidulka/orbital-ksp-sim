@@ -1,0 +1,550 @@
+use super::snapping::compute_snap_offset;
+use super::{
+    collect_subtree_preorder, sanitize_symmetry, DetachedSubtree, HangarState, SnapTarget,
+};
+use sim_data::{AttachMode, AttachNodeKind, GameCatalog, PartInstance};
+use std::collections::{HashMap, HashSet};
+
+impl HangarState {
+    // -------------------------------------------------------------------------
+    // Part attachment, deletion, duplication & in-place swapping
+    // -------------------------------------------------------------------------
+
+    /// Attach a catalog part onto the currently selected part (or bottom/top of stack).
+    pub fn attach_part(&mut self, part_id: &str, catalog: &GameCatalog) {
+        let Some(new_def) = catalog.part(part_id) else {
+            return;
+        };
+        let parent_uid = self
+            .selected_uid
+            .filter(|uid| self.blueprint.parts.iter().any(|p| p.uid == *uid))
+            .or_else(|| self.blueprint.parts.last().map(|p| p.uid));
+        let Some(parent_uid) = parent_uid else {
+            return;
+        };
+        let Some(parent_inst) = self
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == parent_uid)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(parent_def) = catalog.part(&parent_inst.part_id) else {
+            return;
+        };
+
+        // Pick natural attach mode: radial-only parts prefer radial, nosecones/parachutes prefer
+        // top, otherwise honor user toggle.
+        let mode = if new_def.node(AttachNodeKind::Radial).is_some()
+            && new_def.node(AttachNodeKind::Top).is_none()
+            && new_def.node(AttachNodeKind::Bottom).is_none()
+        {
+            AttachMode::Radial
+        } else if new_def.node(AttachNodeKind::Top).is_none()
+            && new_def.node(AttachNodeKind::Bottom).is_some()
+        {
+            AttachMode::Top
+        } else {
+            self.attach_mode
+        };
+
+        let offset = compute_snap_offset(parent_def, new_def, mode);
+        let sym = if mode == AttachMode::Radial {
+            sanitize_symmetry(self.symmetry_count)
+        } else {
+            1
+        };
+
+        // Assign smart default stage index (decouplers bump stage below them!)
+        let stage_index = if new_def.is_decoupler() {
+            parent_inst.stage_index.max(1)
+        } else if new_def.is_parachute() {
+            0
+        } else if parent_def.is_decoupler() {
+            parent_inst.stage_index + 1
+        } else {
+            parent_inst.stage_index
+        };
+
+        self.push_undo();
+        let uid = self.blueprint.next_uid();
+        self.blueprint.parts.push(PartInstance {
+            uid,
+            part_id: part_id.to_string(),
+            parent_uid: Some(parent_uid),
+            attach_mode: mode,
+            local_offset: offset,
+            symmetry_count: sym,
+            stage_index,
+            fuel_fill_ratio: 1.0,
+        });
+        if mode != AttachMode::Radial {
+            self.selected_uid = Some(uid);
+        }
+        self.status_message = format!("Attached {} ({:?}, {}x)", new_def.name, mode, sym);
+    }
+
+    /// Commit a part placement at an exact 3D `SnapTarget`: pushes undo snapshot, creates the
+    /// `PartInstance` with exact parent/offset/mode/symmetry, selects it, and assigns a sensible
+    /// default stage index.
+    pub fn attach_at_snap(&mut self, part_id: &str, snap: &SnapTarget, catalog: &GameCatalog) {
+        let Some(new_def) = catalog.part(part_id) else {
+            return;
+        };
+        let Some(parent_inst) = self
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == snap.parent_uid)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(parent_def) = catalog.part(&parent_inst.part_id) else {
+            return;
+        };
+
+        let sym = if snap.attach_mode == AttachMode::Radial {
+            sanitize_symmetry(snap.symmetry_count)
+        } else {
+            1
+        };
+
+        // Smart default stage index matching KSP staging conventions
+        let stage_index = if new_def.is_parachute() {
+            0
+        } else if new_def.is_decoupler() {
+            parent_inst.stage_index.max(1)
+        } else if parent_def.is_decoupler() {
+            parent_inst.stage_index + 1
+        } else {
+            parent_inst.stage_index
+        };
+
+        self.push_undo();
+        let uid = self.blueprint.next_uid();
+        self.blueprint.parts.push(PartInstance {
+            uid,
+            part_id: part_id.to_string(),
+            parent_uid: Some(snap.parent_uid),
+            attach_mode: snap.attach_mode,
+            local_offset: snap.local_offset,
+            symmetry_count: sym,
+            stage_index,
+            fuel_fill_ratio: 1.0,
+        });
+        self.selected_uid = Some(uid);
+        self.status_message = format!(
+            "Snapped {} ({:?}, {}x) to #{}",
+            new_def.name, snap.attach_mode, sym, snap.parent_uid
+        );
+    }
+
+    /// Clone the selected part (and its attached subtree) onto the bottom or radial of its parent
+    /// (or below the selected part itself for stack parts). Never clones the root part.
+    pub fn duplicate_selected(&mut self, catalog: &GameCatalog) {
+        let Some(target_uid) = self.selected_uid else {
+            self.status_message = "Select a part to duplicate.".into();
+            return;
+        };
+        let Some(target_inst) = self
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == target_uid)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(parent_uid) = target_inst.parent_uid else {
+            self.status_message = "Cannot duplicate root command pod.".into();
+            return;
+        };
+        let Some(target_def) = catalog.part(&target_inst.part_id) else {
+            return;
+        };
+
+        // Collect subtree in topological (parent-before-child) order
+        let subtree_uids = collect_subtree_preorder(&self.blueprint, target_uid);
+        let by_uid: HashMap<u64, PartInstance> = self
+            .blueprint
+            .parts
+            .iter()
+            .map(|p| (p.uid, p.clone()))
+            .collect();
+
+        // Decide where the cloned root attaches:
+        // - Radial part: attach to the same parent radially, nudged slightly downward to avoid z-fighting
+        // - Stack Bottom/Top part: if target has no bottom children, attach directly below target;
+        //   otherwise attach radially onto its parent so we don't overlap existing children.
+        let has_children = self
+            .blueprint
+            .parts
+            .iter()
+            .any(|p| p.parent_uid == Some(target_uid));
+
+        let (clone_parent_uid, clone_mode, clone_offset) =
+            if target_inst.attach_mode == AttachMode::Radial {
+                let mut off = target_inst.local_offset;
+                off[1] -= (target_def.dimensions.height * 0.25).clamp(0.25, 1.0);
+                (parent_uid, AttachMode::Radial, off)
+            } else if !has_children
+                && target_def.node(AttachNodeKind::Bottom).is_some()
+                && target_def.node(AttachNodeKind::Top).is_some()
+            {
+                let off = compute_snap_offset(target_def, target_def, AttachMode::Bottom);
+                (target_uid, AttachMode::Bottom, off)
+            } else if let Some(parent_inst) = by_uid.get(&parent_uid) {
+                if let Some(parent_def) = catalog.part(&parent_inst.part_id) {
+                    let off = compute_snap_offset(parent_def, target_def, AttachMode::Radial);
+                    (parent_uid, AttachMode::Radial, off)
+                } else {
+                    (parent_uid, target_inst.attach_mode, target_inst.local_offset)
+                }
+            } else {
+                (parent_uid, target_inst.attach_mode, target_inst.local_offset)
+            };
+
+        self.push_undo();
+        let mut next_uid = self.blueprint.next_uid();
+        let mut uid_map: HashMap<u64, u64> = HashMap::new();
+        let mut new_parts = Vec::with_capacity(subtree_uids.len());
+
+        for old_uid in &subtree_uids {
+            let new_uid = next_uid;
+            next_uid += 1;
+            uid_map.insert(*old_uid, new_uid);
+        }
+
+        for &old_uid in &subtree_uids {
+            let orig = &by_uid[&old_uid];
+            let new_uid = uid_map[&old_uid];
+            if old_uid == target_uid {
+                let sym = if clone_mode == AttachMode::Radial {
+                    sanitize_symmetry(orig.symmetry_count.max(self.symmetry_count))
+                } else {
+                    1
+                };
+                new_parts.push(PartInstance {
+                    uid: new_uid,
+                    part_id: orig.part_id.clone(),
+                    parent_uid: Some(clone_parent_uid),
+                    attach_mode: clone_mode,
+                    local_offset: clone_offset,
+                    symmetry_count: sym,
+                    stage_index: orig.stage_index,
+                    fuel_fill_ratio: orig.fuel_fill_ratio,
+                });
+            } else {
+                let mapped_parent = orig
+                    .parent_uid
+                    .and_then(|pid| uid_map.get(&pid).copied())
+                    .or(orig.parent_uid);
+                new_parts.push(PartInstance {
+                    uid: new_uid,
+                    part_id: orig.part_id.clone(),
+                    parent_uid: mapped_parent,
+                    attach_mode: orig.attach_mode,
+                    local_offset: orig.local_offset,
+                    symmetry_count: orig.symmetry_count,
+                    stage_index: orig.stage_index,
+                    fuel_fill_ratio: orig.fuel_fill_ratio,
+                });
+            }
+        }
+
+        let new_root_uid = uid_map[&target_uid];
+        let count = new_parts.len();
+        self.blueprint.parts.extend(new_parts);
+        self.selected_uid = Some(new_root_uid);
+        self.status_message = format!("Duplicated {} ({} part(s)).", target_def.name, count);
+    }
+
+    /// Delete the selected part and any children attached beneath it (never deletes root part).
+    pub fn delete_selected_part(&mut self) {
+        let Some(target) = self.selected_uid else {
+            return;
+        };
+        let is_root = self
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.uid == target)
+            .map(|p| p.parent_uid.is_none())
+            .unwrap_or(true);
+        if is_root {
+            self.status_message = "Cannot delete root command pod.".into();
+            return;
+        }
+
+        let to_remove: HashSet<u64> = collect_subtree_preorder(&self.blueprint, target)
+            .into_iter()
+            .collect();
+        let removed_count = to_remove.len();
+        self.push_undo();
+        self.blueprint.parts.retain(|p| !to_remove.contains(&p.uid));
+        self.selected_uid = self.blueprint.parts.last().map(|p| p.uid);
+        self.status_message = format!("Removed {removed_count} part(s).");
+    }
+
+    /// Alias for `delete_selected_part` for API ergonomics.
+    pub fn delete_selected(&mut self) {
+        self.delete_selected_part();
+    }
+
+    /// Replace the selected part's catalog type in-place without destroying the subtree attached
+    /// to it! Automatically re-snaps the part relative to its parent and shifts direct Top/Bottom
+    /// and Radial children to match the new part's dimensions.
+    pub fn swap_part_type(&mut self, new_part_id: &str, catalog: &GameCatalog) {
+        let Some(target_uid) = self.selected_uid else {
+            self.status_message = "Select a part to swap.".into();
+            return;
+        };
+        let Some(new_def) = catalog.part(new_part_id) else {
+            self.status_message = format!("Unknown part '{new_part_id}'.");
+            return;
+        };
+        let Some(target_idx) = self.blueprint.parts.iter().position(|p| p.uid == target_uid) else {
+            return;
+        };
+        if self.blueprint.parts[target_idx].part_id == new_part_id {
+            return;
+        }
+        let target_clone = self.blueprint.parts[target_idx].clone();
+        let old_def = catalog.part(&target_clone.part_id);
+
+        // Compute updated offset relative to parent (if non-root)
+        let new_offset = if let Some(pid) = target_clone.parent_uid {
+            if let Some(parent_inst) = self.blueprint.parts.iter().find(|p| p.uid == pid) {
+                if let Some(parent_def) = catalog.part(&parent_inst.part_id) {
+                    match target_clone.attach_mode {
+                        AttachMode::Top | AttachMode::Bottom => {
+                            compute_snap_offset(parent_def, new_def, target_clone.attach_mode)
+                        }
+                        AttachMode::Radial => {
+                            let mut off =
+                                compute_snap_offset(parent_def, new_def, AttachMode::Radial);
+                            off[1] = target_clone.local_offset[1];
+                            off
+                        }
+                        AttachMode::Root => target_clone.local_offset,
+                    }
+                } else {
+                    target_clone.local_offset
+                }
+            } else {
+                target_clone.local_offset
+            }
+        } else {
+            target_clone.local_offset
+        };
+
+        // Precompute new offsets for direct children so the stack remains flush with zero gaps
+        let mut child_updates: Vec<(usize, [f64; 3])> = Vec::new();
+        for (idx, child) in self.blueprint.parts.iter().enumerate() {
+            if child.parent_uid != Some(target_uid) {
+                continue;
+            }
+            let Some(child_def) = catalog.part(&child.part_id) else {
+                continue;
+            };
+            match child.attach_mode {
+                AttachMode::Top | AttachMode::Bottom => {
+                    let off = compute_snap_offset(new_def, child_def, child.attach_mode);
+                    child_updates.push((idx, off));
+                }
+                AttachMode::Radial => {
+                    let mut off = compute_snap_offset(new_def, child_def, AttachMode::Radial);
+                    // Preserve proportional vertical slide on the swapped parent
+                    let y_ratio = old_def
+                        .map(|od| {
+                            if od.dimensions.height > 1e-6 {
+                                (child.local_offset[1] / od.dimensions.height).clamp(-0.5, 0.5)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    off[1] = y_ratio * new_def.dimensions.height;
+                    child_updates.push((idx, off));
+                }
+                AttachMode::Root => {}
+            }
+        }
+
+        self.push_undo();
+        self.blueprint.parts[target_idx].part_id = new_part_id.to_string();
+        self.blueprint.parts[target_idx].local_offset = new_offset;
+        for (idx, off) in child_updates {
+            self.blueprint.parts[idx].local_offset = off;
+        }
+        self.status_message = format!("Swapped part #{target_uid} to {}.", new_def.name);
+    }
+
+    // -------------------------------------------------------------------------
+    // Subtree Reparenting (Detached Subtree Grab / Place / Cancel / Discard)
+    // -------------------------------------------------------------------------
+
+    /// Detach a non-root part and all of its recursive descendants from the current blueprint so
+    /// the user can drag and re-attach the entire subassembly elsewhere in the 3D VAB.
+    ///
+    /// Does not push onto `undo_stack` yet — wait until `place_subtree_at_snap` or
+    /// `discard_subtree` commits, or restore seamlessly via `cancel_subtree_grab`.
+    pub fn grab_subtree(&mut self, uid: u64, catalog: &GameCatalog) -> Option<DetachedSubtree> {
+        let root_inst = self.blueprint.parts.iter().find(|p| p.uid == uid)?.clone();
+        if root_inst.parent_uid.is_none() {
+            self.status_message = "Cannot detach root command pod.".into();
+            return None;
+        }
+
+        let ordered_uids = collect_subtree_preorder(&self.blueprint, uid);
+        if ordered_uids.is_empty() {
+            return None;
+        }
+
+        let original_blueprint = self.blueprint.clone();
+        let by_uid: HashMap<u64, PartInstance> = self
+            .blueprint
+            .parts
+            .iter()
+            .map(|p| (p.uid, p.clone()))
+            .collect();
+
+        let mut parts = Vec::with_capacity(ordered_uids.len());
+        for (idx, sub_uid) in ordered_uids.iter().enumerate() {
+            if let Some(mut inst) = by_uid.get(sub_uid).cloned() {
+                if idx == 0 {
+                    inst.parent_uid = None;
+                }
+                parts.push(inst);
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+
+        let remove_set: HashSet<u64> = ordered_uids.into_iter().collect();
+        self.blueprint.parts.retain(|p| !remove_set.contains(&p.uid));
+        self.selected_uid = root_inst
+            .parent_uid
+            .filter(|pid| self.blueprint.parts.iter().any(|p| p.uid == *pid));
+        self.last_nudge_uid = None;
+
+        let part_label = catalog
+            .part(&root_inst.part_id)
+            .map(|d| d.name.as_str())
+            .unwrap_or(root_inst.part_id.as_str());
+        self.status_message = format!(
+            "Picked up {} ({} part(s)) — snap to re-attach, RMB/Esc to cancel.",
+            part_label,
+            parts.len()
+        );
+
+        Some(DetachedSubtree {
+            root_uid: uid,
+            root_part_id: root_inst.part_id,
+            parts,
+            original_blueprint,
+        })
+    }
+
+    /// Re-attach a previously detached `DetachedSubtree` onto a resolved 3D `SnapTarget`.
+    /// Pushes `subtree.original_blueprint` onto `undo_stack` so a single Ctrl+Z reverts the whole
+    /// subtree move cleanly.
+    pub fn place_subtree_at_snap(
+        &mut self,
+        subtree: &DetachedSubtree,
+        snap: &SnapTarget,
+        catalog: &GameCatalog,
+    ) -> bool {
+        if subtree.parts.is_empty() {
+            return false;
+        }
+        if snap.attach_mode == AttachMode::Root
+            || !snap.local_offset.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+
+        let existing_uids: HashSet<u64> = self.blueprint.parts.iter().map(|p| p.uid).collect();
+        if !existing_uids.contains(&snap.parent_uid) {
+            return false;
+        }
+        let has_uid_collision = subtree.parts.iter().any(|p| existing_uids.contains(&p.uid));
+
+        let mut next_uid = self
+            .blueprint
+            .next_uid()
+            .max(subtree.parts.iter().map(|p| p.uid).max().unwrap_or(0) + 1);
+
+        let mut uid_map: HashMap<u64, u64> = HashMap::new();
+        if has_uid_collision {
+            for p in &subtree.parts {
+                uid_map.insert(p.uid, next_uid);
+                next_uid += 1;
+            }
+        }
+
+        let sym = if snap.attach_mode == AttachMode::Radial {
+            sanitize_symmetry(snap.symmetry_count.max(1))
+        } else {
+            1
+        };
+
+        let mut placed_parts = subtree.parts.clone();
+        if has_uid_collision {
+            for p in &mut placed_parts {
+                p.uid = uid_map[&p.uid];
+                if let Some(pid) = p.parent_uid {
+                    if let Some(&mapped_pid) = uid_map.get(&pid) {
+                        p.parent_uid = Some(mapped_pid);
+                    }
+                }
+            }
+        }
+        let placed_root_uid = placed_parts[0].uid;
+        placed_parts[0].parent_uid = Some(snap.parent_uid);
+        placed_parts[0].attach_mode = snap.attach_mode;
+        placed_parts[0].local_offset = snap.local_offset;
+        placed_parts[0].symmetry_count = sym;
+
+        self.push_undo_snapshot(subtree.original_blueprint.clone());
+        self.blueprint.parts.extend(placed_parts);
+        self.selected_uid = Some(placed_root_uid);
+
+        let part_label = catalog
+            .part(&subtree.root_part_id)
+            .map(|d| d.name.as_str())
+            .unwrap_or(subtree.root_part_id.as_str());
+        self.status_message = format!(
+            "Re-attached {} ({} part(s), {:?}, {}x) to #{}.",
+            part_label,
+            subtree.parts.len(),
+            snap.attach_mode,
+            sym,
+            snap.parent_uid
+        );
+        true
+    }
+
+    /// Cancel an active subtree grab and restore the exact pre-grab blueprint without touching the
+    /// undo history.
+    pub fn cancel_subtree_grab(&mut self, subtree: DetachedSubtree) {
+        let root_uid = subtree.root_uid;
+        self.blueprint = subtree.original_blueprint;
+        self.selected_uid = Some(root_uid);
+        self.last_nudge_uid = None;
+        self.status_message = format!("Canceled move of part #{root_uid}.");
+    }
+
+    /// Permanently discard a grabbed subtree (e.g. dragged onto the parts palette) and push
+    /// `subtree.original_blueprint` onto `undo_stack` so deletion is cleanly undoable.
+    pub fn discard_subtree(&mut self, subtree: DetachedSubtree) {
+        let count = subtree.parts.len();
+        self.push_undo_snapshot(subtree.original_blueprint);
+        self.ensure_valid_selection();
+        self.status_message = format!("Discarded {count} part(s).");
+    }
+}

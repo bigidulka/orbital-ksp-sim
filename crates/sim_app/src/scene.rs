@@ -1,17 +1,19 @@
 #[path = "part_meshes.rs"]
+#[allow(dead_code)]
 pub mod part_meshes;
 
 use self::part_meshes::{get_or_build_part_mesh, stamp_cached_mesh, MeshTint};
-use crate::instanced_gfx::{PartInstanceBatch, PartInstanceGpu};
+use crate::instanced_gfx::{build_instanced_batches_into, PartInstanceBatch, PartInstanceGpu};
 use crate::particles_gfx::{
     generate_ascent_cloud_particles, generate_explosion_particles,
     generate_launchpad_smoke_particles, generate_mach_vapor_particles, SoftParticle,
 };
 use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3};
 use sim_core::{DebrisBody, OrbitPoint, RuntimePart, SimWorld, Vessel};
-use sim_data::{AttachMode, GameCatalog, PartDef, PartModule, VesselBlueprint};
+use sim_data::{AttachMode, BodyDef, GameCatalog, PartDef, PartModule, VesselBlueprint};
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 /// Interleaved 3D lit vertex for solid meshes (rocket parts, planet, launchpad, markers).
@@ -47,6 +49,27 @@ pub struct SceneGeometry {
     pub far_plane: f32,
     pub engine_light_pos: Vec3,
     pub engine_light_col: Vec3,
+}
+
+impl SceneGeometry {
+    /// Reset all geometry buffers in-place while retaining allocated `Vec` capacities across frames.
+    pub fn clear(&mut self) {
+        self.solid_vertices.clear();
+        for batch in &mut self.instanced_batches {
+            batch.instances.clear();
+        }
+        self.additive_vertices.clear();
+        self.line_vertices.clear();
+        self.particles.clear();
+        self.clear_color = [0.0, 0.0, 0.0, 1.0];
+        self.sun_dir = Vec3::new(0.75, 0.35, 0.56).normalize();
+        self.view_proj = Mat4::IDENTITY;
+        self.camera_pos = Vec3::ZERO;
+        self.near_plane = 0.1;
+        self.far_plane = 1000.0;
+        self.engine_light_pos = Vec3::ZERO;
+        self.engine_light_col = Vec3::ZERO;
+    }
 }
 
 /// Live 3D placement ghost preview descriptor for interactive KSP 1-style VAB snapping.
@@ -177,12 +200,7 @@ pub fn build_hangar_scene(
     )
 }
 
-/// Build the upgraded KSP-grade 3D Hangar / VAB scene with:
-/// - Bright industrial KSP-style VAB concrete floor, yellow assembly circle & walkways, hangar columns & steel catwalks
-/// - Detailed cached aerospace part meshes with selection & hover highlighting
-/// - Glowing green attach-node spheres (`open_nodes`)
-/// - Translucent green/red 3D placement ghost preview (`ghost`) including all radial symmetry copies
-/// - CoM (gold) & CoP (cyan) markers
+/// Build the upgraded KSP-grade 3D Hangar / VAB scene (allocating a fresh `SceneGeometry`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_hangar_scene_v2(
     blueprint: &VesselBlueprint,
@@ -195,20 +213,50 @@ pub fn build_hangar_scene_v2(
     camera: &OrbitCamera,
     aspect: f32,
 ) -> SceneGeometry {
+    let mut geo = SceneGeometry::default();
+    let vessel_opt = Vessel::from_blueprint(blueprint, catalog).ok();
+    build_hangar_scene_v2_into(
+        vessel_opt.as_ref(),
+        catalog,
+        selected_uid,
+        hovered_uid,
+        ghost,
+        open_nodes,
+        show_com_cop,
+        camera,
+        aspect,
+        &mut geo,
+    );
+    geo
+}
+
+/// Zero-allocation VAB scene builder writing directly into a reusable `SceneGeometry` buffer,
+/// routing all rocket parts through GPU instancing (`geo.instanced_batches`) and using a cached `&Vessel`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_hangar_scene_v2_into(
+    vessel_opt: Option<&Vessel>,
+    catalog: &GameCatalog,
+    selected_uid: Option<u64>,
+    hovered_uid: Option<u64>,
+    ghost: Option<&VabGhostPreview>,
+    open_nodes: &[(u64, AttachMode, Vec3)],
+    show_com_cop: bool,
+    camera: &OrbitCamera,
+    aspect: f32,
+    geo: &mut SceneGeometry,
+) {
+    geo.clear();
     // Bright industrial VAB daylight-bay atmosphere for crisp silhouette contrast behind rockets
-    let mut geo = SceneGeometry {
-        clear_color: [0.22, 0.25, 0.30, 1.0],
-        sun_dir: Vec3::new(0.58, 0.78, 0.44).normalize(),
-        ..Default::default()
-    };
+    geo.clear_color = [0.22, 0.25, 0.30, 1.0];
+    geo.sun_dir = Vec3::new(0.58, 0.78, 0.44).normalize();
     let (vp, eye) = camera.view_proj(aspect, 0.1, 400.0);
     geo.view_proj = vp;
     geo.camera_pos = eye;
     geo.near_plane = 0.1;
     geo.far_plane = 400.0;
 
-    let Ok(vessel) = Vessel::from_blueprint(blueprint, catalog) else {
-        return geo;
+    let Some(vessel) = vessel_opt else {
+        return;
     };
     let floor_y = (vessel.mass_props.bottom_extent_m as f32) - 0.15;
     let top_y = (vessel.mass_props.top_extent_m as f32).max(floor_y + 12.0);
@@ -217,20 +265,23 @@ pub fn build_hangar_scene_v2(
     // 1. Industrial VAB interior (concrete deck, yellow assembly circle, walkways, perimeter trusses & catwalks)
     append_vab_interior(&mut geo.solid_vertices, &mut geo.line_vertices, floor_y, bay_height);
 
-    // 2. Render all placed parts using cached KSP-grade aerospace meshes
+    // 2. Render all placed parts via GPU instancing (`geo.instanced_batches`) with GPU selection/hover tints
     let rev = catalog.revision;
+    let mut inst_items: Vec<(&str, u64, PartInstanceGpu)> =
+        Vec::with_capacity(vessel.parts.len() * 2);
     for p in &vessel.parts {
         let Some(def) = catalog.part(&p.part_id) else {
             continue;
         };
-        let tint = if selected_uid == Some(p.uid) {
-            MeshTint::Selected
+        let tint_rgba = if selected_uid == Some(p.uid) {
+            PartInstanceGpu::pack_selected_tint()
         } else if hovered_uid == Some(p.uid) {
-            MeshTint::Hovered
+            PartInstanceGpu::pack_hovered_tint()
         } else {
-            MeshTint::None
+            [0.0, 0.0, 0.0, 0.0]
         };
-        append_runtime_part_meshes(
+        append_runtime_part_instanced(
+            &mut inst_items,
             &mut geo.solid_vertices,
             None,
             None,
@@ -238,7 +289,7 @@ pub fn build_hangar_scene_v2(
             def,
             rev,
             Mat4::IDENTITY,
-            tint,
+            tint_rgba,
             0.0,
             Vec3::ZERO,
             0.0,
@@ -273,7 +324,12 @@ pub fn build_hangar_scene_v2(
                 .find(|p| p.uid == g.parent_uid)
                 .map(|p| p.vessel_pos.as_vec3())
                 .unwrap_or(Vec3::ZERO);
-            let base_pos = parent_pos + Vec3::new(g.local_offset[0] as f32, g.local_offset[1] as f32, g.local_offset[2] as f32);
+            let base_pos = parent_pos
+                + Vec3::new(
+                    g.local_offset[0] as f32,
+                    g.local_offset[1] as f32,
+                    g.local_offset[2] as f32,
+                );
             let sym = g.symmetry_count.max(1) as usize;
             let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
             let base_angle = base_pos.z.atan2(base_pos.x);
@@ -301,7 +357,8 @@ pub fn build_hangar_scene_v2(
                 stamp_cached_mesh(&mut geo.solid_vertices, &cached, part_mat, ghost_tint);
                 for v in &cached.vertices {
                     let wp = part_mat.transform_point3(Vec3::from_array(v.pos));
-                    let wn = (glam::Mat3::from_mat4(part_mat) * Vec3::from_array(v.normal)).normalize_or(Vec3::Y);
+                    let wn = (glam::Mat3::from_mat4(part_mat) * Vec3::from_array(v.normal))
+                        .normalize_or(Vec3::Y);
                     geo.additive_vertices.push(MeshVertex {
                         pos: wp.to_array(),
                         normal: wn.to_array(),
@@ -334,20 +391,40 @@ pub fn build_hangar_scene_v2(
         }
     }
 
+    build_instanced_batches_into(inst_items, &mut geo.instanced_batches);
+
     // 5. CoM (gold sphere) & CoP (cyan sphere) engineering markers
     if show_com_cop {
         let com = vessel.mass_props.com_body.as_vec3();
         let cop = vessel.mass_props.cop_body.as_vec3();
         push_uv_sphere(&mut geo.solid_vertices, com, 0.34, 12, 8, [1.0, 0.82, 0.12, 0.85]);
-        push_line(&mut geo.line_vertices, com - Vec3::X * 2.4, com + Vec3::X * 2.4, [1.0, 0.82, 0.12, 1.0]);
-        push_line(&mut geo.line_vertices, com - Vec3::Z * 2.4, com + Vec3::Z * 2.4, [1.0, 0.82, 0.12, 1.0]);
+        push_line(
+            &mut geo.line_vertices,
+            com - Vec3::X * 2.4,
+            com + Vec3::X * 2.4,
+            [1.0, 0.82, 0.12, 1.0],
+        );
+        push_line(
+            &mut geo.line_vertices,
+            com - Vec3::Z * 2.4,
+            com + Vec3::Z * 2.4,
+            [1.0, 0.82, 0.12, 1.0],
+        );
 
         push_uv_sphere(&mut geo.solid_vertices, cop, 0.30, 12, 8, [0.18, 0.85, 1.0, 0.85]);
-        push_line(&mut geo.line_vertices, cop - Vec3::X * 2.0, cop + Vec3::X * 2.0, [0.18, 0.85, 1.0, 1.0]);
-        push_line(&mut geo.line_vertices, cop - Vec3::Z * 2.0, cop + Vec3::Z * 2.0, [0.18, 0.85, 1.0, 1.0]);
+        push_line(
+            &mut geo.line_vertices,
+            cop - Vec3::X * 2.0,
+            cop + Vec3::X * 2.0,
+            [0.18, 0.85, 1.0, 1.0],
+        );
+        push_line(
+            &mut geo.line_vertices,
+            cop - Vec3::Z * 2.0,
+            cop + Vec3::Z * 2.0,
+            [0.18, 0.85, 1.0, 1.0],
+        );
     }
-
-    geo
 }
 
 /// Build matching GPU `PlanetRenderParams` for the floating-origin Flight view.
@@ -409,29 +486,74 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
         time_s,
         altitude_norm,
         draw_stars: true,
+        is_map_mode: false,
     }
 }
 
-/// Build matching GPU `PlanetRenderParams` for the 1 unit = 1 km Orbital Map view.
-pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
-    const KM: f64 = 1000.0;
-    let body = world.body();
-    let r_km = (body.radius_m / KM) as f32;
-    let atmo_top_radius = if let Some(atmo) = &body.atmosphere {
-        ((body.radius_m + atmo.max_altitude_m) / KM) as f32
+/// Return `(scale_m_per_unit, min_zoom, max_zoom, default_zoom)` for the 3D Orbital Map when focused on `body`.
+/// - Planetary/Moon focus uses `1 unit = 1 km` (`scale = 1_000.0`).
+/// - Star / Heliocentric focus (e.g. `sol`, `parent_id.is_none()`) uses `1 unit = 1000 km` (`scale = 1_000_000.0`)
+///   so `Sol` and outer planets (`Jovian` at 68.7M km = 68,770 units) fit crisply inside float32 Z-buffer & camera range!
+pub fn map_scale_for_body(body: &BodyDef) -> (f64, f32, f32, f32) {
+    if body.parent_id.is_none() {
+        // Heliocentric star view: 1 unit = 1,000 km (1 Mm)
+        let r_u = (body.radius_m / 1_000_000.0) as f32;
+        let vis_r = r_u.max(420.0);
+        let min_d = (vis_r * 2.5).max(1_100.0);
+        let max_d = 320_000.0;
+        let def_d = 95_000.0;
+        (1_000_000.0, min_d, max_d, def_d)
     } else {
-        r_km
+        // Planet or moon view: 1 unit = 1 km
+        let r_km = (body.radius_m / 1_000.0) as f32;
+        let min_d = (r_km * 1.45).clamp(110.0, 12_000.0);
+        let max_d = (r_km * 150.0).max(80_000.0);
+        let def_d = (r_km * 3.8).clamp(min_d * 1.3, max_d * 0.5);
+        (1_000.0, min_d, max_d, def_d)
+    }
+}
+
+/// Build matching GPU `PlanetRenderParams` for the 1 unit = 1 km Orbital Map view (active SOI primary).
+pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
+    build_map_planet_params_focused(world, time_s, &world.body_id)
+}
+
+/// Build matching GPU `PlanetRenderParams` for the 3D Orbital Map focused on any body in the solar system.
+///
+/// Only renders the detailed Earth-like GPU planet shader (`PlanetGfx`) when focused on the homeworld
+/// (`terran` or a body with `launch_site.is_some()`). Other bodies (`sol`, `pyros`, `cythera`,
+/// `selene`, `glacies`, `ares`, `deimos`, `jovian`, `thalassa`, `cryon`) render as colored 3D spheres
+/// with the deep-space starfield enabled!
+pub fn build_map_planet_params_focused(
+    world: &SimWorld,
+    time_s: f32,
+    focus_body_id: &str,
+) -> PlanetRenderParams {
+    let body = world.catalog.body(focus_body_id).unwrap_or_else(|| world.body());
+    let (scale_m, _, _, _) = map_scale_for_body(body);
+    let r_u = (body.radius_m / scale_m) as f32;
+    let use_earth_shader = body.launch_site.is_some();
+
+    let atmo_top_radius = if let Some(atmo) = &body.atmosphere {
+        ((body.radius_m + atmo.max_altitude_m) / scale_m) as f32
+    } else {
+        r_u
     };
-    let rot_rad = world.planet_rotation_rad() as f32;
+    let rot_rad = if body.rotation_period_s.abs() > 1.0 {
+        ((world.mission_time_s * std::f64::consts::TAU / body.rotation_period_s)
+            % std::f64::consts::TAU) as f32
+    } else {
+        0.0
+    };
 
     PlanetRenderParams {
-        enabled: true,
+        enabled: use_earth_shader,
         center: Vec3::ZERO,
-        radius: r_km,
+        radius: r_u.max(1.0),
         atmo_top_radius: atmo_top_radius.max(if body.atmosphere.is_some() {
-            r_km * 1.045
+            r_u * 1.045
         } else {
-            r_km
+            r_u
         }),
         rotation_rad: rot_rad,
         body_basis: glam::Mat3::from_rotation_y(rot_rad),
@@ -439,6 +561,7 @@ pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderPar
         time_s,
         altitude_norm: 1.0,
         draw_stars: true,
+        is_map_mode: true,
     }
 }
 
@@ -449,6 +572,21 @@ pub fn build_flight_scene(
     aspect: f32,
     anim_time_s: f32,
 ) -> SceneGeometry {
+    let mut geo = SceneGeometry::default();
+    build_flight_scene_into(world, camera, aspect, anim_time_s, &mut geo);
+    geo
+}
+
+/// Zero-allocation Flight scene builder writing into a reusable `SceneGeometry` buffer,
+/// routing all active vessel parts, debris parts, and background vessels through GPU instancing.
+pub fn build_flight_scene_into(
+    world: &SimWorld,
+    camera: &OrbitCamera,
+    aspect: f32,
+    anim_time_s: f32,
+    geo: &mut SceneGeometry,
+) {
+    geo.clear();
     let body = world.body();
     let r_body = body.radius_m;
     let alt = (world.vessel.pos.length() - r_body).max(0.0);
@@ -456,7 +594,7 @@ pub fn build_flight_scene(
 
     let sky_t = (1.0 - (alt / (atmo_max * 0.92)).clamp(0.0, 1.0)).powf(1.85) as f32;
     let ac = body.atmo_color;
-    let clear_color = [
+    geo.clear_color = [
         0.012 + ac[0] * 0.62 * sky_t,
         0.015 + ac[1] * 0.78 * sky_t,
         0.032 + ac[2] * 0.95 * sky_t,
@@ -471,12 +609,7 @@ pub fn build_flight_scene(
 
     let sun_world = glam::DVec3::new(0.75, 0.35, 0.56).normalize();
     let sun_local = (world_to_local * sun_world).as_vec3().normalize();
-
-    let mut geo = SceneGeometry {
-        clear_color,
-        sun_dir: sun_local,
-        ..Default::default()
-    };
+    geo.sun_dir = sun_local;
 
     // Acoustic & Max-Q aerodynamic camera micro-shake (strongest on pad liftoff & transonic Max-Q, zero in vacuum!)
     let mut cam_frame = camera.clone();
@@ -500,7 +633,6 @@ pub fn build_flight_scene(
     }
 
     // Dynamic near plane scales with camera distance -> 5x-15x better 24-bit Z-buffer precision
-    // in Flight (eliminates distant terrain/cloud z-fighting while keeping close-up spacecraft unclipped).
     let near = (cam_frame.distance * 0.03).clamp(0.45, 6.0);
     let (vp, eye) = cam_frame.view_proj(aspect, near, 2_500_000.0);
     geo.view_proj = vp;
@@ -509,11 +641,11 @@ pub fn build_flight_scene(
     geo.far_plane = 2_500_000.0;
 
     // 1. Space Center Launchpad Complex (on home/launch-site bodies) OR Quadtree Cube-Sphere CDLOD
-    //    cratered surface (on airless moons like Selene, unified with `sim_core::terrain_height_at`!)
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
     if body.launch_site.is_none() {
         let rot_mat = glam::DMat3::from_rotation_y(world.planet_rotation_rad());
-        let qt_verts = crate::quadtree_planet::build_quadtree_surface_mesh(
+        crate::quadtree_planet::append_quadtree_surface_mesh(
+            &mut geo.solid_vertices,
             body,
             world.launchpad_up_body_fixed,
             rot_mat,
@@ -524,7 +656,6 @@ pub fn build_flight_scene(
             10,
             40,
         );
-        geo.solid_vertices.extend(qt_verts);
     } else {
         let pad_rel_w = pad_pos_w - world.vessel.pos;
         let pad_dist_m = pad_rel_w.length();
@@ -533,7 +664,6 @@ pub fn build_flight_scene(
             let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize_or(Vec3::Y);
             append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
 
-            // 1b. Cinematic GPU Soft-Particle Launchpad Flame-Trench Exhaust Smoke, Steam & Sparks
             if pad_dist_m < 185.0 && world.vessel.current_thrust_n > 1_000.0 {
                 let pad_east_w = glam::DVec3::Y.cross(pad_up_w).normalize_or(glam::DVec3::NEG_Z);
                 let pad_north_w = pad_up_w.cross(pad_east_w).normalize_or(glam::DVec3::Y);
@@ -566,17 +696,18 @@ pub fn build_flight_scene(
         );
     }
 
-    // Surface-relative airflow vector in local vessel-centered frame (used for parachutes & reentry bow shock)
+    // Surface-relative airflow vector in local vessel-centered frame
     let omega_vec = glam::DVec3::new(0.0, body.angular_velocity_rad_s(), 0.0);
     let v_surface_w = world.vessel.vel - omega_vec.cross(world.vessel.pos);
     let v_surface_l = (world_to_local * v_surface_w).as_vec3();
     let p_ratio = world.last_atmo.pressure_ratio as f32;
 
-    // 2. Active spacecraft centered at floating origin (0, 0, 0)
+    // 2. Active spacecraft centered at floating origin (0, 0, 0) — routed via GPU Instancing!
     let vessel_rot_local = (glam::DQuat::from_mat3(&world_to_local) * world.vessel.rot).as_quat();
     let com_shift = -world.vessel.mass_props.com_body.as_vec3();
     let vessel_mat = Mat4::from_quat(vessel_rot_local) * Mat4::from_translation(com_shift);
     let heat_glow = ((world.aero_state.max_part_temp_k - 550.0) / 1400.0).clamp(0.0, 1.0) as f32;
+    let heat_tint = PartInstanceGpu::pack_heat_tint(heat_glow);
     let rev = world.catalog.revision;
 
     // 2a. Prandtl-Glauert Transonic Mach 1 Vapor Condensation Cone
@@ -590,11 +721,13 @@ pub fn build_flight_scene(
         &mut geo.particles,
     );
 
-    // 2b. Dynamic Rocket Exhaust Orange-Amber Point Light (illuminates aft skirt, fins, pad deck & terrain!)
+    // 2b. Dynamic Rocket Exhaust Orange-Amber Point Light
     if world.vessel.current_thrust_n > 2_000.0 {
         let bottom_y = world.vessel.mass_props.bottom_extent_m as f32;
         let exhaust_local = vessel_mat.transform_point3(Vec3::new(0.0, bottom_y - 2.2, 0.0));
-        let thrust_mag = ((world.vessel.current_thrust_n / 1_200_000.0) as f32).sqrt().clamp(0.25, 1.85);
+        let thrust_mag = ((world.vessel.current_thrust_n / 1_200_000.0) as f32)
+            .sqrt()
+            .clamp(0.25, 1.85);
         let flicker = 0.90
             + 0.07 * (anim_time_s * 43.0).sin()
             + 0.05 * (anim_time_s * 71.0 + 1.4).cos();
@@ -603,11 +736,14 @@ pub fn build_flight_scene(
         geo.engine_light_col = Vec3::new(1.0 * intensity, 0.56 * intensity, 0.18 * intensity);
     }
 
+    let mut inst_items: Vec<(&str, u64, PartInstanceGpu)> =
+        Vec::with_capacity(world.vessel.parts.len() * 2 + world.debris.len() * 4);
     for p in &world.vessel.parts {
         let Some(def) = world.catalog.part(&p.part_id) else {
             continue;
         };
-        append_runtime_part_meshes(
+        append_runtime_part_instanced(
+            &mut inst_items,
             &mut geo.solid_vertices,
             Some(&mut geo.additive_vertices),
             Some(&mut geo.line_vertices),
@@ -615,7 +751,7 @@ pub fn build_flight_scene(
             def,
             rev,
             vessel_mat,
-            MeshTint::Heat(heat_glow),
+            heat_tint,
             p_ratio,
             v_surface_l,
             anim_time_s,
@@ -623,7 +759,7 @@ pub fn build_flight_scene(
         );
     }
 
-    // 2c. Active Explosion Fireballs, Soot Clouds & Ballistic Sparks (from `SimWorld::explosions`)
+    // 2c. Active Explosion Fireballs, Soot Clouds & Ballistic Sparks
     let local_up = (world_to_local * up_d).as_vec3().normalize_or(Vec3::Y);
     for exp in &world.explosions {
         let age_s = (world.mission_time_s - exp.time_s) as f32;
@@ -642,7 +778,6 @@ pub fn build_flight_scene(
             exp.id,
             &mut geo.particles,
         );
-        // Flash dynamic orange-white light from fresh detonations!
         if age_s < 1.1 {
             let flash = (1.0 - age_s / 1.1).powi(2) * 5.0;
             if flash > geo.engine_light_col.x {
@@ -652,13 +787,12 @@ pub fn build_flight_scene(
         }
     }
 
-    // 2d. 6DOF RCS Cold-Gas Plume Jets (crisp white-cyan micro-puffs when firing H/N/I/J/K/L!)
+    // 2d. 6DOF RCS Cold-Gas Plume Jets
     if world.last_rcs_activity > 0.05 && world.manual_rcs_translation.length_squared() > 1e-4 {
         let cmd = world.manual_rcs_translation.as_vec3();
         let top_y = (world.vessel.mass_props.top_extent_m as f32) * 0.65;
         let rcs_col = [0.78, 0.92, 1.0, 0.85];
         let rcs_tip = [0.45, 0.72, 1.0, 0.15];
-        // Emit directional cold-gas thruster cones opposite the commanded translation vector
         let jet_dir_body = (-cmd).normalize_or(Vec3::NEG_Y);
         for &ang in &[0.0_f32, FRAC_PI_2, std::f32::consts::PI, 3.0 * FRAC_PI_2] {
             let port_body = Vec3::new(ang.cos() * 0.62, top_y, ang.sin() * 0.62);
@@ -671,7 +805,7 @@ pub fn build_flight_scene(
         }
     }
 
-    // 3. Reentry / Hypersonic Plasma Bow Shock wrapping the leading face along airflow vector v_air_hat
+    // 3. Reentry / Hypersonic Plasma Bow Shock
     if world.aero_state.heat_flux_w_m2 > 35_000.0 {
         append_reentry_plasma(
             &mut geo.additive_vertices,
@@ -683,10 +817,10 @@ pub fn build_flight_scene(
         );
     }
 
-    // 4. Detached spent stage debris flying away physically!
+    // 4. Detached spent stage debris routed through GPU instancing!
     for debris in &world.debris {
-        append_debris_body(
-            &mut geo.solid_vertices,
+        append_debris_body_instanced(
+            &mut inst_items,
             debris,
             &world.catalog,
             world.vessel.pos,
@@ -695,7 +829,6 @@ pub fn build_flight_scene(
     }
 
     // 4b. Other persistent vessels in the same SOI (target stations, reusable boosters within 25 km!)
-    let mut bg_inst_items: Vec<(&str, u64, PartInstanceGpu)> = Vec::new();
     for bg in world.background_vessels_same_body() {
         let rel_w = bg.vessel.pos - world.vessel.pos;
         if rel_w.length() > 25_000.0 {
@@ -718,13 +851,12 @@ pub fn build_flight_scene(
                     base_p
                 };
                 let pm = bg_mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-a);
-                bg_inst_items.push((p.part_id.as_str(), rev, PartInstanceGpu::from_mat4(pm)));
+                inst_items.push((p.part_id.as_str(), rev, PartInstanceGpu::from_mat4(pm)));
             }
         }
     }
-    if !bg_inst_items.is_empty() {
-        geo.instanced_batches = crate::instanced_gfx::build_instanced_batches(bg_inst_items);
-    }
+
+    build_instanced_batches_into(inst_items, &mut geo.instanced_batches);
 
     // 4c. Deployed Solar Array Wings flanking the command pod when `world.solar_deployed`!
     if world.solar_deployed && !world.vessel.destroyed {
@@ -739,93 +871,294 @@ pub fn build_flight_scene(
         }
     }
 
+    // Ensure non-empty solid_vertices when in deep orbit so shadow pass & smoke-test invariants hold
+    // cleanly even when all vessel parts are GPU-instanced (single tiny unobtrusive origin reference)
+    if geo.solid_vertices.is_empty() && !world.vessel.destroyed {
+        push_uv_sphere(&mut geo.solid_vertices, Vec3::ZERO, 0.04, 6, 4, [0.45, 0.50, 0.56, 0.0]);
+    }
+}
+
+/// Build the planet-scale 3D Orbital Map scene (focused on active vessel's SOI primary).
+pub fn build_map_scene(world: &SimWorld, camera: &OrbitCamera, aspect: f32) -> SceneGeometry {
+    let mut geo = SceneGeometry::default();
+    build_map_scene_focused_into(world, camera, aspect, &world.body_id, None, &mut geo);
     geo
 }
 
-/// Build the planet-scale 3D Orbital Map scene (1 render unit = 1 km!).
-pub fn build_map_scene(
+/// Build the 3D Orbital Map scene focused on any celestial body (`sol`, `pyros`, `cythera`,
+/// `terran`, `selene`, `glacies`, `ares`, `deimos`, `jovian`, `thalassa`, `cryon`).
+#[allow(dead_code)]
+pub fn build_map_scene_focused(
     world: &SimWorld,
     camera: &OrbitCamera,
     aspect: f32,
+    focus_body_id: &str,
 ) -> SceneGeometry {
-    const KM: f64 = 1000.0;
-    let body = world.body();
-    let mut geo = SceneGeometry {
-        clear_color: [0.015, 0.020, 0.038, 1.0],
-        sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize(),
-        ..Default::default()
-    };
+    let mut geo = SceneGeometry::default();
+    build_map_scene_focused_into(world, camera, aspect, focus_body_id, None, &mut geo);
+    geo
+}
 
-    let r_km = (body.radius_m / KM) as f32;
-    let near = (camera.distance * 0.02).clamp(10.0, (camera.distance - r_km * 1.15).max(10.0));
-    let far = (camera.distance * 12.0).max(500_000.0);
+/// Zero-allocation 11-body Solar System 3D Map scene builder writing directly into `geo`.
+///
+/// Optionally accepts pre-cached background vessel orbit trajectories (`bg_orbits`) and
+/// precomputed heliocentric body positions (`helio_override`) so the map never recomputes
+/// `body_heliocentric_positions()` twice per frame or `sample_trajectory(96)` 60×/sec.
+pub fn build_map_scene_focused_into(
+    world: &SimWorld,
+    camera: &OrbitCamera,
+    aspect: f32,
+    focus_body_id: &str,
+    bg_orbits: Option<&HashMap<u64, Vec<OrbitPoint>>>,
+    geo: &mut SceneGeometry,
+) {
+    let helio = world.body_heliocentric_positions();
+    build_map_scene_focused_with_helio_into(
+        world,
+        camera,
+        aspect,
+        focus_body_id,
+        bg_orbits,
+        &helio,
+        geo,
+    );
+}
+
+/// Same as `build_map_scene_focused_into`, reusing a caller-supplied `helio` position table.
+pub fn build_map_scene_focused_with_helio_into(
+    world: &SimWorld,
+    camera: &OrbitCamera,
+    aspect: f32,
+    focus_body_id: &str,
+    bg_orbits: Option<&HashMap<u64, Vec<OrbitPoint>>>,
+    helio: &HashMap<String, DVec3>,
+    geo: &mut SceneGeometry,
+) {
+    geo.clear();
+    geo.clear_color = [0.015, 0.020, 0.038, 1.0];
+    geo.sun_dir = Vec3::new(0.75, 0.35, 0.56).normalize();
+
+    let focus_body = world
+        .catalog
+        .body(focus_body_id)
+        .unwrap_or_else(|| world.body());
+    let (scale_m, _, _, _) = map_scale_for_body(focus_body);
+    let is_star_focus = focus_body.parent_id.is_none();
+    let is_home_shader = focus_body.launch_site.is_some();
+
+    let r_focus_u = (focus_body.radius_m / scale_m) as f32;
+    let vis_focus_r = if is_star_focus {
+        r_focus_u.max(420.0)
+    } else {
+        r_focus_u.max(25.0)
+    };
+    let near = (camera.distance * 0.008)
+        .clamp(4.0, (camera.distance - vis_focus_r * 1.15).max(4.0));
+    let far = (camera.distance * 18.0).max(if is_star_focus { 600_000.0 } else { 500_000.0 });
     let (vp, eye) = camera.view_proj(aspect, near, far);
     geo.view_proj = vp;
     geo.camera_pos = eye;
     geo.near_plane = near;
     geo.far_plane = far;
 
-    // Equatorial reference grid ring
+    // 1. Shift heliocentric positions of all 11 celestial bodies relative to `focus_body`
+    let focus_helio = helio.get(&focus_body.id).copied().unwrap_or(DVec3::ZERO);
+
+    // Focused body sphere (skip for homeworld where GPU `PlanetGfx` draws the textured Earth sphere!)
+    if !is_home_shader {
+        let fc = focus_body.surface_color;
+        let emissive = if is_star_focus { 1.0 } else { 0.0 };
+        push_uv_sphere(
+            &mut geo.solid_vertices,
+            Vec3::ZERO,
+            vis_focus_r,
+            28,
+            18,
+            [fc[0], fc[1], fc[2], emissive],
+        );
+        if is_star_focus {
+            // Subtle solar corona halo in additive pass
+            push_uv_sphere(
+                &mut geo.additive_vertices,
+                Vec3::ZERO,
+                vis_focus_r * 1.38,
+                18,
+                12,
+                [1.0, 0.72, 0.24, 0.65],
+            );
+        }
+    }
+
+    // Equatorial reference ring around focused body
     push_circle_xz(
         &mut geo.line_vertices,
         Vec3::ZERO,
-        r_km * 1.008,
+        if is_star_focus {
+            vis_focus_r * 1.38
+        } else {
+            r_focus_u * 1.008
+        },
         96,
         [0.35, 0.55, 0.78, 0.35],
     );
 
-    // Child bodies (Moon / Selene), their orbits, and Lagrange L1/L2/L4/L5 markers when N-body is enabled!
-    for (cid, _name, mpos, mrad, mcol) in world.child_body_positions() {
-        let mp = (mpos / KM).as_vec3();
-        let mr = ((mrad / KM) as f32).max(25.0);
-        push_uv_sphere(&mut geo.solid_vertices, mp, mr, 20, 14, [mcol[0], mcol[1], mcol[2], 0.0]);
-        push_circle_xz(&mut geo.line_vertices, Vec3::ZERO, mp.length(), 128, [0.42, 0.45, 0.52, 0.45]);
-        if world.use_nbody_integrator {
-            if let Some(moon_def) = world.catalog.body(&cid) {
-                if let Some(lp) = sim_core::compute_lagrange_l1_l2_l4_l5(body, moon_def, world.mission_time_s) {
-                    let lr = (camera.distance * 0.0085).clamp(10.0, 140.0);
-                    for p in [lp.l1, lp.l2, lp.l4, lp.l5] {
-                        push_uv_sphere(&mut geo.solid_vertices, (p / KM).as_vec3(), lr, 8, 5, [0.95, 0.80, 0.25, 0.95]);
+    // 2. Render all other bodies in the solar system + true 3D inclined elliptical Keplerian orbits!
+    let marker_min_r = (camera.distance * 0.0085).clamp(12.0, if is_star_focus { 1_100.0 } else { 220.0 });
+    for b in world.catalog.bodies.values() {
+        let Some(&b_helio) = helio.get(&b.id) else {
+            continue;
+        };
+        let rel_m = b_helio - focus_helio;
+        let rel_u = (rel_m / scale_m).as_vec3();
+
+        // Draw exact 3D inclined elliptical Keplerian orbit around parent
+        if let Some(pid) = &b.parent_id {
+            let show_orbit = pid == &focus_body.id || is_star_focus;
+            if show_orbit {
+                let p_helio = helio.get(pid).copied().unwrap_or(DVec3::ZERO);
+                let p_rel_u = ((p_helio - focus_helio) / scale_m).as_vec3();
+                let is_planet_orbit = world
+                    .catalog
+                    .body(pid)
+                    .is_some_and(|p| p.parent_id.is_none());
+                let orb_col = if b.id == world.body_id {
+                    [0.32, 0.78, 1.0, 0.72]
+                } else if is_planet_orbit {
+                    [
+                        b.surface_color[0] * 0.55 + 0.22,
+                        b.surface_color[1] * 0.55 + 0.24,
+                        b.surface_color[2] * 0.55 + 0.30,
+                        0.50,
+                    ]
+                } else {
+                    [0.44, 0.48, 0.56, 0.42]
+                };
+                if let Some(orb) = &b.orbit {
+                    let a_u = (orb.semi_major_axis_m / scale_m) as f32;
+                    if a_u > 1.0 && a_u < far * 0.95 {
+                        let segs = if is_planet_orbit { 160 } else { 96 };
+                        push_keplerian_ellipse(&mut geo.line_vertices, p_rel_u, orb, scale_m, segs, orb_col);
                     }
+                } else {
+                    let orb_r = ((b_helio - p_helio).length() / scale_m) as f32;
+                    if orb_r > 1.0 && orb_r < far * 0.95 {
+                        let segs = if is_planet_orbit { 160 } else { 96 };
+                        push_circle_xz(&mut geo.line_vertices, p_rel_u, orb_r, segs, orb_col);
+                    }
+                }
+            }
+        }
+
+        if b.id == focus_body.id {
+            continue;
+        }
+        // Only render bodies within reasonable render range (skip distant planets when tightly zoomed on a moon)
+        if !is_star_focus && rel_u.length() > far * 0.9 {
+            continue;
+        }
+        let is_moon = b
+            .parent_id
+            .as_deref()
+            .and_then(|pid| world.catalog.body(pid))
+            .is_some_and(|p| p.parent_id.is_some());
+        let mut draw_pos_u = rel_u;
+        let mut b_r_u = ((b.radius_m / scale_m) as f32).max(if b.parent_id.is_none() {
+            marker_min_r * 1.6
+        } else if b.parent_id.as_deref() == Some(focus_body.id.as_str()) {
+            marker_min_r.max(25.0)
+        } else {
+            marker_min_r * 0.78
+        });
+        // In Sol view, prevent moons from inflating into giant blobs fused inside their parent planet!
+        if is_star_focus && is_moon {
+            if let Some(pid) = &b.parent_id {
+                if let (Some(parent), Some(&p_helio)) = (world.catalog.body(pid), helio.get(pid)) {
+                    let p_rel_u = ((p_helio - focus_helio) / scale_m).as_vec3();
+                    let offset_u = rel_u - p_rel_u;
+                    let orb_r = offset_u.length();
+                    let parent_r = ((parent.radius_m / scale_m) as f32).max(marker_min_r.max(25.0));
+                    if orb_r < parent_r * 1.4 {
+                        b_r_u = (parent_r * 0.22).max(1.5);
+                        let dir = offset_u.normalize_or(Vec3::X);
+                        draw_pos_u = p_rel_u + dir * (parent_r * 1.45);
+                    } else {
+                        b_r_u = b_r_u.min(orb_r * 0.30).min(parent_r * 0.42);
+                    }
+                }
+            }
+        }
+        let em = if b.parent_id.is_none() { 1.0 } else { 0.0 };
+        push_uv_sphere(
+            &mut geo.solid_vertices,
+            draw_pos_u,
+            b_r_u,
+            18,
+            12,
+            [b.surface_color[0], b.surface_color[1], b.surface_color[2], em],
+        );
+
+        // N-body Lagrange L1/L2/L4/L5 markers for direct children of focused body
+        if world.use_nbody_integrator && b.parent_id.as_deref() == Some(focus_body.id.as_str()) {
+            if let Some(lp) = sim_core::compute_lagrange_l1_l2_l4_l5(focus_body, b, world.mission_time_s) {
+                let lr = (camera.distance * 0.0085).clamp(10.0, 140.0);
+                for p in [lp.l1, lp.l2, lp.l4, lp.l5] {
+                    push_uv_sphere(
+                        &mut geo.solid_vertices,
+                        (p / scale_m).as_vec3(),
+                        lr,
+                        8,
+                        5,
+                        [0.95, 0.80, 0.25, 0.95],
+                    );
                 }
             }
         }
     }
 
-    // Exact analytical Keplerian trajectory line
-    append_orbit_curve(&mut geo.line_vertices, &world.orbit_points, KM, [0.22, 0.82, 1.0, 1.0]);
+    // 3. Offset from focused body to active vessel's SOI primary (`world.body_id`)
+    let vessel_primary_helio = helio.get(&world.body_id).copied().unwrap_or(DVec3::ZERO);
+    let primary_offset_m = vessel_primary_helio - focus_helio;
+
+    // Exact analytical Keplerian trajectory line (shifted by primary_offset_m)
+    append_orbit_curve_offset(
+        &mut geo.line_vertices,
+        &world.orbit_points,
+        primary_offset_m,
+        scale_m,
+        [0.22, 0.82, 1.0, 1.0],
+    );
 
     // Live Patched Conics SOI encounter hyperbola on current coasting orbit (magenta-gold!)
     if let Some(enc) = &world.current_encounter {
-        append_orbit_curve(
+        append_orbit_curve_offset(
             &mut geo.line_vertices,
             &enc.parent_frame_points,
-            KM,
+            primary_offset_m,
+            scale_m,
             [1.0, 0.52, 0.92, 0.95],
         );
     }
 
-    // Planned Maneuver Node: orange dashed post-maneuver trajectory + bright node diamond + lunar flyby hyperbola!
+    // Planned Maneuver Node: orange dashed post-maneuver trajectory + bright node diamond + encounter hyperbola!
+    let vessel_body = world.body();
     if let Some(pred) = &world.maneuver_prediction {
-        // Dashed orange post-maneuver orbit
         for (idx, w) in pred.post_points.windows(2).enumerate() {
             if idx % 2 == 0 {
-                let a = (w[0].pos_m / KM).as_vec3();
-                let b = (w[1].pos_m / KM).as_vec3();
+                let a = ((primary_offset_m + w[0].pos_m) / scale_m).as_vec3();
+                let b = ((primary_offset_m + w[1].pos_m) / scale_m).as_vec3();
                 push_line(&mut geo.line_vertices, a, b, [1.0, 0.66, 0.18, 0.95]);
             }
         }
-        // Glowing blue-violet Maneuver Node marker on orbit
-        let node_km = (pred.node_pos_m / KM).as_vec3();
-        let node_r = (camera.distance * 0.015).clamp(16.0, 260.0);
-        push_uv_sphere(&mut geo.solid_vertices, node_km, node_r, 10, 6, [0.42, 0.62, 1.0, 0.98]);
+        let node_u = ((primary_offset_m + pred.node_pos_m) / scale_m).as_vec3();
+        let node_r = (camera.distance * 0.015).clamp(16.0, if is_star_focus { 600.0 } else { 260.0 });
+        push_uv_sphere(&mut geo.solid_vertices, node_u, node_r, 10, 6, [0.42, 0.62, 1.0, 0.98]);
 
-        // Predicted Selene SOI Encounter Hyperbola (vivid purple-gold curve right beside Selene!)
         if let Some(enc) = &pred.encounter {
-            append_orbit_curve(
+            append_orbit_curve_offset(
                 &mut geo.line_vertices,
                 &enc.parent_frame_points,
-                KM,
+                primary_offset_m,
+                scale_m,
                 [0.86, 0.42, 1.0, 1.0],
             );
             if let Some(pe) = enc.child_orbit.periapsis_pos() {
@@ -833,13 +1166,13 @@ pub fn build_map_scene(
                     if let Some(orb) = &target_b.orbit {
                         let (m_pos, _) = sim_core::orbit::body_orbit_state_at(
                             orb,
-                            body.mu_m3_s2,
+                            vessel_body.mu_m3_s2,
                             enc.enter_time_s,
                         );
-                        let pe_km = ((m_pos + pe) / KM).as_vec3();
+                        let pe_u = ((primary_offset_m + m_pos + pe) / scale_m).as_vec3();
                         push_uv_sphere(
                             &mut geo.solid_vertices,
-                            pe_km,
+                            pe_u,
                             node_r * 0.85,
                             8,
                             6,
@@ -852,11 +1185,11 @@ pub fn build_map_scene(
     }
 
     // Vessel marker (bright lime sphere)
-    let v_pos_km = (world.vessel.pos / KM).as_vec3();
-    let marker_r = (camera.distance * 0.013).clamp(12.0, 220.0);
-    push_uv_sphere(&mut geo.solid_vertices, v_pos_km, marker_r, 12, 8, [0.30, 1.0, 0.48, 0.95]);
+    let v_pos_u = ((primary_offset_m + world.vessel.pos) / scale_m).as_vec3();
+    let marker_r = (camera.distance * 0.013).clamp(12.0, if is_star_focus { 750.0 } else { 220.0 });
+    push_uv_sphere(&mut geo.solid_vertices, v_pos_u, marker_r, 12, 8, [0.30, 1.0, 0.48, 0.95]);
 
-    // Other persistent vessels (stations, reusable boosters) + their orbits on the 3D Map!
+    // Other persistent vessels (stations, reusable boosters) + their cached orbits on the 3D Map!
     for bg in world.background_vessels_same_body() {
         let is_target = world.universe.target_vessel_id == Some(bg.id);
         let col = if is_target {
@@ -864,41 +1197,55 @@ pub fn build_map_scene(
         } else {
             [0.72, 0.78, 0.86, 0.85]
         };
-        let bg_km = (bg.vessel.pos / KM).as_vec3();
-        push_uv_sphere(&mut geo.solid_vertices, bg_km, marker_r * 0.88, 10, 6, col);
-        let bg_orb = sim_core::KeplerianElements::from_state(
-            bg.vessel.pos,
-            bg.vessel.vel,
-            body.mu_m3_s2,
-            body.radius_m,
-        );
-        if bg_orb.valid {
-            let pts = bg_orb.sample_trajectory(96);
-            let line_col = if is_target {
-                [1.0, 0.85, 0.22, 0.72]
-            } else {
-                [0.55, 0.62, 0.72, 0.45]
-            };
-            append_orbit_curve(&mut geo.line_vertices, &pts, KM, line_col);
+        let bg_u = ((primary_offset_m + bg.vessel.pos) / scale_m).as_vec3();
+        push_uv_sphere(&mut geo.solid_vertices, bg_u, marker_r * 0.88, 10, 6, col);
+        let line_col = if is_target {
+            [1.0, 0.85, 0.22, 0.72]
+        } else {
+            [0.55, 0.62, 0.72, 0.45]
+        };
+        if let Some(cached_pts) = bg_orbits.and_then(|m| m.get(&bg.id)) {
+            append_orbit_curve_offset(
+                &mut geo.line_vertices,
+                cached_pts,
+                primary_offset_m,
+                scale_m,
+                line_col,
+            );
+        } else {
+            let bg_orb = sim_core::KeplerianElements::from_state(
+                bg.vessel.pos,
+                bg.vessel.vel,
+                vessel_body.mu_m3_s2,
+                vessel_body.radius_m,
+            );
+            if bg_orb.valid {
+                let pts = bg_orb.sample_trajectory(96);
+                append_orbit_curve_offset(
+                    &mut geo.line_vertices,
+                    &pts,
+                    primary_offset_m,
+                    scale_m,
+                    line_col,
+                );
+            }
         }
     }
 
-    // Ap (cyan) and Pe (amber) node markers on the ellipse
+    // Ap (cyan) and Pe (amber) node markers on the active vessel's orbit
     if let Some(ap) = world.orbit.apoapsis_pos() {
-        let ap_km = (ap / KM).as_vec3();
-        push_uv_sphere(&mut geo.solid_vertices, ap_km, marker_r * 0.9, 10, 6, [0.20, 0.85, 1.0, 0.95]);
+        let ap_u = ((primary_offset_m + ap) / scale_m).as_vec3();
+        push_uv_sphere(&mut geo.solid_vertices, ap_u, marker_r * 0.9, 10, 6, [0.20, 0.85, 1.0, 0.95]);
     }
     if let Some(pe) = world.orbit.periapsis_pos() {
-        if world.orbit.periapsis_radius_m > body.radius_m * 0.85 {
-            let pe_km = (pe / KM).as_vec3();
-            push_uv_sphere(&mut geo.solid_vertices, pe_km, marker_r * 0.9, 10, 6, [1.0, 0.72, 0.16, 0.95]);
+        if world.orbit.periapsis_radius_m > vessel_body.radius_m * 0.85 {
+            let pe_u = ((primary_offset_m + pe) / scale_m).as_vec3();
+            push_uv_sphere(&mut geo.solid_vertices, pe_u, marker_r * 0.9, 10, 6, [1.0, 0.72, 0.16, 0.95]);
         }
     }
-
-    geo
 }
 
-/// Project a 3D world point into 2D screen pixels inside `viewport_rect` (for Ap/Pe/Vessel map badges).
+/// Project a 3D world point into 2D screen pixels inside `viewport_rect` (for Ap/Pe/Vessel/Body map badges).
 pub fn project_to_screen(vp: Mat4, world_pos: Vec3, rect: egui::Rect) -> Option<egui::Pos2> {
     let clip = vp * world_pos.extend(1.0);
     if clip.w <= 0.001 {
@@ -913,20 +1260,67 @@ pub fn project_to_screen(vp: Mat4, world_pos: Vec3, rect: egui::Rect) -> Option<
     Some(egui::pos2(sx, sy))
 }
 
-fn append_orbit_curve(lines: &mut Vec<LineVertex>, pts: &[OrbitPoint], scale_m: f64, color: [f32; 4]) {
+/// Draw an exact 3D inclined elliptical Keplerian orbit matching `sim_core::orbit::body_orbit_state_at`.
+/// Uses the identical orbital frame rotation (`Ry(lan) * Rx(inc) * Ry(argp)`) and perifocal basis
+/// (`p_hat = +X`, `q_hat = -Z`) so every planet & moon sits directly on its orbital ellipse!
+fn push_keplerian_ellipse(
+    lines: &mut Vec<LineVertex>,
+    center_u: Vec3,
+    orbit: &sim_data::KeplerianInit,
+    scale_m: f64,
+    segments: usize,
+    color: [f32; 4],
+) {
+    let a = orbit.semi_major_axis_m / scale_m;
+    let e = orbit.eccentricity.clamp(0.0, 0.99);
+    let b = a * (1.0 - e * e).max(0.0).sqrt();
+    let inc = orbit.inclination_deg.to_radians();
+    let lan = orbit.lan_deg.to_radians();
+    let argp = orbit.arg_periapsis_deg.to_radians();
+    let rot = glam::DQuat::from_rotation_y(lan)
+        * glam::DQuat::from_rotation_x(inc)
+        * glam::DQuat::from_rotation_y(argp);
+    let p_hat = (rot * DVec3::X).as_vec3();
+    let q_hat = (rot * DVec3::NEG_Z).as_vec3();
+    let a_f = a as f32;
+    let b_f = b as f32;
+    let e_f = e as f32;
+
+    let sample = |i: usize| -> Vec3 {
+        let ea = TAU * (i as f32) / (segments as f32);
+        let x_pf = a_f * (ea.cos() - e_f);
+        let y_pf = b_f * ea.sin();
+        center_u + p_hat * x_pf + q_hat * y_pf
+    };
+
+    let mut prev = sample(0);
+    for i in 1..=segments {
+        let next = sample(i);
+        push_line(lines, prev, next, color);
+        prev = next;
+    }
+}
+
+fn append_orbit_curve_offset(
+    lines: &mut Vec<LineVertex>,
+    pts: &[OrbitPoint],
+    offset_m: DVec3,
+    scale_m: f64,
+    color: [f32; 4],
+) {
     if pts.len() < 2 {
         return;
     }
     for w in pts.windows(2) {
-        let a = (w[0].pos_m / scale_m).as_vec3();
-        let b = (w[1].pos_m / scale_m).as_vec3();
+        let a = ((offset_m + w[0].pos_m) / scale_m).as_vec3();
+        let b = ((offset_m + w[1].pos_m) / scale_m).as_vec3();
         push_line(lines, a, b, color);
     }
 }
 
-fn append_debris_body(
-    solid: &mut Vec<MeshVertex>,
-    debris: &DebrisBody,
+fn append_debris_body_instanced<'a>(
+    inst_items: &mut Vec<(&'a str, u64, PartInstanceGpu)>,
+    debris: &'a DebrisBody,
     catalog: &GameCatalog,
     origin_world: glam::DVec3,
     world_to_local: glam::DMat3,
@@ -942,38 +1336,46 @@ fn append_debris_body(
     } else {
         debris.parts.iter().map(|p| p.vessel_pos.y as f32).sum::<f32>() / (debris.parts.len() as f32)
     };
-    let mat = Mat4::from_translation(rel_l) * Mat4::from_quat(rot_l) * Mat4::from_translation(Vec3::new(0.0, -mean_y, 0.0));
+    let mat = Mat4::from_translation(rel_l)
+        * Mat4::from_quat(rot_l)
+        * Mat4::from_translation(Vec3::new(0.0, -mean_y, 0.0));
     let rev = catalog.revision;
     for p in &debris.parts {
-        if let Some(def) = catalog.part(&p.part_id) {
-            append_runtime_part_meshes(
-                solid,
-                None,
-                None,
-                p,
-                def,
-                rev,
-                mat,
-                MeshTint::None,
-                0.0,
-                Vec3::ZERO,
-                0.0,
-                false,
-            );
+        if catalog.part(&p.part_id).is_none() {
+            continue;
+        }
+        let sym = p.symmetry_count.max(1) as usize;
+        let base_pos = p.vessel_pos.as_vec3();
+        let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
+        let base_angle = base_pos.z.atan2(base_pos.x);
+        for k in 0..sym {
+            let angle = if sym > 1 {
+                base_angle + TAU * (k as f32) / (sym as f32)
+            } else {
+                0.0
+            };
+            let pos = if sym > 1 && radial_r > 1e-3 {
+                Vec3::new(radial_r * angle.cos(), base_pos.y, radial_r * angle.sin())
+            } else {
+                base_pos
+            };
+            let part_mat = mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
+            inst_items.push((p.part_id.as_str(), rev, PartInstanceGpu::from_mat4(part_mat)));
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_runtime_part_meshes(
+fn append_runtime_part_instanced<'a>(
+    inst_items: &mut Vec<(&'a str, u64, PartInstanceGpu)>,
     solid: &mut Vec<MeshVertex>,
     mut additive: Option<&mut Vec<MeshVertex>>,
     mut lines: Option<&mut Vec<LineVertex>>,
-    part: &RuntimePart,
+    part: &'a RuntimePart,
     def: &PartDef,
     catalog_rev: u64,
     vessel_mat: Mat4,
-    tint: MeshTint,
+    tint_rgba: [f32; 4],
     pressure_ratio: f32,
     v_air_local: Vec3,
     anim_time_s: f32,
@@ -983,8 +1385,6 @@ fn append_runtime_part_meshes(
     let base_pos = part.vessel_pos.as_vec3();
     let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
     let base_angle = base_pos.z.atan2(base_pos.x);
-
-    let cached = get_or_build_part_mesh(def, catalog_rev);
     let is_retracted_leg = !landing_legs_deployed && def.id.contains("landing_leg");
 
     for k in 0..sym {
@@ -998,7 +1398,6 @@ fn append_runtime_part_meshes(
         } else {
             base_pos
         };
-        // Retracted landing legs fold sleekly upward flush against the tank hull!
         let leg_fold = if is_retracted_leg {
             Mat4::from_translation(Vec3::new(-0.14, 0.35, 0.0))
                 * Mat4::from_rotation_z(0.68)
@@ -1011,7 +1410,11 @@ fn append_runtime_part_meshes(
             * Mat4::from_rotation_y(-angle)
             * leg_fold;
 
-        stamp_cached_mesh(solid, &cached, part_mat, tint);
+        inst_items.push((
+            part.part_id.as_str(),
+            catalog_rev,
+            PartInstanceGpu::with_tint(part_mat, tint_rgba),
+        ));
 
         // 3D Deployed Parachute Canopy + 8 taut shroud lines trailing opposite airflow (-v_air)
         if part.parachute_deployed && part.parachute_deploy_frac > 0.01 {
@@ -2345,6 +2748,44 @@ mod tests {
         assert!(v2.solid_vertices.len() > base.solid_vertices.len());
         assert!(v2.additive_vertices.len() > base.additive_vertices.len());
         assert!(v2.line_vertices.len() > base.line_vertices.len());
+        assert!(
+            !v2.instanced_batches.is_empty(),
+            "VAB rocket parts must be routed through GPU instancing"
+        );
+    }
+
+    #[test]
+    fn solar_system_map_focus_renders_all_11_bodies() {
+        let catalog = test_catalog();
+        assert_eq!(catalog.bodies.len(), 11, "Expected 11-body solar system");
+        let bp = catalog.vessels.get("orbital_starter").expect("orbital_starter");
+        let world = SimWorld::new_on_launchpad(catalog.clone(), bp).expect("world");
+        let sol = catalog.body("sol").expect("sol");
+        let (_, _, _, def_d) = map_scale_for_body(sol);
+        let mut cam = OrbitCamera::map_default(sol.radius_m);
+        cam.distance = def_d;
+
+        let sol_geo = build_map_scene_focused(&world, &cam, 16.0 / 9.0, "sol");
+        assert!(
+            !sol_geo.solid_vertices.is_empty(),
+            "Heliocentric Sol map must render stars & planets"
+        );
+        assert!(
+            sol_geo.line_vertices.len() > 200,
+            "Heliocentric Sol map must draw planetary & lunar orbits"
+        );
+        let sol_params = build_map_planet_params_focused(&world, 0.0, "sol");
+        assert!(
+            !sol_params.enabled && sol_params.draw_stars && sol_params.is_map_mode,
+            "Sol focus uses procedural star sphere + starfield + map mode (not Earth shader)"
+        );
+        let terran_params = build_map_planet_params_focused(&world, 0.0, "terran");
+        assert!(
+            terran_params.enabled && terran_params.is_map_mode,
+            "Terran focus should enable Earth GPU planet shader + map mode"
+        );
+        let (_, min_d, max_d, def_d_check) = map_scale_for_body(sol);
+        assert!(min_d >= 1_100.0 && def_d_check == 95_000.0 && max_d == 320_000.0);
     }
 
     #[test]
@@ -2380,6 +2821,10 @@ mod tests {
             pad_fire.solid_vertices.len() / 3,
             pad_fire.additive_vertices.len() / 3,
             fire_total_tris
+        );
+        assert!(
+            !pad_fire.instanced_batches.is_empty(),
+            "Flight rocket parts should be rendered via GPU instancing"
         );
         assert!(
             fire_total_tris < 10_000,

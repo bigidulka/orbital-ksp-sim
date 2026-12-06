@@ -3,11 +3,42 @@
 //! Zero heap allocations, zero locks, and zero external assets: every sample is
 //! computed in real time from physical flight telemetry and procedural one-shot voices.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_1_PI, PI, TAU};
 
 use crate::{AudioTelemetry, SoundEvent};
 
 const MAX_VOICES: usize = 16;
+/// Control-rate decimation block size (32 samples @ 48 kHz = 1.5 kHz control update rate).
+const CTRL_BLOCK_SIZE: u32 = 32;
+
+/// Fast Padé approximant for `tanh(x)` clamped cleanly to `[-1.0, 1.0]` for `|x| > 3.0`.
+#[inline]
+fn fast_tanh(x: f32) -> f32 {
+    if x >= 3.0 {
+        1.0
+    } else if x <= -3.0 {
+        -1.0
+    } else {
+        let x2 = x * x;
+        x * (27.0 + x2) / (27.0 + 9.0 * x2)
+    }
+}
+
+/// Compute one-pole smoothing alpha for cutoff frequency `cutoff_hz` at `sample_rate`.
+#[inline]
+fn one_pole_alpha(cutoff_hz: f32, sample_rate: f32) -> f32 {
+    let fc = cutoff_hz.clamp(5.0, sample_rate * 0.45);
+    1.0 - (-TAU * fc / sample_rate).exp()
+}
+
+/// Compute Chamberlin SVF `(f, damp)` coefficients for `(cutoff_hz, q)` at `sample_rate`.
+#[inline]
+fn svf_coeffs(cutoff_hz: f32, q: f32, sample_rate: f32) -> (f32, f32) {
+    let fc = cutoff_hz.clamp(18.0, sample_rate * 0.30);
+    let f = (2.0 * (PI * fc / sample_rate).sin()).min(0.85);
+    let damp = (1.0 / q.max(0.55)).clamp(0.08, 1.8);
+    (f, damp)
+}
 
 /// Fast deterministic 64-bit xorshift PRNG (zero allocations, audio-callback safe).
 #[derive(Debug, Clone)]
@@ -87,11 +118,20 @@ struct OnePole {
 
 impl OnePole {
     #[inline]
-    fn lowpass(&mut self, input: f32, cutoff_hz: f32, sample_rate: f32) -> f32 {
-        let fc = cutoff_hz.clamp(5.0, sample_rate * 0.45);
-        let alpha = 1.0 - (-TAU * fc / sample_rate).exp();
+    fn lowpass_alpha(&mut self, input: f32, alpha: f32) -> f32 {
         self.z1 += alpha * (input - self.z1);
         self.z1
+    }
+
+    #[inline]
+    fn highpass_alpha(&mut self, input: f32, alpha: f32) -> f32 {
+        input - self.lowpass_alpha(input, alpha)
+    }
+
+    #[inline]
+    fn lowpass(&mut self, input: f32, cutoff_hz: f32, sample_rate: f32) -> f32 {
+        let alpha = one_pole_alpha(cutoff_hz, sample_rate);
+        self.lowpass_alpha(input, alpha)
     }
 
     #[inline]
@@ -110,13 +150,9 @@ struct SvFilter {
 }
 
 impl SvFilter {
-    /// Returns `(lowpass, bandpass, highpass)`.
+    /// Process one sample using precomputed `(f, damp)` coefficients.
     #[inline]
-    fn process(&mut self, input: f32, cutoff_hz: f32, q: f32, sample_rate: f32) -> (f32, f32, f32) {
-        let fc = cutoff_hz.clamp(18.0, sample_rate * 0.30);
-        let f = (2.0 * (std::f32::consts::PI * fc / sample_rate).sin()).min(0.85);
-        let damp = (1.0 / q.max(0.55)).clamp(0.08, 1.8);
-
+    fn process_coeffs(&mut self, input: f32, f: f32, damp: f32) -> (f32, f32, f32) {
         let high = input - self.low - damp * self.band;
         self.band += f * high;
         self.low += f * self.band;
@@ -129,6 +165,13 @@ impl SvFilter {
         }
 
         (self.low, self.band, high)
+    }
+
+    /// Returns `(lowpass, bandpass, highpass)`.
+    #[inline]
+    fn process(&mut self, input: f32, cutoff_hz: f32, q: f32, sample_rate: f32) -> (f32, f32, f32) {
+        let (f, damp) = svf_coeffs(cutoff_hz, q, sample_rate);
+        self.process_coeffs(input, f, damp)
     }
 }
 
@@ -759,6 +802,33 @@ impl VoiceKind {
 /// `cpal` audio callback or directly in headless unit tests without audio hardware.
 pub struct RocketSynth {
     sample_rate: f32,
+    dt: f32,
+    k_ctrl: f32,
+    k_gain: f32,
+    dc_r: f32,
+    crackle_decay: f32,
+    heat_decay: f32,
+    hangar_lp_alpha: f32,
+    rcs_hp_alpha: f32,
+    rcs_svf_f: f32,
+    rcs_svf_damp: f32,
+    heat_hp_alpha: f32,
+
+    // Control-rate cached dynamic curves & filter coefficients (updated every 32 samples)
+    ctrl_countdown: u32,
+    c_atmo_curve: f32,
+    c_thrust_gain: f32,
+    c_sub_svf_f: f32,
+    c_sub_svf_damp: f32,
+    c_crackle_svf_f: f32,
+    c_crackle_svf_damp: f32,
+    c_engine_atmo_alpha: f32,
+    c_transonic_peak: f32,
+    c_aero_svf_f: f32,
+    c_aero_svf_damp: f32,
+    c_heat_svf_f: f32,
+    c_heat_svf_damp: f32,
+
     rng: XorShift64,
 
     // Target telemetry
@@ -820,8 +890,43 @@ impl RocketSynth {
     /// Creates a new deterministic synthesizer at the given sample rate (Hz).
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.clamp(8_000.0, 192_000.0);
-        Self {
+        let dt = 1.0 / sr;
+        let k_ctrl = 1.0 - (-dt / 0.025).exp();
+        let k_gain = 1.0 - (-dt / 0.010).exp();
+        let dc_r = 1.0 - (TAU * 5.0 / sr).min(0.05);
+        let crackle_decay = (-dt * 42.0).exp();
+        let heat_decay = (-dt * 65.0).exp();
+        let hangar_lp_alpha = one_pole_alpha(190.0, sr);
+        let rcs_hp_alpha = one_pole_alpha(2200.0, sr);
+        let (rcs_svf_f, rcs_svf_damp) = svf_coeffs(3800.0, 1.2, sr);
+        let heat_hp_alpha = one_pole_alpha(2600.0, sr);
+
+        let mut synth = Self {
             sample_rate: sr,
+            dt,
+            k_ctrl,
+            k_gain,
+            dc_r,
+            crackle_decay,
+            heat_decay,
+            hangar_lp_alpha,
+            rcs_hp_alpha,
+            rcs_svf_f,
+            rcs_svf_damp,
+            heat_hp_alpha,
+            ctrl_countdown: 0,
+            c_atmo_curve: 1.0,
+            c_thrust_gain: 0.0,
+            c_sub_svf_f: 0.01,
+            c_sub_svf_damp: 1.0 / 1.35,
+            c_crackle_svf_f: 0.05,
+            c_crackle_svf_damp: 1.0 / 1.25,
+            c_engine_atmo_alpha: one_pole_alpha(6540.0, sr),
+            c_transonic_peak: 0.0,
+            c_aero_svf_f: 0.05,
+            c_aero_svf_damp: 1.0 / 1.1,
+            c_heat_svf_f: 0.15,
+            c_heat_svf_damp: 1.0 / 1.5,
             rng: XorShift64::new(0xA5A5_1337_C0DE_5EED),
             target: AudioTelemetry {
                 master_volume: 1.0,
@@ -860,7 +965,47 @@ impl RocketSynth {
             dc_x1: 0.0,
             dc_y1: 0.0,
             voices: [const { None }; MAX_VOICES],
-        }
+        };
+        synth.refresh_control_coeffs();
+        synth
+    }
+
+    /// Recomputes slow control-rate curves and dynamic filter coefficients (~1.5 kHz).
+    #[inline]
+    fn refresh_control_coeffs(&mut self) {
+        let sr = self.sample_rate;
+        let power = self.s_thrust;
+        let atmo = self.s_atmo;
+
+        self.c_atmo_curve = atmo.powf(0.65);
+        self.c_thrust_gain = power.powf(0.75);
+
+        let sub_cutoff = 45.0 + 135.0 * power;
+        let (sub_f, sub_d) = svf_coeffs(sub_cutoff, 1.35, sr);
+        self.c_sub_svf_f = sub_f;
+        self.c_sub_svf_damp = sub_d;
+
+        let crackle_fc = 250.0 + 650.0 * (0.4 + 0.6 * power);
+        let (cr_f, cr_d) = svf_coeffs(crackle_fc, 1.25, sr);
+        self.c_crackle_svf_f = cr_f;
+        self.c_crackle_svf_damp = cr_d;
+
+        let cutoff_hz = 140.0 + 6400.0 * atmo * atmo;
+        self.c_engine_atmo_alpha = one_pole_alpha(cutoff_hz, sr);
+
+        let mach_dist = (self.s_mach - 1.05) / 0.25;
+        let transonic_peak = (-0.5 * mach_dist * mach_dist).exp();
+        self.c_transonic_peak = transonic_peak;
+
+        let center_hz = (240.0 + 950.0 * self.s_q + 420.0 * transonic_peak).clamp(180.0, 2600.0);
+        let q_res = 1.1 + 1.1 * transonic_peak;
+        let (aero_f, aero_d) = svf_coeffs(center_hz, q_res, sr);
+        self.c_aero_svf_f = aero_f;
+        self.c_aero_svf_damp = aero_d;
+
+        let (heat_f, heat_d) = svf_coeffs(1100.0 + 1600.0 * self.s_heat, 1.5, sr);
+        self.c_heat_svf_f = heat_f;
+        self.c_heat_svf_damp = heat_d;
     }
 
     /// Returns the synthesizer sample rate in Hz.
@@ -984,11 +1129,9 @@ impl RocketSynth {
     /// Renders a single mono sample in `[-1.0, 1.0]`.
     pub fn next_sample(&mut self) -> f32 {
         let sr = self.sample_rate;
-        let dt = 1.0 / sr;
-
-        // Exponential per-sample smoothing (~25 ms time constant for controls, ~10 ms for mute/gain)
-        let k_ctrl = 1.0 - (-dt / 0.025).exp();
-        let k_gain = 1.0 - (-dt / 0.010).exp();
+        let dt = self.dt;
+        let k_ctrl = self.k_ctrl;
+        let k_gain = self.k_gain;
 
         self.s_throttle += k_ctrl * (self.target.throttle - self.s_throttle);
         self.s_thrust += k_ctrl * (self.target.thrust_fraction - self.s_thrust);
@@ -1015,6 +1158,14 @@ impl RocketSynth {
         };
         self.s_master_gain += k_gain * (gain_target - self.s_master_gain);
 
+        // Update slow nonlinear curves & dynamic filter coefficients at control rate (every 32 samples)
+        if self.ctrl_countdown == 0 {
+            self.refresh_control_coeffs();
+            self.ctrl_countdown = CTRL_BLOCK_SIZE - 1;
+        } else {
+            self.ctrl_countdown -= 1;
+        }
+
         // Automatic transonic Mach 1.0 shock thump (when flying in atmosphere)
         if self.mach_cooldown > 0.0 {
             self.mach_cooldown = (self.mach_cooldown - dt).max(0.0);
@@ -1039,17 +1190,17 @@ impl RocketSynth {
         // 1. Flight continuous layers (engine roar, Max-Q aero buffet, reentry plasma, RCS)
         let mut flight_mix = 0.0;
         if self.s_flight_active > 1e-5 {
-            flight_mix += self.render_engine_roar(dt, sr);
-            flight_mix += self.render_aero_buffet(dt, sr);
-            flight_mix += self.render_reentry_heat(dt, sr);
-            flight_mix += self.render_rcs_hiss(sr);
+            flight_mix += self.render_engine_roar(dt);
+            flight_mix += self.render_aero_buffet(dt);
+            flight_mix += self.render_reentry_heat();
+            flight_mix += self.render_rcs_hiss();
             flight_mix *= self.s_flight_active;
         }
 
         // 2. VAB hangar ambient ventilation hum
         let mut hangar_mix = 0.0;
         if self.s_hangar > 1e-5 {
-            hangar_mix = self.render_hangar_ambient(dt, sr) * self.s_hangar;
+            hangar_mix = self.render_hangar_ambient(dt) * self.s_hangar;
         }
 
         // 3. One-shot procedural voices
@@ -1078,8 +1229,7 @@ impl RocketSynth {
         let raw = flight_mix + hangar_mix + world_voices + ui_voices;
 
         // Subtle DC blocker (~5 Hz high-pass)
-        let dc_r = 1.0 - (TAU * 5.0 / sr).min(0.05);
-        let dc_clean = raw - self.dc_x1 + dc_r * self.dc_y1;
+        let dc_clean = raw - self.dc_x1 + self.dc_r * self.dc_y1;
         self.dc_x1 = raw;
         self.dc_y1 = if dc_clean.is_finite() { dc_clean } else { 0.0 };
 
@@ -1089,10 +1239,9 @@ impl RocketSynth {
         }
 
         let scaled = dc_clean * self.s_master_gain;
-        // Soft-clipping limiter: guarantees |out| <= 1.0 and smooth saturation
-        let limited = scaled.tanh();
-        if limited.is_finite() {
-            limited.clamp(-1.0, 1.0)
+        // Fast Padé soft-clipping limiter: guarantees |out| <= 1.0 and smooth saturation
+        if scaled.is_finite() {
+            fast_tanh(scaled)
         } else {
             0.0
         }
@@ -1137,7 +1286,7 @@ impl RocketSynth {
     /// - Shock-diamond crackling burst modulator (250–900 Hz bandpass)
     /// - Subtle turbopump whine harmonic
     /// - Smooth atmospheric low-pass + attenuation down to ~140 Hz hull rumble in vacuum
-    fn render_engine_roar(&mut self, dt: f32, sr: f32) -> f32 {
+    fn render_engine_roar(&mut self, dt: f32) -> f32 {
         // Sound power strictly follows actual active thrust (throttle only colors timbre when thrust > 0)
         let power = self.s_thrust;
         if power <= 1e-4 {
@@ -1150,55 +1299,54 @@ impl RocketSynth {
         // Leaky brown noise integrator for deep rocket chest rumble
         self.brown_state = (self.brown_state * 0.985 + white * 0.14).clamp(-1.5, 1.5);
 
-        // Resonant sub-bass low-pass (45..180 Hz scaled by thrust)
-        let sub_cutoff = 45.0 + 135.0 * power;
-        let (sub_lp, _, _) = self.sub_svf.process(self.brown_state * 0.8 + pink * 0.6, sub_cutoff, 1.35, sr);
+        // Resonant sub-bass low-pass (45..180 Hz scaled by thrust, coeffs cached at control rate)
+        let (sub_lp, _, _) = self.sub_svf.process_coeffs(
+            self.brown_state * 0.8 + pink * 0.6,
+            self.c_sub_svf_f,
+            self.c_sub_svf_damp,
+        );
 
         // Shock-diamond crackling bursts (250..900 Hz)
         self.crackle_lfo_phase = (self.crackle_lfo_phase + TAU * (14.0 + 22.0 * power) * dt) % TAU;
         if self.rng.next_unipolar() > 0.965 - 0.045 * power {
             self.crackle_env = (self.crackle_env + 0.65 + 0.35 * self.rng.next_unipolar()).min(1.6);
         }
-        self.crackle_env *= (-dt * 42.0).exp();
+        self.crackle_env *= self.crackle_decay;
         let crackle_mod = 0.35 + 0.65 * self.crackle_env + 0.25 * self.crackle_lfo_phase.sin().abs();
-        let crackle_fc = 250.0 + 650.0 * (0.4 + 0.6 * power);
-        let (_, crackle_bp, _) = self.crackle_svf.process(pink * 1.4 + white * 0.5, crackle_fc, 1.25, sr);
+        let (_, crackle_bp, _) = self.crackle_svf.process_coeffs(
+            pink * 1.4 + white * 0.5,
+            self.c_crackle_svf_f,
+            self.c_crackle_svf_damp,
+        );
         let crackle = crackle_bp * crackle_mod;
 
         // Subtle turbopump sine+triangle harmonic whine (320..980 Hz)
         let turbine_hz = 320.0 + 660.0 * (0.3 * self.s_throttle + 0.7 * self.s_thrust);
         self.turbine_phase = (self.turbine_phase + TAU * turbine_hz * dt) % TAU;
-        let tri = (2.0 / std::f32::consts::PI) * self.turbine_phase.sin().asin();
+        let tri = 1.0 - 2.0 * (self.turbine_phase * FRAC_1_PI - 1.0).abs();
         let turbine = (self.turbine_phase.sin() * 0.6 + tri * 0.4) * 0.055 * power;
 
-        // Real space acoustics:
-        // External high-energy roar & crackle scale with atmospheric density,
-        // and the atmospheric low-pass drops from ~6500 Hz at sea level to ~140 Hz in vacuum,
-        // leaving only muffled hull-conducted structural vibration in space.
-        let atmo = self.s_atmo;
-        let atmo_curve = atmo.powf(0.65);
-
+        // Real space acoustics (curves & LP alpha updated at 1.5 kHz control rate)
+        let atmo_curve = self.c_atmo_curve;
         let external_roar = (sub_lp * 0.85 + crackle * 0.95 + pink * 0.35) * atmo_curve;
         let hull_rumble = (sub_lp * 0.55 + turbine * 0.9) * (0.28 + 0.35 * atmo_curve);
 
-        let cutoff_hz = 140.0 + 6400.0 * atmo * atmo;
-        let filtered_ext = self.engine_atmo_lp.lowpass(external_roar + turbine * atmo_curve, cutoff_hz, sr);
+        let filtered_ext = self
+            .engine_atmo_lp
+            .lowpass_alpha(external_roar + turbine * atmo_curve, self.c_engine_atmo_alpha);
 
-        let thrust_gain = power.powf(0.75);
-        (filtered_ext + hull_rumble) * thrust_gain * 0.85
+        (filtered_ext + hull_rumble) * self.c_thrust_gain * 0.85
     }
 
     /// Aerodynamic wind & Max-Q buffet noise, peaking through the transonic regime (Mach 0.9–1.2).
-    fn render_aero_buffet(&mut self, dt: f32, sr: f32) -> f32 {
+    fn render_aero_buffet(&mut self, dt: f32) -> f32 {
         let q = self.s_q;
         let atmo = self.s_atmo;
         if q <= 1e-4 || atmo <= 1e-4 {
             return 0.0;
         }
 
-        // Gaussian transonic peak centered around Mach 1.05
-        let mach_dist = (self.s_mach - 1.05) / 0.25;
-        let transonic_peak = (-0.5 * mach_dist * mach_dist).exp();
+        let transonic_peak = self.c_transonic_peak;
 
         // Low-frequency structural buffet modulation (7–16 Hz)
         self.aero_buffet_phase =
@@ -1206,16 +1354,16 @@ impl RocketSynth {
         let buffet_mod = 0.72 + 0.28 * self.aero_buffet_phase.sin() * (0.4 + 0.6 * transonic_peak);
 
         let white = self.rng.next_bipolar();
-        let center_hz = (240.0 + 950.0 * q + 420.0 * transonic_peak).clamp(180.0, 2600.0);
-        let q_res = 1.1 + 1.1 * transonic_peak;
-        let (lp, bp, _) = self.aero_svf.process(white, center_hz, q_res, sr);
+        let (lp, bp, _) = self
+            .aero_svf
+            .process_coeffs(white, self.c_aero_svf_f, self.c_aero_svf_damp);
 
         let wind = bp * 0.75 + lp * (0.45 + 0.40 * transonic_peak);
         wind * buffet_mod * q * (0.35 + 0.65 * atmo) * (0.55 + 0.55 * transonic_peak) * 0.65
     }
 
     /// Reentry aerothermal plasma crackle & ionized hiss.
-    fn render_reentry_heat(&mut self, dt: f32, sr: f32) -> f32 {
+    fn render_reentry_heat(&mut self) -> f32 {
         let heat = self.s_heat;
         if heat <= 1e-4 {
             return 0.0;
@@ -1224,32 +1372,36 @@ impl RocketSynth {
         if self.rng.next_unipolar() > 0.975 - 0.05 * heat {
             self.heat_crackle_env = (self.heat_crackle_env + 0.8).min(1.5);
         }
-        self.heat_crackle_env *= (-dt * 65.0).exp();
+        self.heat_crackle_env *= self.heat_decay;
 
-        let (_, bp, _) = self.heat_svf.process(white, 1100.0 + 1600.0 * heat, 1.5, sr);
-        let sizzle = self.heat_hp.highpass(white, 2600.0, sr) * self.heat_crackle_env;
+        let (_, bp, _) = self
+            .heat_svf
+            .process_coeffs(white, self.c_heat_svf_f, self.c_heat_svf_damp);
+        let sizzle = self.heat_hp.highpass_alpha(white, self.heat_hp_alpha) * self.heat_crackle_env;
 
         (bp * 0.45 + sizzle * 0.65) * heat * heat * 0.55
     }
 
     /// Cold-gas nitrogen RCS thruster high-pressure hiss.
-    fn render_rcs_hiss(&mut self, sr: f32) -> f32 {
+    fn render_rcs_hiss(&mut self) -> f32 {
         let rcs = self.s_rcs;
         if rcs <= 1e-4 {
             return 0.0;
         }
         let white = self.rng.next_bipolar();
-        let hp = self.rcs_hp.highpass(white, 2200.0, sr);
-        let (_, bp, _) = self.rcs_svf.process(hp, 3800.0, 1.2, sr);
+        let hp = self.rcs_hp.highpass_alpha(white, self.rcs_hp_alpha);
+        let (_, bp, _) = self
+            .rcs_svf
+            .process_coeffs(hp, self.rcs_svf_f, self.rcs_svf_damp);
         // Audible via hull valve conduction even in vacuum
         let atmo_boost = 0.55 + 0.45 * self.s_atmo;
         (bp * 0.7 + hp * 0.25) * rcs * atmo_boost * 0.32
     }
 
     /// Subtle Vehicle Assembly Building ambient HVAC ventilation hum.
-    fn render_hangar_ambient(&mut self, dt: f32, sr: f32) -> f32 {
+    fn render_hangar_ambient(&mut self, dt: f32) -> f32 {
         let white = self.rng.next_bipolar();
-        let air = self.hangar_lp.lowpass(white, 190.0, sr);
+        let air = self.hangar_lp.lowpass_alpha(white, self.hangar_lp_alpha);
         self.hangar_p1 = (self.hangar_p1 + TAU * 60.0 * dt) % TAU;
         self.hangar_p2 = (self.hangar_p2 + TAU * 120.0 * dt) % TAU;
         let hum = self.hangar_p1.sin() * 0.014 + self.hangar_p2.sin() * 0.006;

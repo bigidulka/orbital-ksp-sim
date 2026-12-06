@@ -131,32 +131,81 @@ pub struct PartInstanceBatch {
     pub instances: Vec<PartInstanceGpu>,
 }
 
-/// Group arbitrary `(part_id, catalog_rev, PartInstanceGpu)` entries into minimal draw batches.
+/// Group arbitrary `(part_id, catalog_rev, PartInstanceGpu)` entries into `batches`, reusing
+/// existing `Vec<PartInstanceBatch>` slots and their inner `Vec<PartInstanceGpu>` capacities!
 ///
-/// All instances sharing `(part_id, catalog_rev)` are coalesced into a single [`PartInstanceBatch`],
-/// preserving deterministic first-seen order so 500 identical parts collapse into 1 GPU draw call.
-pub fn build_instanced_batches<'a, I>(items: I) -> Vec<PartInstanceBatch>
+/// - Clears each existing batch's `instances` (preserving its heap capacity and `part_id` `String`).
+/// - Uses linear scan directly over `batches` while `batches.len() <= 32` (zero `HashMap`, zero
+///   `String::to_owned()` on cache hit!), falling back to a small `HashMap<(&str, u64), usize>`
+///   only when > 32 distinct part types appear in one frame.
+/// - Preserves unused slots with `instances.is_empty()` across frames (`upload_frame_instances`
+///   skips empty batches cleanly, so `part_id` allocations & `Vec` capacities stay warm).
+#[allow(dead_code)]
+pub fn build_instanced_batches_into<'a, I>(items: I, batches: &mut Vec<PartInstanceBatch>)
 where
     I: IntoIterator<Item = (&'a str, u64, PartInstanceGpu)>,
 {
-    let mut index_by_key: HashMap<(String, u64), usize> = HashMap::new();
-    let mut batches: Vec<PartInstanceBatch> = Vec::new();
+    for batch in batches.iter_mut() {
+        batch.instances.clear();
+    }
+
+    let mut fallback_index: Option<HashMap<(&'a str, u64), usize>> = None;
 
     for (part_id, catalog_rev, instance) in items {
-        let key = (part_id.to_owned(), catalog_rev);
-        if let Some(&idx) = index_by_key.get(&key) {
-            batches[idx].instances.push(instance);
+        if let Some(map) = fallback_index.as_mut() {
+            if let Some(&idx) = map.get(&(part_id, catalog_rev)) {
+                batches[idx].instances.push(instance);
+            } else if let Some(idx) = batches
+                .iter()
+                .position(|b| b.catalog_rev == catalog_rev && b.part_id == part_id)
+            {
+                map.insert((part_id, catalog_rev), idx);
+                batches[idx].instances.push(instance);
+            } else {
+                let idx = batches.len();
+                batches.push(PartInstanceBatch {
+                    part_id: part_id.to_owned(),
+                    catalog_rev,
+                    instances: vec![instance],
+                });
+                map.insert((part_id, catalog_rev), idx);
+            }
+            continue;
+        }
+
+        if let Some(batch) = batches
+            .iter_mut()
+            .find(|b| b.catalog_rev == catalog_rev && b.part_id == part_id)
+        {
+            batch.instances.push(instance);
         } else {
             let idx = batches.len();
-            index_by_key.insert(key, idx);
             batches.push(PartInstanceBatch {
                 part_id: part_id.to_owned(),
                 catalog_rev,
                 instances: vec![instance],
             });
+            if batches.len() > 32 {
+                let mut map: HashMap<(&'a str, u64), usize> =
+                    HashMap::with_capacity(batches.len() * 2);
+                map.insert((part_id, catalog_rev), idx);
+                fallback_index = Some(map);
+            }
         }
     }
+}
 
+/// Group arbitrary `(part_id, catalog_rev, PartInstanceGpu)` entries into minimal draw batches.
+///
+/// All instances sharing `(part_id, catalog_rev)` are coalesced into a single [`PartInstanceBatch`],
+/// preserving deterministic first-seen order so 500 identical parts collapse into 1 GPU draw call.
+#[allow(dead_code)]
+pub fn build_instanced_batches<'a, I>(items: I) -> Vec<PartInstanceBatch>
+where
+    I: IntoIterator<Item = (&'a str, u64, PartInstanceGpu)>,
+{
+    let mut batches = Vec::new();
+    build_instanced_batches_into(items, &mut batches);
     batches
 }
 
@@ -210,8 +259,13 @@ out vec4 v_light_space_pos;
 void main() {
     vec4 world_pos4 = a_model * vec4(a_pos, 1.0);
     vec3 world_pos = world_pos4.xyz;
-    // Cofactor / inverse-transpose of upper 3x3 handles uniform & non-uniform scale cleanly
-    mat3 normal_mat = transpose(inverse(mat3(a_model)));
+    // Exact cofactor/adjugate of upper 3x3 handles uniform & non-uniform scale cleanly
+    // (e.g. retracted landing_leg) with zero determinant division (3x cheaper than inverse(mat3)!)
+    mat3 m = mat3(a_model);
+    vec3 c0 = cross(m[1], m[2]);
+    vec3 c1 = cross(m[2], m[0]);
+    vec3 c2 = cross(m[0], m[1]);
+    mat3 normal_mat = mat3(c0, c1, c2);
     vec3 world_n = normalize(normal_mat * a_normal);
 
     v_world_pos = world_pos;
@@ -307,26 +361,53 @@ vec3 sample_env_ibl(vec3 r_dir, float roughness, vec3 sun_dir, vec3 up_dir, floa
     float sp = clamp(space_blend, 0.0, 1.0);
     float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir));
 
-    vec3 atmo_zenith  = vec3(0.14, 0.36, 0.76) * (0.35 + 0.65 * sun_lit);
-    vec3 atmo_horizon = vec3(0.66, 0.80, 0.96) * (0.30 + 0.70 * sun_lit);
-    vec3 atmo_ground  = vec3(0.16, 0.19, 0.15) * (0.25 + 0.75 * sun_lit);
-    float h_band = exp(-abs(r_up) * mix(11.0, 2.4, blur));
-    vec3 atmo_env = mix(atmo_ground, atmo_zenith, smoothstep(-0.08 - blur * 0.2, 0.12 + blur * 0.25, r_up));
-    atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.86 - blur * 0.28));
+    vec3 atmo_env = vec3(0.0);
+    if (sp < 0.999) {
+        vec3 atmo_zenith  = vec3(0.14, 0.36, 0.76) * (0.35 + 0.65 * sun_lit);
+        vec3 atmo_horizon = vec3(0.66, 0.80, 0.96) * (0.30 + 0.70 * sun_lit);
+        vec3 atmo_ground  = vec3(0.16, 0.19, 0.15) * (0.25 + 0.75 * sun_lit);
+        float h_band = exp(-abs(r_up) * mix(11.0, 2.4, blur));
+        atmo_env = mix(atmo_ground, atmo_zenith, smoothstep(-0.08 - blur * 0.2, 0.12 + blur * 0.25, r_up));
+        atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.86 - blur * 0.28));
+    }
 
-    vec3 space_sky = vec3(0.012, 0.018, 0.032);
-    float cloud_swirl = smoothstep(0.35, 0.75, 0.5 + 0.5 * sin(r_dir.x * 5.2 + r_dir.z * 3.8));
-    vec3 earth_ocean = mix(vec3(0.08, 0.20, 0.44), vec3(0.32, 0.62, 1.06), sun_lit);
-    vec3 earth_cloud = mix(vec3(0.16, 0.26, 0.42), vec3(0.76, 0.86, 0.98), sun_lit);
-    vec3 earth_hemi = mix(earth_ocean, earth_cloud, cloud_swirl * (0.38 * (1.0 - blur * 0.6)));
-    float limb_glow = exp(-abs(r_up + 0.16) * mix(12.0, 3.0, blur)) * (0.35 + 0.65 * sun_lit);
-    vec3 orbit_env = mix(earth_hemi, space_sky, smoothstep(-0.22 - blur * 0.22, 0.04 + blur * 0.22, r_up));
-    orbit_env += vec3(0.46, 0.78, 1.22) * limb_glow * (0.82 - blur * 0.35);
+    vec3 orbit_env = vec3(0.0);
+    if (sp > 0.001) {
+        vec3 space_sky = vec3(0.012, 0.018, 0.032);
+        float cloud_swirl = smoothstep(0.35, 0.75, 0.5 + 0.5 * sin(r_dir.x * 5.2 + r_dir.z * 3.8));
+        vec3 earth_ocean = mix(vec3(0.08, 0.20, 0.44), vec3(0.32, 0.62, 1.06), sun_lit);
+        vec3 earth_cloud = mix(vec3(0.16, 0.26, 0.42), vec3(0.76, 0.86, 0.98), sun_lit);
+        vec3 earth_hemi = mix(earth_ocean, earth_cloud, cloud_swirl * (0.38 * (1.0 - blur * 0.6)));
+        float limb_glow = exp(-abs(r_up + 0.16) * mix(12.0, 3.0, blur)) * (0.35 + 0.65 * sun_lit);
+        orbit_env = mix(earth_hemi, space_sky, smoothstep(-0.22 - blur * 0.22, 0.04 + blur * 0.22, r_up));
+        orbit_env += vec3(0.46, 0.78, 1.22) * limb_glow * (0.82 - blur * 0.35);
+    }
 
     vec3 env = mix(atmo_env, orbit_env, sp);
     float sun_exp = mix(110.0, 10.0, blur);
     env += vec3(1.55, 1.46, 1.32) * pow(r_sun, sun_exp) * mix(1.25, 0.18, blur);
     return env;
+}
+
+// Fast analytical hemisphere diffuse IBL (skips expensive trig/exp/pow in diffuse irradiance)
+vec3 sample_env_diffuse_hemi(vec3 n_dir, vec3 sun_dir, vec3 up_dir, float space_blend) {
+    float n_up = dot(n_dir, up_dir);
+    float t_up = smoothstep(-0.55, 0.65, n_up);
+    if (space_blend < -0.5) {
+        vec3 floor_col = vec3(0.27, 0.28, 0.30);
+        vec3 ceil_col  = vec3(0.56, 0.61, 0.68);
+        return mix(floor_col, ceil_col, t_up);
+    }
+    float sp = clamp(space_blend, 0.0, 1.0);
+    float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir));
+    vec3 atmo_g = vec3(0.18, 0.21, 0.17) * (0.25 + 0.75 * sun_lit);
+    vec3 atmo_s = vec3(0.32, 0.52, 0.84) * (0.32 + 0.68 * sun_lit);
+    vec3 atmo_d = mix(atmo_g, atmo_s, t_up);
+
+    vec3 earth_d = mix(vec3(0.10, 0.22, 0.46), vec3(0.42, 0.68, 1.04), sun_lit);
+    vec3 space_d = vec3(0.015, 0.022, 0.038);
+    vec3 orbit_d = mix(earth_d, space_d, smoothstep(-0.35, 0.35, n_up));
+    return mix(atmo_d, orbit_d, sp);
 }
 
 // Procedural aerospace sheet-metal panel seams, rivets, and brushed grain on one 2D projection plane
@@ -470,13 +551,14 @@ void main() {
 
     if (detail_lod > 0.01) {
         vec3 bw = abs(n);
-        bw = pow(bw, vec3(4.0));
+        vec3 bw2 = bw * bw;
+        bw = bw2 * bw2;
         bw /= max(bw.x + bw.y + bw.z, 1e-5);
 
-        vec4 dx_p = panel_detail_2d(v_local_pos.zy, metallic);
-        vec4 dy_p = panel_detail_2d(v_local_pos.xz, metallic);
-        vec4 dz_p = panel_detail_2d(v_local_pos.xy, metallic);
-        vec4 det = dx_p * bw.x + dy_p * bw.y + dz_p * bw.z;
+        vec4 det = vec4(0.0);
+        if (bw.x > 0.04) det += panel_detail_2d(v_local_pos.zy, metallic) * bw.x;
+        if (bw.y > 0.04) det += panel_detail_2d(v_local_pos.xz, metallic) * bw.y;
+        if (bw.z > 0.04) det += panel_detail_2d(v_local_pos.xy, metallic) * bw.z;
 
         float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(n.y)) * 0.65;
         float sat_damp = 1.0 - smoothstep(0.22, 0.58, sat) * 0.78;
@@ -534,7 +616,9 @@ void main() {
     float g_smith = g_v * g_l;
 
     vec3 f0 = mix(vec3(0.045), albedo * 0.88 + vec3(0.12), metallic);
-    vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vdoth, 5.0);
+    float omvh = 1.0 - vdoth;
+    float omvh2 = omvh * omvh;
+    vec3 fresnel = f0 + (1.0 - f0) * (omvh2 * omvh2 * omvh);
 
     vec3 spec_brdf = (d_ggx * g_smith * fresnel) / max(4.0 * ndotv * ndotl, 0.02);
     vec3 spec_clamped = min(spec_brdf, vec3(mix(2.2, 4.2, u_hdr_enabled)));
@@ -560,17 +644,19 @@ void main() {
     }
 
     // Subtle secondary rim highlight along sunlit metallic silhouettes
-    float fresnel_view = pow(1.0 - ndotv, 4.0);
+    float omnv = 1.0 - ndotv;
+    float omnv2 = omnv * omnv;
+    float fresnel_view = omnv2 * omnv2;
     float rim_sun = smoothstep(-0.25, 0.55, ndotl_raw);
     vec3 rim_light = mix(vec3(0.42, 0.68, 1.0), sun_color, 0.55)
         * fresnel_view * rim_sun * (0.14 + 0.24 * metallic) * (0.35 + 0.65 * shadow);
 
-    // --- Analytic Procedural IBL Diffuse & Specular Environment Reflections ---
+    // --- Analytic Procedural IBL Diffuse (fast hemisphere) & Specular Environment Reflections ---
     vec3 r_dir = reflect(-v, shaded_n);
-    vec3 env_diffuse = sample_env_ibl(shaded_n, 0.92, l, up_dir, u_space_blend);
+    vec3 env_diffuse = sample_env_diffuse_hemi(shaded_n, l, up_dir, u_space_blend);
     vec3 env_spec    = sample_env_ibl(r_dir, roughness, l, up_dir, u_space_blend);
 
-    vec3 fresnel_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+    vec3 fresnel_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * (fresnel_view * omnv);
     vec3 ambient = albedo * env_diffuse * (0.58 * (1.0 - metallic * 0.55)) * micro_ao;
     ambient += fresnel_ibl * env_spec * mix(0.28, 0.78, metallic) * (1.0 - roughness * 0.55) * micro_ao;
 
@@ -633,8 +719,10 @@ struct GpuPartMesh {
 ///
 /// Owns:
 /// - `shadow_program` + `solid_program` (GLSL 330 core instanced shaders)
-/// - `instance_vbo`: shared streaming per-instance buffer (`GL_STREAM_DRAW`, divisor `1`)
-/// - `mesh_cache`: persistent `GL_STATIC_DRAW` VBO+VAO per `(part_id, catalog_rev)` with automatic
+/// - `instance_vbo`: shared streaming per-instance buffer (`GL_STREAM_DRAW`, divisor `1`),
+///   uploaded ONCE per frame via buffer orphaning with per-batch vertex attribute offsets
+///   (zero mid-frame offset-0 overwrites / zero Mesa Intel Iris pipeline stalls!)
+/// - `mesh_cache`: O(1) zero-alloc `HashMap<String, (u64, GpuPartMesh)>` with automatic
 ///   stale-revision eviction on TOML hot-reload.
 pub struct InstancedPartGfx {
     shadow_program: glow::Program,
@@ -643,7 +731,11 @@ pub struct InstancedPartGfx {
     solid_uniforms: InstancedSolidUniforms,
     instance_vbo: glow::Buffer,
     instance_vbo_cap: Cell<usize>,
-    mesh_cache: RefCell<HashMap<(String, u64), GpuPartMesh>>,
+    /// Reusable per-frame staging buffer so all batches upload in ONE orphaned transfer.
+    frame_instances: RefCell<Vec<PartInstanceGpu>>,
+    /// Per-batch `(batch_idx, byte_offset, instance_count)` slices into `instance_vbo` for the current frame.
+    frame_slices: RefCell<Vec<(usize, i32, i32)>>,
+    mesh_cache: RefCell<HashMap<String, (u64, GpuPartMesh)>>,
     latest_catalog_rev: Cell<u64>,
 }
 
@@ -700,6 +792,8 @@ impl InstancedPartGfx {
                 solid_uniforms,
                 instance_vbo,
                 instance_vbo_cap: Cell::new(0),
+                frame_instances: RefCell::new(Vec::with_capacity(256)),
+                frame_slices: RefCell::new(Vec::with_capacity(32)),
                 mesh_cache: RefCell::new(HashMap::new()),
                 latest_catalog_rev: Cell::new(0),
             })
@@ -712,20 +806,16 @@ impl InstancedPartGfx {
         self.mesh_cache.borrow().len()
     }
 
-    /// Check whether `(part_id, catalog_rev)` is already uploaded to the GPU cache.
+    /// Check whether `(part_id, catalog_rev)` is already uploaded to the GPU cache (O(1) zero-alloc).
     #[allow(dead_code)]
     pub fn has_mesh(&self, part_id: &str, catalog_rev: u64) -> bool {
         let cache = self.mesh_cache.borrow();
-        // Avoid allocating when checking membership via linear scan? HashMap lookup on owned tuple
-        // is fine when rare, or callers simply call `ensure_mesh` directly.
-        cache
-            .iter()
-            .any(|((id, rev), _)| *rev == catalog_rev && id == part_id)
+        matches!(cache.get(part_id), Some((rev, _)) if *rev == catalog_rev)
     }
 
     /// Upload a static local-space part mesh to the GPU **once** per `(part_id, catalog_rev)`.
     ///
-    /// - Subsequent calls for the same `(part_id, catalog_rev)` are O(1) no-ops (zero GPU upload).
+    /// - Subsequent calls for the same `(part_id, catalog_rev)` are O(1) zero-alloc no-ops.
     /// - When `catalog_rev` advances (TOML hot-reload `R`), all stale-revision VAOs/VBOs are
     ///   automatically destroyed and evicted from GPU memory.
     pub fn ensure_mesh(
@@ -739,13 +829,10 @@ impl InstancedPartGfx {
             return;
         }
 
-        // Fast-path check before mutating or allocating a String key
+        // Fast-path O(1) zero-alloc check before mutating
         {
             let cache = self.mesh_cache.borrow();
-            if cache
-                .iter()
-                .any(|((id, rev), _)| *rev == catalog_rev && id == part_id)
-            {
+            if matches!(cache.get(part_id), Some((rev, _)) if *rev == catalog_rev) {
                 return;
             }
         }
@@ -757,8 +844,7 @@ impl InstancedPartGfx {
         }
 
         let mut cache = self.mesh_cache.borrow_mut();
-        let key = (part_id.to_owned(), catalog_rev);
-        if cache.contains_key(&key) {
+        if matches!(cache.get(part_id), Some((rev, _)) if *rev == catalog_rev) {
             return;
         }
 
@@ -796,29 +882,25 @@ impl InstancedPartGfx {
             // Per-instance streaming attributes (divisor = 1) bound to shared `self.instance_vbo`:
             // loc 3..=6 = a_model (mat4 = 4x vec4), loc 7 = a_tint (vec4)
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
-            let i_stride = size_of::<PartInstanceGpu>() as i32;
-            for col in 0..4_u32 {
-                let loc = 3 + col;
-                let offset = (col as i32) * 16;
-                gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, i_stride, offset);
-                gl.vertex_attrib_divisor(loc, 1);
-            }
-            gl.enable_vertex_attrib_array(7);
-            gl.vertex_attrib_pointer_f32(7, 4, glow::FLOAT, false, i_stride, 64);
-            gl.vertex_attrib_divisor(7, 1);
+            bind_instance_attribs_at_offset(gl, 0);
 
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_vertex_array(None);
 
-            cache.insert(
-                key,
-                GpuPartMesh {
-                    vao,
-                    vbo,
-                    vertex_count: vertices.len() as i32,
-                },
-            );
+            if let Some((_, old_mesh)) = cache.insert(
+                part_id.to_owned(),
+                (
+                    catalog_rev,
+                    GpuPartMesh {
+                        vao,
+                        vbo,
+                        vertex_count: vertices.len() as i32,
+                    },
+                ),
+            ) {
+                gl.delete_vertex_array(old_mesh.vao);
+                gl.delete_buffer(old_mesh.vbo);
+            }
         }
     }
 
@@ -826,8 +908,8 @@ impl InstancedPartGfx {
     pub fn purge_stale_revisions(&self, gl: &glow::Context, active_rev: u64) {
         let mut cache = self.mesh_cache.borrow_mut();
         unsafe {
-            cache.retain(|&(_, rev), mesh| {
-                if rev != active_rev {
+            cache.retain(|_, (rev, mesh)| {
+                if *rev != active_rev {
                     gl.delete_vertex_array(mesh.vao);
                     gl.delete_buffer(mesh.vbo);
                     false
@@ -835,6 +917,61 @@ impl InstancedPartGfx {
                     true
                 }
             });
+        }
+    }
+
+    /// Upload ALL instances across all batches for the frame into `instance_vbo` in ONE orphaned
+    /// buffer upload. Must be called once at the start of the frame before `draw_shadow_pass` /
+    /// `draw_solid_pass` so neither pass ever overwrites `instance_vbo` mid-frame!
+    pub fn upload_frame_instances(&self, gl: &glow::Context, batches: &[PartInstanceBatch]) {
+        let mut flat = self.frame_instances.borrow_mut();
+        let mut slices = self.frame_slices.borrow_mut();
+        flat.clear();
+        slices.clear();
+
+        if batches.is_empty() {
+            return;
+        }
+
+        if let Some(max_rev) = batches.iter().map(|b| b.catalog_rev).max() {
+            if max_rev > self.latest_catalog_rev.get() {
+                self.purge_stale_revisions(gl, max_rev);
+                self.latest_catalog_rev.set(max_rev);
+            }
+        }
+
+        let cache = self.mesh_cache.borrow();
+        if cache.is_empty() {
+            return;
+        }
+
+        let elem_bytes = size_of::<PartInstanceGpu>();
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            if batch.instances.is_empty() {
+                continue;
+            }
+            let Some((rev, mesh)) = cache.get(batch.part_id.as_str()) else {
+                continue;
+            };
+            if *rev != batch.catalog_rev || mesh.vertex_count <= 0 {
+                continue;
+            }
+            let byte_offset = (flat.len() * elem_bytes) as i32;
+            let count = batch.instances.len() as i32;
+            flat.extend_from_slice(&batch.instances);
+            slices.push((batch_idx, byte_offset, count));
+        }
+
+        if !flat.is_empty() {
+            unsafe {
+                upload_instance_buffer_orphaned(
+                    gl,
+                    self.instance_vbo,
+                    &self.instance_vbo_cap,
+                    bytemuck::cast_slice(&flat),
+                );
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            }
         }
     }
 
@@ -852,14 +989,15 @@ impl InstancedPartGfx {
             return;
         }
 
-        // Auto-purge stale revisions if a newer catalog_rev appears in the incoming batches
-        if let Some(max_rev) = batches.iter().map(|b| b.catalog_rev).max() {
-            if max_rev > self.latest_catalog_rev.get() {
-                self.purge_stale_revisions(gl, max_rev);
-                self.latest_catalog_rev.set(max_rev);
-            }
+        // Fallback upload if caller didn't pre-upload for this frame
+        if self.frame_slices.borrow().is_empty() {
+            self.upload_frame_instances(gl, batches);
         }
 
+        let slices = self.frame_slices.borrow();
+        if slices.is_empty() {
+            return;
+        }
         let cache = self.mesh_cache.borrow();
         if cache.is_empty() {
             return;
@@ -872,30 +1010,21 @@ impl InstancedPartGfx {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, &lvp);
             }
 
-            for batch in batches {
-                if batch.instances.is_empty() {
-                    continue;
-                }
-                let Some(mesh) = find_cached_mesh(&cache, &batch.part_id, batch.catalog_rev) else {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            for &(batch_idx, byte_offset, count) in slices.iter() {
+                let Some(batch) = batches.get(batch_idx) else {
                     continue;
                 };
-                if mesh.vertex_count <= 0 {
+                let Some((rev, mesh)) = cache.get(batch.part_id.as_str()) else {
+                    continue;
+                };
+                if *rev != batch.catalog_rev || mesh.vertex_count <= 0 {
                     continue;
                 }
 
-                upload_instance_buffer(
-                    gl,
-                    self.instance_vbo,
-                    &self.instance_vbo_cap,
-                    bytemuck::cast_slice(&batch.instances),
-                );
                 gl.bind_vertex_array(Some(mesh.vao));
-                gl.draw_arrays_instanced(
-                    glow::TRIANGLES,
-                    0,
-                    mesh.vertex_count,
-                    batch.instances.len() as i32,
-                );
+                bind_instance_attribs_at_offset(gl, byte_offset);
+                gl.draw_arrays_instanced(glow::TRIANGLES, 0, mesh.vertex_count, count);
             }
 
             gl.bind_vertex_array(None);
@@ -927,13 +1056,15 @@ impl InstancedPartGfx {
             return;
         }
 
-        if let Some(max_rev) = batches.iter().map(|b| b.catalog_rev).max() {
-            if max_rev > self.latest_catalog_rev.get() {
-                self.purge_stale_revisions(gl, max_rev);
-                self.latest_catalog_rev.set(max_rev);
-            }
+        // Fallback upload if caller didn't pre-upload for this frame (e.g. shadow pass skipped)
+        if self.frame_slices.borrow().is_empty() {
+            self.upload_frame_instances(gl, batches);
         }
 
+        let slices = self.frame_slices.borrow();
+        if slices.is_empty() {
+            return;
+        }
         let cache = self.mesh_cache.borrow();
         if cache.is_empty() {
             return;
@@ -1009,30 +1140,21 @@ impl InstancedPartGfx {
                 gl.uniform_1_i32(Some(loc), 3);
             }
 
-            for batch in batches {
-                if batch.instances.is_empty() {
-                    continue;
-                }
-                let Some(mesh) = find_cached_mesh(&cache, &batch.part_id, batch.catalog_rev) else {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            for &(batch_idx, byte_offset, count) in slices.iter() {
+                let Some(batch) = batches.get(batch_idx) else {
                     continue;
                 };
-                if mesh.vertex_count <= 0 {
+                let Some((rev, mesh)) = cache.get(batch.part_id.as_str()) else {
+                    continue;
+                };
+                if *rev != batch.catalog_rev || mesh.vertex_count <= 0 {
                     continue;
                 }
 
-                upload_instance_buffer(
-                    gl,
-                    self.instance_vbo,
-                    &self.instance_vbo_cap,
-                    bytemuck::cast_slice(&batch.instances),
-                );
                 gl.bind_vertex_array(Some(mesh.vao));
-                gl.draw_arrays_instanced(
-                    glow::TRIANGLES,
-                    0,
-                    mesh.vertex_count,
-                    batch.instances.len() as i32,
-                );
+                bind_instance_attribs_at_offset(gl, byte_offset);
+                gl.draw_arrays_instanced(glow::TRIANGLES, 0, mesh.vertex_count, count);
             }
 
             gl.bind_vertex_array(None);
@@ -1043,11 +1165,17 @@ impl InstancedPartGfx {
         }
     }
 
+    /// Clear cached per-frame instance slice metadata (called at end of frame so next frame always
+    /// uploads fresh transforms even if a caller calls `draw_solid_pass` directly).
+    pub fn end_frame(&self) {
+        self.frame_slices.borrow_mut().clear();
+    }
+
     /// Cleanly delete all cached GPU mesh VAOs/VBOs, the shared instance VBO, and shader programs.
     pub fn destroy(&self, gl: &glow::Context) {
         let mut cache = self.mesh_cache.borrow_mut();
         unsafe {
-            for (_, mesh) in cache.drain() {
+            for (_, (_, mesh)) in cache.drain() {
                 gl.delete_vertex_array(mesh.vao);
                 gl.delete_buffer(mesh.vbo);
             }
@@ -1058,24 +1186,28 @@ impl InstancedPartGfx {
     }
 }
 
+/// Bind per-instance attribute pointers (`loc 3..=7`) on the currently bound VAO + `instance_vbo`
+/// starting at `base_byte_offset`.
 #[inline]
-fn find_cached_mesh<'a>(
-    cache: &'a HashMap<(String, u64), GpuPartMesh>,
-    part_id: &str,
-    catalog_rev: u64,
-) -> Option<&'a GpuPartMesh> {
-    // Avoid per-draw String allocation on hot path for typical small part-type caches (10..64 entries);
-    // HashMap linear scan over ~20 entries is faster than heap-allocating a lookup String.
-    cache
-        .iter()
-        .find(|((id, rev), _)| *rev == catalog_rev && id == part_id)
-        .map(|(_, mesh)| mesh)
+unsafe fn bind_instance_attribs_at_offset(gl: &glow::Context, base_byte_offset: i32) {
+    let i_stride = size_of::<PartInstanceGpu>() as i32;
+    for col in 0..4_u32 {
+        let loc = 3 + col;
+        let offset = base_byte_offset + (col as i32) * 16;
+        gl.enable_vertex_attrib_array(loc);
+        gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, i_stride, offset);
+        gl.vertex_attrib_divisor(loc, 1);
+    }
+    gl.enable_vertex_attrib_array(7);
+    gl.vertex_attrib_pointer_f32(7, 4, glow::FLOAT, false, i_stride, base_byte_offset + 64);
+    gl.vertex_attrib_divisor(7, 1);
 }
 
-/// Stream per-instance bytes into `vbo`, growing capacity with `STREAM_DRAW` only when needed.
-/// Uses buffer orphaning (`buffer_data_size` with `STREAM_DRAW`) on growth to avoid GPU pipeline stalls.
+/// Stream ALL per-instance bytes for the frame into `vbo` using buffer orphaning
+/// (`glBufferData(NULL)` + `glBufferSubData`) so Mesa Intel Iris never stalls waiting for
+/// the previous frame's draws to retire!
 #[inline]
-unsafe fn upload_instance_buffer(
+unsafe fn upload_instance_buffer_orphaned(
     gl: &glow::Context,
     vbo: glow::Buffer,
     cap: &Cell<usize>,
@@ -1086,14 +1218,15 @@ unsafe fn upload_instance_buffer(
         return;
     }
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-    if len <= cap.get() {
-        gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+    let alloc_bytes = if len <= cap.get() {
+        cap.get()
     } else {
-        let alloc_bytes = len.next_power_of_two().max(4096);
-        gl.buffer_data_size(glow::ARRAY_BUFFER, alloc_bytes as i32, glow::STREAM_DRAW);
-        gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
-        cap.set(alloc_bytes);
-    }
+        let next = len.next_power_of_two().max(4096);
+        cap.set(next);
+        next
+    };
+    gl.buffer_data_size(glow::ARRAY_BUFFER, alloc_bytes as i32, glow::STREAM_DRAW);
+    gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
 }
 
 unsafe fn compile_instanced_program(
@@ -1208,5 +1341,46 @@ mod tests {
         assert_eq!(ghost_bad[3], TINT_MODE_GHOST);
         assert!(ghost_ok[1] > ghost_ok[0]);
         assert!(ghost_bad[0] > ghost_bad[1]);
+    }
+
+    #[test]
+    fn build_instanced_batches_into_reuses_capacity_and_handles_large_catalogs() {
+        let mut batches = Vec::new();
+        let m = Mat4::IDENTITY;
+        build_instanced_batches_into(
+            [
+                ("tank_a", 1, PartInstanceGpu::from_mat4(m)),
+                ("eng_b", 1, PartInstanceGpu::from_mat4(m)),
+                ("tank_a", 1, PartInstanceGpu::from_mat4(m)),
+            ],
+            &mut batches,
+        );
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].instances.len(), 2);
+        let ptr_before = batches[0].part_id.as_ptr();
+        let cap_before = batches[0].instances.capacity();
+
+        // Second frame with same keys reuses both String allocation and Vec capacity
+        build_instanced_batches_into(
+            [("tank_a", 1, PartInstanceGpu::from_mat4(m))],
+            &mut batches,
+        );
+        assert_eq!(batches[0].part_id.as_ptr(), ptr_before);
+        assert_eq!(batches[0].instances.capacity(), cap_before);
+        assert_eq!(batches[0].instances.len(), 1);
+        assert!(batches[1].instances.is_empty());
+
+        // >32 distinct part IDs exercises fallback HashMap path cleanly
+        let names: Vec<String> = (0..40).map(|i| format!("part_{i}")).collect();
+        let mut large_batches = Vec::new();
+        build_instanced_batches_into(
+            names
+                .iter()
+                .chain(names.iter())
+                .map(|s| (s.as_str(), 2, PartInstanceGpu::from_mat4(m))),
+            &mut large_batches,
+        );
+        assert_eq!(large_batches.len(), 40);
+        assert!(large_batches.iter().all(|b| b.instances.len() == 2));
     }
 }

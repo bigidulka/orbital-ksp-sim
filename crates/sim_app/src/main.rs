@@ -60,8 +60,9 @@ fn parse_start_scene(args: &[String]) -> Result<StartupScene, String> {
                 "ascent" | "flight" => Ok(StartupScene::Ascent),
                 "orbit" => Ok(StartupScene::Orbit),
                 "map" => Ok(StartupScene::Map),
+                "sol" | "solar" => Ok(StartupScene::SolarMap),
                 other => Err(format!(
-                    "Unknown --start-scene '{other}' (expected hangar|pad|ascent|orbit|map)"
+                    "Unknown --start-scene '{other}' (expected hangar|pad|liftoff|ascent|orbit|map|sol)"
                 )),
             };
         }

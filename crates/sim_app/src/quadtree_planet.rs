@@ -16,6 +16,7 @@ use crate::scene::MeshVertex;
 use glam::{DMat3, DVec3, Vec3};
 use sim_core::terrain_height_at;
 use sim_data::BodyDef;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -318,19 +319,73 @@ pub fn select_lod_leaves(
     leaves
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuadtreeCacheKey {
+    body_id: String,
+    cam_dir_q: [i32; 3],
+    cam_alt_q: i64,
+    max_depth: u8,
+    grid_res: usize,
+    max_leaves: usize,
+}
+
+/// Cached body-fixed terrain patch mesh (re-projected into floating-origin local space on cache hit).
+struct CachedQuadtreeEntry {
+    key: QuadtreeCacheKey,
+    /// Anchor position in body-fixed meters (subtracted before storing f32 offsets).
+    anchor_bf: DVec3,
+    /// Per-vertex offset from `anchor_bf` in body-fixed meters (`f32`), normal in body-fixed space, and color.
+    bf_verts: Vec<([f32; 3], [f32; 3], [f32; 4])>,
+}
+
+thread_local! {
+    static QUADTREE_CACHE: RefCell<Option<CachedQuadtreeEntry>> = const { RefCell::new(None) };
+}
+
+fn make_cache_key(
+    body: &BodyDef,
+    cam_body_fixed: DVec3,
+    max_depth: u8,
+    grid_res: usize,
+    max_leaves: usize,
+) -> QuadtreeCacheKey {
+    let cam_r = cam_body_fixed.length().max(1.0);
+    let cam_dir = cam_body_fixed / cam_r;
+    let alt_m = (cam_r - body.radius_m).max(0.0);
+    // Angular quantization step: ~12m surface motion on Selene (R=200km -> ~6e-5 rad) or ~15m on larger bodies,
+    // relaxing gracefully at higher altitudes so orbital flight reuses the cache heavily.
+    let step_m = (alt_m * 0.03).clamp(12.0, 4_000.0);
+    let inv_ang_step = (body.radius_m / step_m).clamp(50.0, 200_000.0);
+    let cam_dir_q = [
+        (cam_dir.x * inv_ang_step).round() as i32,
+        (cam_dir.y * inv_ang_step).round() as i32,
+        (cam_dir.z * inv_ang_step).round() as i32,
+    ];
+    let alt_step = (alt_m * 0.025).clamp(12.0, 2_500.0);
+    let cam_alt_q = (alt_m / alt_step).round() as i64;
+    QuadtreeCacheKey {
+        body_id: body.id.clone(),
+        cam_dir_q,
+        cam_alt_q,
+        max_depth,
+        grid_res,
+        max_leaves,
+    }
+}
+
 /// Build a complete adaptive CDLOD cube-sphere planetary surface mesh in the renderer's local
 /// floating-origin coordinate frame.
 ///
 /// - Converts `cam_local` back to `body_fixed` meters using `vessel_pos_w`, `world_to_local`, and
 ///   `body_rot_mat` (body-fixed -> world rotation).
-/// - Calls [`select_lod_leaves`] to choose adaptive patches up to `max_depth` and `max_leaves`.
+/// - Uses a thread-local body-fixed quadtree cache keyed by `(body_id, quantized_cam_dir,
+///   quantized_alt)` so flying slowly over airless moons like `Selene` avoids regenerating 4,840+
+///   `terrain_height_at` samples every frame while still re-projecting cleanly into the vessel's
+///   live floating-origin frame with full `f64` precision.
 /// - Evaluates [`sim_core::terrain_height_at`] at every grid vertex (100% single source of truth
 ///   with `sim_core` surface collision physics!) and adds subtle edge skirts to seal T-junctions
 ///   between adjacent LOD levels.
-/// - Computes smooth analytical-finite-difference normals from the displaced patch grid and applies
-///   body-appropriate shading (crisp lunar regolith/crater-rim/mare contrast on airless bodies like
-///   `Selene`; ocean/beach/coastal-plain/highland biomes on atmospheric bodies like `Terran`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn build_quadtree_surface_mesh(
     body: &BodyDef,
     pad_up_body_fixed: DVec3,
@@ -342,6 +397,37 @@ pub fn build_quadtree_surface_mesh(
     grid_res: usize,
     max_leaves: usize,
 ) -> Vec<MeshVertex> {
+    let mut out = Vec::new();
+    append_quadtree_surface_mesh(
+        &mut out,
+        body,
+        pad_up_body_fixed,
+        body_rot_mat,
+        vessel_pos_w,
+        world_to_local,
+        cam_local,
+        max_depth,
+        grid_res,
+        max_leaves,
+    );
+    out
+}
+
+/// Append the adaptive CDLOD cube-sphere planetary surface mesh directly into `out`, reusing a
+/// thread-local body-fixed vertex cache when camera motion is below the quantization threshold.
+#[allow(clippy::too_many_arguments)]
+pub fn append_quadtree_surface_mesh(
+    out: &mut Vec<MeshVertex>,
+    body: &BodyDef,
+    pad_up_body_fixed: DVec3,
+    body_rot_mat: DMat3,
+    vessel_pos_w: DVec3,
+    world_to_local: DMat3,
+    cam_local: Vec3,
+    max_depth: u8,
+    grid_res: usize,
+    max_leaves: usize,
+) {
     let res = grid_res.clamp(2, 64);
     let body_rot_inv = body_rot_mat.transpose();
     let local_to_world = world_to_local.transpose();
@@ -349,6 +435,41 @@ pub fn build_quadtree_surface_mesh(
     // Reconstruct camera position in body-fixed meters with full f64 precision
     let cam_world = vessel_pos_w + local_to_world * cam_local.as_dvec3();
     let cam_body_fixed = body_rot_inv * cam_world;
+    let cache_key = make_cache_key(body, cam_body_fixed, max_depth, res, max_leaves);
+
+    let bf_to_local_d = world_to_local * body_rot_mat;
+    let bf_to_local_f = glam::Mat3::from_cols(
+        bf_to_local_d.x_axis.as_vec3(),
+        bf_to_local_d.y_axis.as_vec3(),
+        bf_to_local_d.z_axis.as_vec3(),
+    );
+
+    // Fast path: reuse cached body-fixed vertices and re-project into current vessel floating-origin frame
+    let hit = QUADTREE_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(entry) = borrow.as_ref() else {
+            return false;
+        };
+        if entry.key != cache_key {
+            return false;
+        }
+        let anchor_w = body_rot_mat * entry.anchor_bf;
+        let anchor_rel_local = (world_to_local * (anchor_w - vessel_pos_w)).as_vec3();
+        out.reserve(entry.bf_verts.len());
+        for &(rel_bf, n_bf, col) in &entry.bf_verts {
+            let p_l = anchor_rel_local + bf_to_local_f * Vec3::from_array(rel_bf);
+            let n_l = (bf_to_local_f * Vec3::from_array(n_bf)).normalize_or(Vec3::Y);
+            out.push(MeshVertex {
+                pos: p_l.to_array(),
+                normal: n_l.to_array(),
+                color: col,
+            });
+        }
+        true
+    });
+    if hit {
+        return;
+    }
 
     let leaves = select_lod_leaves(
         cam_body_fixed,
@@ -362,21 +483,21 @@ pub fn build_quadtree_surface_mesh(
     let is_airless = body.atmosphere.is_none() && body.launch_site.is_none();
 
     let verts_per_patch = res * res * 6 + res * 4 * 6;
-    let mut out = Vec::with_capacity(leaves.len() * verts_per_patch);
+    let total_est = leaves.len() * verts_per_patch;
+    let mut bf_verts: Vec<([f32; 3], [f32; 3], [f32; 4])> = Vec::with_capacity(total_est);
 
+    let anchor_bf = body_rot_inv * vessel_pos_w;
     let side = res + 1;
-    let mut grid_pos_local = vec![Vec3::ZERO; side * side];
+    let mut grid_pos_bf_rel = vec![Vec3::ZERO; side * side];
     let mut grid_dir_bf = vec![DVec3::X; side * side];
     let mut grid_height = vec![0.0_f64; side * side];
-    let mut grid_normals = vec![Vec3::Y; side * side];
+    let mut grid_normals_bf = vec![Vec3::Y; side * side];
     let mut grid_colors = vec![[0.5_f32, 0.5, 0.5, 0.0]; side * side];
-
-    let bf_to_local_mat = world_to_local * body_rot_mat;
 
     for leaf in &leaves {
         let step = leaf.size / (res as f64);
 
-        // 1. Sample unified terrain elevation in f64 and transform into local floating-origin f32
+        // 1. Sample unified terrain elevation in f64 relative to body-fixed anchor
         for iy in 0..side {
             let v = leaf.v0 + (iy as f64) * step;
             for ix in 0..side {
@@ -386,16 +507,14 @@ pub fn build_quadtree_surface_mesh(
                 let dir_bf = cube_uv_to_unit_sphere(leaf.face, u, v);
                 let h_m = terrain_height_at(body, dir_bf, pad_dir);
                 let pos_bf = dir_bf * (body.radius_m + h_m);
-                let pos_w = body_rot_mat * pos_bf;
-                let rel_local = (world_to_local * (pos_w - vessel_pos_w)).as_vec3();
 
                 grid_dir_bf[idx] = dir_bf;
                 grid_height[idx] = h_m;
-                grid_pos_local[idx] = rel_local;
+                grid_pos_bf_rel[idx] = (pos_bf - anchor_bf).as_vec3();
             }
         }
 
-        // 2. Compute smooth per-vertex normals from neighboring displaced grid points (central diff)
+        // 2. Compute smooth per-vertex normals in body-fixed space (central diff)
         for iy in 0..side {
             let iy0 = iy.saturating_sub(1);
             let iy1 = (iy + 1).min(res);
@@ -404,24 +523,22 @@ pub fn build_quadtree_surface_mesh(
                 let ix1 = (ix + 1).min(res);
                 let idx = iy * side + ix;
 
-                let du = grid_pos_local[iy * side + ix1] - grid_pos_local[iy * side + ix0];
-                let dv = grid_pos_local[iy1 * side + ix] - grid_pos_local[iy0 * side + ix];
-                let up_local = (bf_to_local_mat * grid_dir_bf[idx])
-                    .as_vec3()
-                    .normalize_or(Vec3::Y);
+                let du = grid_pos_bf_rel[iy * side + ix1] - grid_pos_bf_rel[iy * side + ix0];
+                let dv = grid_pos_bf_rel[iy1 * side + ix] - grid_pos_bf_rel[iy0 * side + ix];
+                let up_bf = grid_dir_bf[idx].as_vec3().normalize_or(Vec3::Y);
 
                 let mut n = du.cross(dv);
                 if n.length_squared() < 1e-12 {
-                    n = up_local;
+                    n = up_bf;
                 } else {
                     n = n.normalize();
-                    if n.dot(up_local) < 0.0 {
+                    if n.dot(up_bf) < 0.0 {
                         n = -n;
                     }
                 }
-                grid_normals[idx] = n;
+                grid_normals_bf[idx] = n;
 
-                let slope = (1.0 - n.dot(up_local).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let slope = (1.0 - n.dot(up_bf).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                 grid_colors[idx] = shade_surface_vertex(
                     body,
                     grid_dir_bf[idx],
@@ -433,7 +550,7 @@ pub fn build_quadtree_surface_mesh(
             }
         }
 
-        // 3. Emit main patch grid triangles (outward CCW winding)
+        // 3. Emit main patch grid triangles in body-fixed space
         for iy in 0..res {
             for ix in 0..res {
                 let i00 = iy * side + ix;
@@ -441,10 +558,10 @@ pub fn build_quadtree_surface_mesh(
                 let i01 = (iy + 1) * side + ix;
                 let i11 = (iy + 1) * side + (ix + 1);
 
-                push_quad(
-                    &mut out,
-                    &grid_pos_local,
-                    &grid_normals,
+                push_quad_bf(
+                    &mut bf_verts,
+                    &grid_pos_bf_rel,
+                    &grid_normals_bf,
                     &grid_colors,
                     i00,
                     i10,
@@ -454,29 +571,47 @@ pub fn build_quadtree_surface_mesh(
             }
         }
 
-        // 4. Emit subtle downward skirts along the 4 patch edges to prevent T-junction cracks
-        // between neighboring LOD levels (depth scales gently with patch arc size).
+        // 4. Emit downward edge skirts in body-fixed space
         let skirt_depth_m = (leaf.arc_size_m(body.radius_m) * 0.012).clamp(0.8, 320.0) as f32;
-        emit_patch_skirts(
-            &mut out,
+        emit_patch_skirts_bf(
+            &mut bf_verts,
             res,
             side,
             skirt_depth_m,
-            bf_to_local_mat,
             &grid_dir_bf,
-            &grid_pos_local,
-            &grid_normals,
+            &grid_pos_bf_rel,
+            &grid_normals_bf,
             &grid_colors,
         );
     }
 
-    out
+    // Project newly built body-fixed vertices into caller's floating-origin output buffer
+    let anchor_w = body_rot_mat * anchor_bf;
+    let anchor_rel_local = (world_to_local * (anchor_w - vessel_pos_w)).as_vec3();
+    out.reserve(bf_verts.len());
+    for &(rel_bf, n_bf, col) in &bf_verts {
+        let p_l = anchor_rel_local + bf_to_local_f * Vec3::from_array(rel_bf);
+        let n_l = (bf_to_local_f * Vec3::from_array(n_bf)).normalize_or(Vec3::Y);
+        out.push(MeshVertex {
+            pos: p_l.to_array(),
+            normal: n_l.to_array(),
+            color: col,
+        });
+    }
+
+    QUADTREE_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedQuadtreeEntry {
+            key: cache_key,
+            anchor_bf,
+            bf_verts,
+        });
+    });
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn push_quad(
-    out: &mut Vec<MeshVertex>,
+fn push_quad_bf(
+    out: &mut Vec<([f32; 3], [f32; 3], [f32; 4])>,
     pos: &[Vec3],
     norm: &[Vec3],
     col: &[[f32; 4]],
@@ -485,99 +620,60 @@ fn push_quad(
     i11: usize,
     i01: usize,
 ) {
-    let v00 = MeshVertex {
-        pos: pos[i00].to_array(),
-        normal: norm[i00].to_array(),
-        color: col[i00],
-    };
-    let v10 = MeshVertex {
-        pos: pos[i10].to_array(),
-        normal: norm[i10].to_array(),
-        color: col[i10],
-    };
-    let v11 = MeshVertex {
-        pos: pos[i11].to_array(),
-        normal: norm[i11].to_array(),
-        color: col[i11],
-    };
-    let v01 = MeshVertex {
-        pos: pos[i01].to_array(),
-        normal: norm[i01].to_array(),
-        color: col[i01],
-    };
+    let v00 = (pos[i00].to_array(), norm[i00].to_array(), col[i00]);
+    let v10 = (pos[i10].to_array(), norm[i10].to_array(), col[i10]);
+    let v11 = (pos[i11].to_array(), norm[i11].to_array(), col[i11]);
+    let v01 = (pos[i01].to_array(), norm[i01].to_array(), col[i01]);
     out.push(v00);
     out.push(v10);
     out.push(v11);
-
     out.push(v00);
     out.push(v11);
     out.push(v01);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_patch_skirts(
-    out: &mut Vec<MeshVertex>,
+fn emit_patch_skirts_bf(
+    out: &mut Vec<([f32; 3], [f32; 3], [f32; 4])>,
     res: usize,
     side: usize,
     skirt_depth: f32,
-    bf_to_local: DMat3,
     dir_bf: &[DVec3],
     pos: &[Vec3],
     norm: &[Vec3],
     col: &[[f32; 4]],
 ) {
     let mut emit_edge = |a: usize, b: usize| {
-        let up_a = (bf_to_local * dir_bf[a]).as_vec3().normalize_or(Vec3::Y);
-        let up_b = (bf_to_local * dir_bf[b]).as_vec3().normalize_or(Vec3::Y);
+        let up_a = dir_bf[a].as_vec3().normalize_or(Vec3::Y);
+        let up_b = dir_bf[b].as_vec3().normalize_or(Vec3::Y);
         let pa = pos[a];
         let pb = pos[b];
         let pa_s = pa - up_a * skirt_depth;
         let pb_s = pb - up_b * skirt_depth;
 
-        let va = MeshVertex {
-            pos: pa.to_array(),
-            normal: norm[a].to_array(),
-            color: col[a],
-        };
-        let vb = MeshVertex {
-            pos: pb.to_array(),
-            normal: norm[b].to_array(),
-            color: col[b],
-        };
-        let va_s = MeshVertex {
-            pos: pa_s.to_array(),
-            normal: norm[a].to_array(),
-            color: col[a],
-        };
-        let vb_s = MeshVertex {
-            pos: pb_s.to_array(),
-            normal: norm[b].to_array(),
-            color: col[b],
-        };
+        let va = (pa.to_array(), norm[a].to_array(), col[a]);
+        let vb = (pb.to_array(), norm[b].to_array(), col[b]);
+        let va_s = (pa_s.to_array(), norm[a].to_array(), col[a]);
+        let vb_s = (pb_s.to_array(), norm[b].to_array(), col[b]);
 
         out.push(va);
         out.push(va_s);
         out.push(vb_s);
-
         out.push(va);
         out.push(vb_s);
         out.push(vb);
     };
 
-    // Bottom edge (iy = 0, ix = 0..res)
     for ix in 0..res {
         emit_edge(ix, ix + 1);
     }
-    // Top edge (iy = res, ix = 0..res)
     let top_row = res * side;
     for ix in 0..res {
         emit_edge(top_row + ix + 1, top_row + ix);
     }
-    // Left edge (ix = 0, iy = 0..res)
     for iy in 0..res {
         emit_edge((iy + 1) * side, iy * side);
     }
-    // Right edge (ix = res, iy = 0..res)
     for iy in 0..res {
         emit_edge(iy * side + res, (iy + 1) * side + res);
     }
