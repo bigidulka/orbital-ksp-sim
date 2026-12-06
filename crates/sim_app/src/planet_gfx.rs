@@ -1,6 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 use glow::HasContext;
+use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 use std::mem::size_of;
 
@@ -88,10 +89,11 @@ uniform vec3 u_sun_dir;
 uniform vec3 u_local_up;
 uniform float u_altitude_norm;
 uniform float u_planet_enabled;
+uniform float u_time_s;
 
 out vec4 frag_color;
 
-// Compact 3D value noise for subtle Milky Way galactic dust lanes
+// Compact 3D value noise for Milky Way dust lanes and high-altitude cirrus veil
 float hash31(vec3 p) {
     p = fract(p * vec3(443.8975, 397.2973, 491.1871));
     p += dot(p, p.yzx + 19.19);
@@ -132,6 +134,35 @@ float fbm3(vec3 p) {
     return v;
 }
 
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm_cirrus(vec2 p) {
+    float v = 0.0;
+    float a = 0.52;
+    mat2 rot = mat2(0.84, -0.54, 0.54, 0.84);
+    for (int i = 0; i < 4; ++i) {
+        v += a * vnoise2(p);
+        p = rot * p * 2.08 + vec2(9.2, -5.4);
+        a *= 0.48;
+    }
+    return v;
+}
+
 void main() {
     vec4 ray_h = u_inv_vp_centered * vec4(v_ndc, 0.0, 1.0);
     vec3 dir = normalize(ray_h.xyz / max(abs(ray_h.w), 1e-6) * sign(ray_h.w));
@@ -148,50 +179,99 @@ void main() {
     float mw_dust = smoothstep(0.36, 0.72, fbm3(dir * 11.5 - vec3(2.4, 0.8, 3.1)));
     float mw_core = pow(max(dot(dir, normalize(vec3(-0.75, 0.14, -0.64))), 0.0), 4.0);
 
-    vec3 space_col = vec3(0.005, 0.007, 0.015);
-    vec3 mw_tint = mix(vec3(0.055, 0.072, 0.115), vec3(0.11, 0.095, 0.085), mw_core);
-    space_col += mw_tint * gal_band * smoothstep(0.24, 0.85, mw_cloud) * (1.0 - 0.62 * mw_dust) * 0.75;
+    vec3 space_col = vec3(0.004, 0.006, 0.014);
+    vec3 mw_tint = mix(vec3(0.052, 0.070, 0.118), vec3(0.115, 0.095, 0.082), mw_core);
+    space_col += mw_tint * gal_band * smoothstep(0.24, 0.85, mw_cloud) * (1.0 - 0.62 * mw_dust) * 0.78;
 
-    // Atmospheric Rayleigh/Mie daytime sky dome (fades smoothly to space as altitude_norm -> 1.0)
+    // Physical Rayleigh zenith-to-horizon atmospheric sky dome
     float atmo_weight = u_planet_enabled * pow(1.0 - alt, 1.55);
     float sun_elev = dot(up_d, sun_d);
     float day_sky = smoothstep(-0.14, 0.20, sun_elev);
-    float view_elev = clamp(dot(dir, up_d), -0.25, 1.0);
-    float horizon_t = pow(1.0 - clamp(view_elev, 0.0, 1.0), 3.1);
+    float twilight_sky = exp(-pow((sun_elev + 0.01) / 0.14, 2.0));
+    float view_elev = dot(dir, up_d);
+    float pos_elev = clamp(view_elev, 0.0, 1.0);
+    float horizon_t = pow(1.0 - pos_elev, 3.2);
+    float horizon_glow_band = exp(-abs(view_elev) * 14.0);
 
-    // Zenith -> Horizon Rayleigh sky palette
-    vec3 zenith_col = mix(vec3(0.025, 0.085, 0.24), vec3(0.055, 0.20, 0.56), smoothstep(0.0, 0.5, sun_elev));
-    vec3 horizon_col = mix(vec3(0.62, 0.34, 0.18), vec3(0.42, 0.68, 0.94), smoothstep(-0.04, 0.28, sun_elev));
-    vec3 sky_col = mix(zenith_col, horizon_col, horizon_t);
+    // Rich deep cobalt aerospace zenith -> crisp luminous pale-azure horizon (matches terrain aerial perspective!)
+    vec3 zenith_col = mix(vec3(0.018, 0.068, 0.22), vec3(0.042, 0.165, 0.49), smoothstep(0.0, 0.50, sun_elev));
+    vec3 mid_sky_col = mix(vec3(0.10, 0.24, 0.48), vec3(0.18, 0.43, 0.76), smoothstep(-0.02, 0.35, sun_elev));
+    vec3 horizon_col = mix(vec3(0.66, 0.36, 0.18), vec3(0.56, 0.74, 0.90), smoothstep(-0.04, 0.26, sun_elev));
 
-    // Atmospheric Mie forward scatter halo near the sun
+    vec3 sky_col = mix(zenith_col, mid_sky_col, pow(1.0 - pos_elev, 1.35));
+    sky_col = mix(sky_col, horizon_col, horizon_t);
+    sky_col += mix(vec3(0.12, 0.16, 0.20), vec3(0.22, 0.13, 0.07), twilight_sky) * horizon_glow_band * 0.42;
+
+    // Silky Mie solar aureole & warm sunward horizon scattering
     float cos_sun = dot(dir, sun_d);
-    float mie_sky = pow(max(cos_sun, 0.0), 10.0) * 0.38 + pow(max(cos_sun, 0.0), 64.0) * 0.55;
-    vec3 mie_tint = mix(vec3(1.0, 0.56, 0.28), vec3(1.0, 0.94, 0.82), smoothstep(-0.02, 0.25, sun_elev));
-    sky_col += mie_tint * mie_sky * day_sky;
+    float mie_wide = pow(max(cos_sun, 0.0), 6.0) * 0.16;
+    float mie_aureole = pow(max(cos_sun, 0.0), 18.0) * 0.34 + pow(max(cos_sun, 0.0), 96.0) * 0.58;
+    vec3 mie_tint = mix(vec3(1.0, 0.52, 0.22), vec3(1.0, 0.92, 0.78), smoothstep(-0.02, 0.26, sun_elev));
+    sky_col += mie_tint * (mie_wide * (0.35 + 0.65 * horizon_t) + mie_aureole) * day_sky;
+
+    // Subtle wispy high-altitude cirrus cloud veil in the upper sky dome (altitude_norm < 0.45)
+    float cirrus_vis = (1.0 - smoothstep(0.18, 0.45, alt)) * smoothstep(0.03, 0.18, view_elev) * u_planet_enabled;
+    if (cirrus_vis > 0.005 && day_sky > 0.02) {
+        vec3 ref_axis = abs(up_d.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 sky_e = normalize(cross(ref_axis, up_d));
+        vec3 sky_n = cross(up_d, sky_e);
+        // Project ray onto an 11 km altitude cirrus plane (smoothly damped near horizon to avoid stretching)
+        float denom = max(view_elev + 0.08, 0.10);
+        vec2 c_uv = vec2(dot(dir, sky_e), dot(dir, sky_n)) / denom;
+        // Shear & wind-drift along jetstream direction for long delicate cirrus streaks
+        vec2 wind = vec2(u_time_s * 0.0045, u_time_s * 0.0014);
+        vec2 streak_uv = vec2(c_uv.x * 0.42 + c_uv.y * 0.16, c_uv.y * 1.38 - c_uv.x * 0.24) + wind;
+        float warp = fbm_cirrus(streak_uv * 0.95 + vec2(3.1, -1.7));
+        float veil = fbm_cirrus(streak_uv * 1.65 + vec2(warp * 1.15, -warp * 0.65));
+        float wisp = fbm_cirrus(streak_uv * 4.2 - vec2(warp * 0.9, warp * 1.3));
+        float cirrus = smoothstep(0.50, 0.78, veil + (wisp - 0.48) * 0.32);
+        // Fade cirrus gracefully near horizon and directly overhead so zenith stays deep cobalt
+        float elev_mask = smoothstep(0.04, 0.24, view_elev) * (1.0 - smoothstep(0.68, 0.96, view_elev) * 0.35);
+        cirrus *= elev_mask * cirrus_vis;
+        // Silver-lining forward scatter when near Sun + warm twilight tint
+        float silver_lining = pow(max(cos_sun, 0.0), 10.0) * 0.45;
+        vec3 cirrus_col = mix(vec3(0.84, 0.89, 0.96), vec3(1.0, 0.72, 0.48), twilight_sky * 0.82);
+        cirrus_col += mie_tint * silver_lining;
+        sky_col = mix(sky_col, cirrus_col, clamp(cirrus * 0.48, 0.0, 0.52));
+    }
 
     // Darken upper sky faster than horizon as the rocket climbs into the stratosphere
-    float strat_fade = mix(1.0, 0.22 + 0.78 * horizon_t, smoothstep(0.10, 0.75, alt));
-    vec3 col = mix(space_col, sky_col * day_sky * strat_fade + space_col * (1.0 - day_sky * 0.85), atmo_weight);
+    float strat_fade = mix(1.0, 0.16 + 0.84 * horizon_t, smoothstep(0.08, 0.72, alt));
+    vec3 col = mix(space_col, sky_col * day_sky * strat_fade + space_col * (1.0 - day_sky * 0.88), atmo_weight);
 
-    // Crisp glowing Sun disc + multi-layered solar corona
-    float sun_disc = smoothstep(0.99945, 0.99982, cos_sun);
-    float sun_inner = pow(max(cos_sun, 0.0), 420.0) * 1.35;
-    float sun_corona = pow(max(cos_sun, 0.0), 32.0) * 0.26;
-    float sun_haze = pow(max(cos_sun, 0.0), 6.0) * 0.05;
-    vec3 sun_rgb = vec3(1.0, 0.98, 0.92) * sun_disc * 2.8
-                 + vec3(1.0, 0.92, 0.76) * sun_inner
-                 + vec3(0.95, 0.84, 0.66) * sun_corona
-                 + vec3(0.55, 0.68, 0.90) * sun_haze;
+    // Crisp HDR Sun disc (~4.5 radiance to trigger post_fx bloom cleanly!) + multi-layered solar corona
+    float sun_disc = smoothstep(0.99950, 0.99985, cos_sun);
+    float sun_inner = pow(max(cos_sun, 0.0), 460.0) * 1.65;
+    float sun_corona = pow(max(cos_sun, 0.0), 36.0) * 0.28;
+    float sun_haze = pow(max(cos_sun, 0.0), 7.0) * 0.045;
+    vec3 sun_rgb = vec3(1.0, 0.98, 0.93) * sun_disc * 4.5
+                 + vec3(1.0, 0.93, 0.78) * sun_inner
+                 + vec3(0.96, 0.84, 0.65) * sun_corona
+                 + vec3(0.52, 0.68, 0.92) * sun_haze;
+
+    // Subtle cinematic horizontal anamorphic optical sun flare streak in space (altitude_norm > 0.5)
+    float space_flare_w = smoothstep(0.50, 0.82, alt);
+    if (space_flare_w > 0.005 && cos_sun > 0.55) {
+        vec3 flare_ref = abs(up_d.y) < 0.92 ? up_d : vec3(0.0, 1.0, 0.0);
+        vec3 sun_right = normalize(cross(flare_ref, sun_d));
+        vec3 sun_up = normalize(cross(sun_d, sun_right));
+        vec3 delta = dir - sun_d * cos_sun;
+        float dx = dot(delta, sun_right);
+        float dy = dot(delta, sun_up);
+        float anam_core = exp(-abs(dy) * 165.0) * exp(-abs(dx) * 8.5);
+        float anam_wide = exp(-abs(dy) * 58.0) * exp(-abs(dx) * 3.8) * 0.32;
+        vec3 flare_tint = mix(vec3(0.62, 0.82, 1.0), vec3(1.0, 0.94, 0.84), exp(-abs(dx) * 22.0));
+        sun_rgb += flare_tint * (anam_core + anam_wide) * space_flare_w * 0.95;
+    }
+
     // Slight warm attenuation when viewing sun low through thick launchpad atmosphere
     float sun_atmo_warm = atmo_weight * (1.0 - smoothstep(-0.05, 0.35, sun_elev));
     sun_rgb *= mix(vec3(1.0), vec3(1.0, 0.68, 0.38), sun_atmo_warm * 0.65);
 
     col += sun_rgb;
 
-    // Subtle filmic rolloff
-    col = col / (col + vec3(0.85)) * 1.15;
-    frag_color = vec4(col, 1.0);
+    // Preserve true HDR radiance (post_fx.rs runs Bloom + ACES Filmic on the RGBA16F target)
+    frag_color = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#;
 
@@ -401,42 +481,46 @@ float planet_elevation(vec3 p) {
     float elev = base + 0.24 * (ridge - 0.42) - 0.06;
 
     // Shape the KSC equatorial launch site near body-fixed (+1, 0, 0):
-    // Green coastal peninsula to the west (+Z in body-fixed = West at lon 0), ocean bay to the east (-Z = East),
-    // and scenic inland mountain range ~25-70 km inland so orbit view matches the local clipmap!
+    // Coastal Cape Canaveral-style peninsula to the west (+Z in body-fixed = West at lon 0),
+    // dramatic ocean bay ~1.9 km east (-Z = East), and scenic inland mountain range west/NW.
     vec3 ksc_dir = vec3(1.0, 0.0, 0.0);
     float ang = acos(clamp(dot(p, ksc_dir), -1.0, 1.0));
     float ksc_influence = exp(-pow(ang / 0.22, 2.0));
     // At lon=0: body-fixed -Z is East, +Z is West, +Y is North.
     float east_rad = -p.z;
     float north_rad = p.y;
-    float coast_wave = 0.008 * sin(north_rad * 32.0) + 0.005 * cos(north_rad * 71.0);
-    // Shoreline sits ~4 km east (east_rad ~ +0.007)
-    float ksc_target = (0.007 + coast_wave - east_rad) * 1.65;
+    float coast_wave = 0.005 * sin(north_rad * 34.0) + 0.003 * cos(north_rad * 76.0);
+    // Shoreline sits ~2.0 km east (east_rad ~ +0.0034 on 600 km body)
+    float ksc_target = (0.0034 + coast_wave - east_rad) * 1.75;
     // Inland mountain ridge west/north-west of KSC
     float mtn_band = exp(-pow((east_rad + 0.055) / 0.035, 2.0)) * exp(-pow((north_rad - 0.02) / 0.08, 2.0));
     ksc_target += mtn_band * (0.28 + 0.16 * ridge);
-    // Keep launchpad zone cleanly lowland green
-    float pad_flat = exp(-pow(ang / 0.025, 2.0));
-    ksc_target = mix(ksc_target, 0.045, pad_flat);
+    // Keep launchpad zone cleanly lowland coastal plain
+    float pad_flat = exp(-pow(ang / 0.020, 2.0));
+    ksc_target = mix(ksc_target, 0.035, pad_flat);
 
     return mix(elev, clamp(ksc_target, -0.35, 0.55), ksc_influence * 0.92);
 }
 
 float bake_clouds(vec3 p) {
-    float shear = sin(p.y * 5.5) * 0.14;
+    // Trade-wind zonal shear + organic cyclonic eddies for NASA Blue Marble cloud fronts
+    float shear = sin(p.y * 5.2) * 0.16 + cos(p.y * 11.0) * 0.04;
     vec3 q = vec3(p.x * cos(shear) + p.z * sin(shear), p.y, -p.x * sin(shear) + p.z * cos(shear));
 
     vec3 swirl = vec3(
-        fbm3(q * 2.2 + vec3(0.0, 1.7, 3.4)),
-        fbm3(q * 2.2 + vec3(4.2, -2.1, 0.8)),
-        fbm3(q * 2.2 + vec3(-2.6, 3.5, -1.9))
+        fbm3(q * 2.05 + vec3(0.0, 1.7, 3.4)),
+        fbm3(q * 2.05 + vec3(4.2, -2.1, 0.8)),
+        fbm3(q * 2.05 + vec3(-2.6, 3.5, -1.9))
     );
-    float c_fbm = fbm5(q * 2.95 + swirl * 0.78);
-    float lat_belt = 0.06 * exp(-pow(abs(p.y) - 0.52, 2.0) * 18.0)
-                   + 0.05 * exp(-p.y * p.y * 28.0);
-    float density = smoothstep(0.04, 0.52, c_fbm + lat_belt);
-    float wisp = snoise(q * 11.5 + swirl * 1.4) * 0.16;
-    return clamp(density + wisp * density, 0.0, 1.0);
+    vec3 q_warped = q * 2.85 + swirl * 0.86;
+    float c_macro = fbm5(q_warped);
+    float c_front = fbm3(q_warped * 2.15 + vec3(swirl.y, -swirl.z, swirl.x) * 0.65);
+    float lat_belt = 0.075 * exp(-pow(abs(p.y) - 0.50, 2.0) * 16.0)
+                   + 0.055 * exp(-p.y * p.y * 26.0);
+    float density = smoothstep(0.06, 0.54, c_macro * 0.78 + c_front * 0.24 + lat_belt);
+    // Soft feathered fibrous cloud edges instead of blobby blobs
+    float wisp = snoise(q * 13.5 + swirl * 1.55) * 0.14;
+    return clamp(smoothstep(0.02, 0.94, density + wisp * smoothstep(0.05, 0.55, density)), 0.0, 1.0);
 }
 
 void main() {
@@ -455,46 +539,48 @@ void main() {
     float ice_noise = fbm3(local_n * 5.2 + vec3(4.1, -1.7, 2.3)) * 0.085;
     float polar_ice = smoothstep(0.76, 0.87, abs_lat + ice_noise + max(elev, 0.0) * 0.16);
 
-    // Bathymetry
-    float shelf = smoothstep(-0.18, 0.005, elev);
-    float shallow_reef = smoothstep(-0.045, 0.005, elev);
-    vec3 deep_ocean = vec3(0.008, 0.040, 0.135);
-    vec3 mid_ocean  = vec3(0.016, 0.110, 0.275);
-    vec3 coastal    = vec3(0.052, 0.360, 0.445);
+    // NASA Blue Marble Bathymetry: abyssal indigo -> pelagic cobalt -> turquoise continental shelves
+    float shelf = smoothstep(-0.20, 0.004, elev);
+    float shallow_reef = smoothstep(-0.042, 0.004, elev);
+    float shoal_noise = fbm3(local_n * 14.0 + vec3(2.3, -4.1, 1.8)) * 0.5 + 0.5;
+    vec3 deep_ocean = vec3(0.007, 0.032, 0.118);
+    vec3 mid_ocean  = vec3(0.015, 0.095, 0.255);
+    vec3 coastal    = vec3(0.045, 0.345, 0.435);
+    vec3 turquoise  = vec3(0.088, 0.445, 0.495);
     vec3 ocean_col  = mix(deep_ocean, mid_ocean, shelf);
-    ocean_col = mix(ocean_col, coastal, shallow_reef * 0.78);
+    ocean_col = mix(ocean_col, mix(coastal, turquoise, shoal_noise * 0.7), shallow_reef * 0.85);
 
-    // Terrestrial biomes
-    float moisture = clamp(fbm3(local_n * 2.65 + vec3(9.4, -5.2, 3.8)) * 0.55 + 0.52, 0.0, 1.0);
-    float detail_n = snoise(local_n * 24.0) * 0.08;
+    // NASA Blue Marble Terrestrial Biomes (desaturated realistic olive-forests & rich ochre deserts)
+    float moisture = clamp(fbm3(local_n * 2.65 + vec3(9.4, -5.2, 3.8)) * 0.55 + 0.50, 0.0, 1.0);
+    float detail_n = snoise(local_n * 26.0) * 0.085;
     float desert_lat = exp(-pow((abs_lat - 0.33) / 0.19, 2.0));
-    float aridity = clamp(desert_lat * (1.15 - moisture * 0.95) + (0.38 - moisture) * 0.55, 0.0, 1.0);
+    float aridity = clamp(desert_lat * (1.18 - moisture * 0.92) + (0.40 - moisture) * 0.58, 0.0, 1.0);
 
-    // Keep KSC peninsula lush Kerbin/Earth coastal green
+    // Keep KSC coastal peninsula realistic Cape Canaveral sage-olive (matching clipmap terrain!)
     float ksc_green = exp(-pow(acos(clamp(local_n.x, -1.0, 1.0)) / 0.16, 2.0));
-    aridity *= (1.0 - ksc_green * 0.88);
+    aridity *= (1.0 - ksc_green * 0.85);
 
-    vec3 rainforest = vec3(0.052, 0.185, 0.062);
-    vec3 temperate  = vec3(0.130, 0.268, 0.095);
-    vec3 savanna    = vec3(0.320, 0.330, 0.165);
-    vec3 desert_lo  = vec3(0.680, 0.540, 0.355);
-    vec3 desert_hi  = vec3(0.560, 0.390, 0.235);
-    vec3 tundra     = vec3(0.245, 0.275, 0.215);
-    vec3 rock_col   = vec3(0.325, 0.305, 0.285);
-    vec3 snow_col   = vec3(0.880, 0.925, 0.965);
+    vec3 rainforest = vec3(0.042, 0.118, 0.048);
+    vec3 temperate  = vec3(0.085, 0.155, 0.072);
+    vec3 savanna    = vec3(0.245, 0.240, 0.135);
+    vec3 desert_lo  = vec3(0.585, 0.445, 0.285);
+    vec3 desert_hi  = vec3(0.465, 0.295, 0.175);
+    vec3 tundra     = vec3(0.205, 0.220, 0.178);
+    vec3 rock_col   = vec3(0.275, 0.258, 0.242);
+    vec3 snow_col   = vec3(0.840, 0.885, 0.930);
 
     vec3 green_col = mix(rainforest, temperate, smoothstep(0.12, 0.48, abs_lat));
-    green_col = mix(green_col, savanna, smoothstep(0.55, 0.28, moisture));
-    green_col = mix(green_col, vec3(0.145, 0.260, 0.095), ksc_green * 0.65);
-    vec3 desert_col = mix(desert_lo, desert_hi, clamp(0.5 + detail_n * 3.0, 0.0, 1.0));
-    vec3 land_col = mix(green_col, desert_col, smoothstep(0.28, 0.68, aridity));
+    green_col = mix(green_col, savanna, smoothstep(0.56, 0.26, moisture));
+    green_col = mix(green_col, vec3(0.115, 0.155, 0.085), ksc_green * 0.70);
+    vec3 desert_col = mix(desert_lo, desert_hi, clamp(0.5 + detail_n * 3.4, 0.0, 1.0));
+    vec3 land_col = mix(green_col, desert_col, smoothstep(0.26, 0.66, aridity));
     land_col = mix(land_col, tundra, smoothstep(0.56, 0.74, abs_lat));
 
-    float mtn_rock = smoothstep(0.16, 0.34, elev + detail_n * 0.3);
+    float mtn_rock = smoothstep(0.15, 0.33, elev + detail_n * 0.3);
     float mtn_snow = smoothstep(0.29, 0.46, elev + abs_lat * 0.14 + detail_n * 0.25);
-    land_col = mix(land_col, rock_col, mtn_rock * 0.85);
+    land_col = mix(land_col, rock_col, mtn_rock * 0.86);
     land_col = mix(land_col, snow_col, mtn_snow);
-    land_col *= (1.0 + detail_n * 0.85);
+    land_col *= (1.0 + detail_n * 0.90);
 
     vec3 surface_albedo = mix(ocean_col, land_col, land_mask);
     surface_albedo = mix(surface_albedo, snow_col, polar_ice);
@@ -508,17 +594,17 @@ void main() {
 
     float habitable = land_mask
                     * (1.0 - polar_ice)
-                    * smoothstep(0.72, 0.42, abs_lat)
-                    * smoothstep(0.28, 0.04, elev)
-                    * (1.0 - smoothstep(0.55, 0.85, aridity) * 0.72);
-    float coast_bias = 0.55 + 0.75 * smoothstep(0.12, 0.0, elev);
-    float metro_region = smoothstep(0.08, 0.52, fbm3(local_n * 7.2 + vec3(-3.1, 2.4, 5.8)));
-    float urban_grid = pow(max(snoise(local_n * 34.0 + vec3(1.2, -4.5, 2.7)), 0.0), 2.2);
-    float fine_sparks = pow(max(snoise(local_n * 88.0 - vec3(2.3, 1.9, -3.4)), 0.0), 2.8);
-    float city_density = clamp(habitable * coast_bias * metro_region * (urban_grid * 0.85 + fine_sparks * 1.45), 0.0, 1.0);
+                    * smoothstep(0.72, 0.40, abs_lat)
+                    * smoothstep(0.26, 0.03, elev)
+                    * (1.0 - smoothstep(0.55, 0.85, aridity) * 0.74);
+    float coast_bias = 0.45 + 0.95 * smoothstep(0.10, 0.0, elev);
+    float metro_region = smoothstep(0.14, 0.56, fbm3(local_n * 7.8 + vec3(-3.1, 2.4, 5.8)));
+    float urban_cluster = pow(max(snoise(local_n * 42.0 + vec3(1.2, -4.5, 2.7)), 0.0), 2.8);
+    float crisp_sparks = pow(max(snoise(local_n * 112.0 - vec3(2.3, 1.9, -3.4)), 0.0), 3.4);
+    float city_density = clamp(habitable * coast_bias * metro_region * (urban_cluster * 0.80 + crisp_sparks * 1.90), 0.0, 1.0);
 
     float elev_01 = clamp(elev * 0.9 + 0.45, 0.0, 1.0);
-    float ocean_rough = clamp(0.19 + 0.06 * snoise(local_n * 38.0), 0.08, 0.35);
+    float ocean_rough = clamp(0.18 + 0.055 * snoise(local_n * 38.0), 0.08, 0.34);
 
     out_aux = vec4(clouds, city_density, elev_01, ocean_rough);
 }
@@ -573,15 +659,6 @@ vec2 dir_to_equirect(vec3 d) {
     return vec2(u, v);
 }
 
-vec3 aces_tonemap(vec3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
 void main() {
     vec3 local_n = normalize(v_local_dir);
     vec3 world_n = normalize(v_world_normal);
@@ -615,7 +692,7 @@ void main() {
         vec3 t_up = abs(local_n.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 t_e = normalize(cross(t_up, local_n));
         vec3 t_n = cross(local_n, t_e);
-        float bump_scale = land_mask * (0.9 + 1.8 * smoothstep(0.50, 0.78, elev_01));
+        float bump_scale = land_mask * (1.0 + 2.1 * smoothstep(0.48, 0.78, elev_01));
         vec3 local_bumped = normalize(local_n + (t_e * (elev_01 - e_r) + t_n * (elev_01 - e_u)) * bump_scale);
         shaded_n = normalize(u_body_basis * local_bumped);
     }
@@ -632,7 +709,7 @@ void main() {
         vec2 sh_uv = dir_to_equirect(normalize(local_n + sun_tangent * 0.0085));
         sh_uv.x += cloud_shift;
         float c_sh = textureGrad(u_aux_tex, sh_uv, duv_dx, duv_dy).r;
-        cloud_shadow = c_sh * smoothstep(-0.02, 0.25, ndotl) * 0.45;
+        cloud_shadow = c_sh * smoothstep(-0.02, 0.25, ndotl) * 0.48;
     }
 
     // Day / Night Terminator Lighting + Warm Sunset Band
@@ -640,11 +717,11 @@ void main() {
     float soft_day = smoothstep(-0.14, 0.18, ndotl);
     float twilight = exp(-pow((ndotl + 0.015) / 0.135, 2.0)) * u_atmo_strength;
 
-    vec3 sun_tint = mix(vec3(1.0, 0.96, 0.90), vec3(1.0, 0.46, 0.16), twilight * 0.85);
-    vec3 direct_surface = surface_albedo * (ndotl_bump * 1.28 * soft_day) * sun_tint * (1.0 - cloud_shadow);
-    vec3 ambient_surface = surface_albedo * vec3(0.012, 0.016, 0.028);
+    vec3 sun_tint = mix(vec3(1.0, 0.96, 0.90), vec3(1.0, 0.44, 0.14), twilight * 0.85);
+    vec3 direct_surface = surface_albedo * (ndotl_bump * 1.15 * soft_day) * sun_tint * (1.0 - cloud_shadow);
+    vec3 ambient_surface = surface_albedo * vec3(0.010, 0.015, 0.026);
 
-    // Crisp GGX Ocean Specular Sun-Glint (strictly ocean-masked)
+    // Crisp HDR GGX Ocean Specular Sun-Glint (strictly ocean-masked; exceeds 1.05 at specular core for Bloom!)
     float ocean_mask = 1.0 - land_mask;
     vec3 half_v = normalize(sun_dir + view_dir);
     float ndoth = max(dot(world_n, half_v), 0.0);
@@ -653,32 +730,34 @@ void main() {
     float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     float ggx_d = a2 / (3.14159265 * denom * denom + 1e-5);
     float fresnel = 0.03 + 0.97 * pow(1.0 - vdoth, 5.0);
-    float broad_glint = pow(ndoth, 28.0) * 0.42;
-    float glint_intensity = (ggx_d * fresnel * 0.55 + broad_glint) * smoothstep(-0.02, 0.15, ndotl);
+    float broad_glint = pow(ndoth, 32.0) * 0.38;
+    float glint_intensity = (ggx_d * fresnel * 0.72 + broad_glint) * smoothstep(-0.02, 0.15, ndotl);
     vec3 ocean_glint = sun_tint * glint_intensity * ocean_mask * (1.0 - clouds * 0.88) * (1.0 - cloud_shadow);
 
     vec3 lit_surface = ambient_surface + direct_surface + ocean_glint;
 
-    // Night-Side Glowing Amber City Lights
-    float night_mask = smoothstep(0.06, -0.18, ndotl);
-    vec3 city_col = mix(vec3(1.0, 0.62, 0.20), vec3(1.0, 0.88, 0.56), smoothstep(0.25, 0.85, city_density));
-    vec3 city_glow = city_col * city_density * night_mask * (1.0 - clouds * 0.72) * 1.85;
+    // Night-Side Crisp Golden City Light Clusters (subtle HDR sparks on dense metro hubs)
+    float night_mask = smoothstep(0.05, -0.16, ndotl);
+    vec3 city_col = mix(vec3(1.0, 0.56, 0.14), vec3(1.0, 0.86, 0.50), smoothstep(0.22, 0.80, city_density));
+    vec3 city_glow = city_col * city_density * night_mask * (1.0 - clouds * 0.74) * 2.15;
 
-    // Composite Animated Clouds
+    // Composite Animated Clouds (calibrated below 0.90 so clouds look crisp white without blowing out bloom)
     float cloud_lit = smoothstep(-0.18, 0.88, ndotl);
-    vec3 cloud_albedo = mix(vec3(0.95, 0.97, 1.0), vec3(1.0, 0.54, 0.26), twilight * 0.82);
-    vec3 cloud_col = cloud_albedo * (0.015 + 1.12 * cloud_lit) + city_glow * 0.14;
-    vec3 composite = mix(lit_surface + city_glow, cloud_col, clouds * 0.93);
+    vec3 cloud_albedo = mix(vec3(0.86, 0.89, 0.93), vec3(1.0, 0.52, 0.24), twilight * 0.82);
+    vec3 cloud_col = cloud_albedo * (0.012 + 0.96 * cloud_lit) + city_glow * 0.12;
+    vec3 composite = mix(lit_surface + city_glow, cloud_col, clouds * 0.92);
 
-    // Atmospheric Rayleigh Horizon / Limb Scattering
-    float fresnel_limb = pow(1.0 - ndotv, 3.1);
-    float day_haze = smoothstep(-0.18, 0.28, ndotl);
-    vec3 rayleigh_haze = mix(vec3(0.18, 0.48, 0.96), vec3(0.92, 0.40, 0.14), twilight * 0.72);
-    float haze_amt = u_atmo_strength * day_haze * (0.06 + 0.62 * fresnel_limb);
-    composite = mix(composite, rayleigh_haze * (0.75 + 0.55 * fresnel_limb), clamp(haze_amt, 0.0, 0.82));
-    composite += rayleigh_haze * pow(1.0 - ndotv, 5.0) * day_haze * u_atmo_strength * 0.52;
+    // Atmospheric Rayleigh Horizon / Sharper Orbital Limb Scattering
+    float fresnel_limb = pow(1.0 - ndotv, 3.2);
+    float sharp_limb = pow(1.0 - ndotv, 6.0);
+    float day_haze = smoothstep(-0.18, 0.26, ndotl);
+    vec3 rayleigh_haze = mix(vec3(0.16, 0.46, 0.94), vec3(0.92, 0.38, 0.13), twilight * 0.74);
+    float haze_amt = u_atmo_strength * day_haze * (0.05 + 0.56 * fresnel_limb);
+    composite = mix(composite, rayleigh_haze * (0.68 + 0.52 * fresnel_limb), clamp(haze_amt, 0.0, 0.78));
+    composite += rayleigh_haze * sharp_limb * day_haze * u_atmo_strength * 0.78;
 
-    frag_color = vec4(aces_tonemap(composite * 1.08), 1.0);
+    // Calibrated HDR radiance for post_fx.rs (normal surfaces 0.10..0.88, ocean glint / limb > 1.05)
+    frag_color = vec4(clamp(composite, vec3(0.0), vec3(3.2)), 1.0);
 }
 "#;
 
@@ -749,56 +828,58 @@ float ridge2(vec2 p) {
     return v;
 }
 
-// Evaluate KSP-style Space Center coastal peninsula + rolling foothills + distant snow-capped mountain ridges.
-// Returns (elevation_m, is_water) where 0 m is sea level and KSC pad sits at ~7.2 m (cleanly beneath the 10 m pad deck).
-vec2 eval_terrain(vec2 en) {
-    float e = en.x; // +East (ocean lies ~3.5-5 km east)
+// Evaluate Cape Canaveral / Kerbin coastal peninsula + barrier-island beach + rolling foothills + alpine mountain ridges.
+// Returns (elevation_m, is_water, inland_m) where 0 m is sea level and KSC pad sits at ~7.2 m (flush under 10 m pad deck).
+vec3 eval_terrain(vec2 en) {
+    float e = en.x; // +East (ocean bay & barrier beach sit ~1.6..2.4 km east/southeast)
     float n = en.y; // +North
     float dist_ksc = length(en);
 
-    // Gently winding coastline ~4.2 km east of the launchpad
-    float coast_x = 4200.0
-                  + 850.0 * sin(n * 0.00024)
-                  + 420.0 * cos(n * 0.00068 + 1.1)
-                  + (fbm2(en * 0.00018) - 0.5) * 1400.0;
+    // Dramatic coastal bay & barrier-island shoreline ~1.75..2.35 km east/southeast of the launchpad!
+    // Curves gently closer to the southeast so liftoff immediately reveals turquoise surf & sandy beach.
+    float se_curve = clamp(n * 0.18, -550.0, 700.0);
+    float coast_x = 1920.0
+                  + se_curve
+                  + 380.0 * sin(n * 0.00042 + 0.4)
+                  + 220.0 * cos(n * 0.00105 - 0.8)
+                  + (fbm2(en * 0.00028) - 0.5) * 620.0;
     float inland = coast_x - e; // > 0 on land, < 0 in ocean
 
-    // Smooth coastal rise from beach (0 m) to KSC coastal plain (~7.2 m)
-    float plain_h = smoothstep(-250.0, 1400.0, inland) * 7.2;
+    // Smooth coastal rise from wet shoreline (0 m) over sandy beach berm to KSC coastal plain (~7.2 m)
+    float plain_h = smoothstep(-90.0, 520.0, inland) * 7.2;
 
-    // Gentle rolling green hills starting ~2.2 km away from the KSC apron
-    float hills_env = smoothstep(2000.0, 7500.0, dist_ksc) * smoothstep(200.0, 3200.0, inland);
-    float hills = (fbm2(en * 0.00026 + vec2(3.1, -1.7)) - 0.32) * 340.0 * hills_env;
+    // Gentle rolling coastal hills starting ~1.8 km inland from KSC
+    float hills_env = smoothstep(1600.0, 6800.0, dist_ksc) * smoothstep(260.0, 2600.0, inland);
+    float hills = (fbm2(en * 0.00028 + vec2(3.1, -1.7)) - 0.32) * 320.0 * hills_env;
 
-    // Dramatic KSP-style distant snow-capped mountain range 15..65 km west and north-west of KSC!
+    // Dramatic distant snow-capped mountain range 14..65 km west and north-west of KSC
     float west_dist = max(-e, 0.0);
-    float north_dist = max(n, 0.0);
     float mtn_west = smoothstep(12500.0, 26000.0, west_dist) * (1.0 - smoothstep(68000.0, 115000.0, west_dist));
     float mtn_nw   = smoothstep(14000.0, 28000.0, length(vec2(min(e + 6000.0, 0.0), max(n - 6000.0, 0.0))));
-    float mtn_mask = clamp(max(mtn_west, mtn_nw * 0.85), 0.0, 1.0) * smoothstep(3500.0, 11000.0, inland);
+    float mtn_mask = clamp(max(mtn_west, mtn_nw * 0.85), 0.0, 1.0) * smoothstep(3200.0, 10500.0, inland);
     float mtn_ridge = ridge2(en * 0.000095 + vec2(1.4, 2.7));
     float mtn_detail = (fbm2(en * 0.00038 - vec2(4.2, 1.9)) - 0.4) * 380.0;
     float mountains = mtn_mask * (pow(max(mtn_ridge, 0.0), 1.35) * 3100.0 + max(mtn_detail, 0.0));
 
-    // Secondary lower foothills to the south-west
-    float sw_mask = smoothstep(15000.0, 32000.0, max(-n, 0.0)) * smoothstep(1500.0, 9000.0, inland);
-    float sw_hills = sw_mask * ridge2(en * 0.00012 + vec2(-2.3, 5.1)) * 950.0;
+    // Secondary lower coastal ridges to the south-west
+    float sw_mask = smoothstep(14000.0, 30000.0, max(-n, 0.0)) * smoothstep(1200.0, 8200.0, inland);
+    float sw_hills = sw_mask * ridge2(en * 0.00012 + vec2(-2.3, 5.1)) * 920.0;
 
     float h = plain_h + max(hills, 0.0) + mountains + sw_hills;
 
-    // Space Center Plateau (0..1800 m smoothly flattened to 7.2 m so launchpad concrete sits flush with zero clipping!)
-    float ksc_flat = 1.0 - smoothstep(1100.0, 2100.0, dist_ksc);
-    h = mix(h, 7.2, ksc_flat);
+    // Space Center Plateau (0..1200 m smoothly flattened to 7.2 m so launchpad concrete sits flush with zero clipping!)
+    float ksc_flat = 1.0 - smoothstep(750.0, 1450.0, dist_ksc);
+    h = mix(h, 7.2, ksc_flat * smoothstep(-40.0, 320.0, inland));
 
-    // Clamp water cleanly at sea level 0.0 m (tiny sub-meter depression avoids z-fighting)
-    float is_water = 1.0 - smoothstep(-60.0, 80.0, inland);
+    // Clamp water cleanly at sea level 0.0 m
+    float is_water = 1.0 - smoothstep(-35.0, 45.0, inland);
     if (is_water > 0.5) {
         h = 0.0;
     } else {
         h = max(h, 0.05);
     }
 
-    return vec2(h, is_water);
+    return vec3(h, is_water, inland);
 }
 
 void main() {
@@ -807,7 +888,7 @@ void main() {
     vec2 en_rel = a_pos_en * alt_scale;
     vec2 ksc_en = u_ksc_offset + en_rel;
 
-    vec2 terr = eval_terrain(ksc_en);
+    vec3 terr = eval_terrain(ksc_en);
     float h_m = terr.x;
 
     // Taper outer rings gently downward onto the baked orbital Earth sphere to prevent seams & z-fighting
@@ -830,7 +911,7 @@ void main() {
     v_sphere_n = sphere_n;
     v_ksc_en = ksc_en;
     v_height_m = h_m;
-    v_radial_dist = length(en_rel);
+    v_radial_dist = terr.z; // pass signed inland distance (m) for accurate coastal beach & bathymetry
     v_ring_t = a_ring_t;
     v_is_water = terr.y;
 
@@ -839,15 +920,16 @@ void main() {
 "#;
 
 /// Local Curved Terrain Clipmap fragment shader:
-/// KSP-inspired manicured green KSC lawn, dark concrete crawlerway road extending west/north,
-/// coastal beach & shimmering eastern ocean, rolling meadows, snow-capped mountain strata,
-/// distance-adaptive procedural micro-detail, Rayleigh aerial perspective, and smooth cross-fade into orbital Earth.
+/// Art-directed Cape Canaveral / Starbase coastal spaceport palette (olive-sage flora, sandy scrub,
+/// dark cypress clusters, weathered scorched pad concrete, gravel crawlerway with shoulder berms,
+/// nearby turquoise ocean bay & animated surf, 2-octave micro-bump normals, dynamic orange rocket
+/// exhaust ground illumination, and photographic Rayleigh+Mie aerial perspective).
 const TERRAIN_FRAG_SRC: &str = r#"#version 330 core
 in vec3 v_world_pos;
 in vec3 v_sphere_n;
 in vec2 v_ksc_en;
 in float v_height_m;
-in float v_radial_dist;
+in float v_radial_dist; // signed inland distance in meters (>0 land, <0 ocean)
 in float v_ring_t;
 in float v_is_water;
 
@@ -856,6 +938,8 @@ uniform vec3 u_sun_dir;
 uniform float u_time_s;
 uniform float u_alt_m;
 uniform float u_fade_alpha; // 1.0 below 30 km -> 0.0 at 70 km
+uniform vec3 u_engine_light_pos;
+uniform vec3 u_engine_light_col;
 
 out vec4 frag_color;
 
@@ -888,13 +972,11 @@ float fbm3_2d(vec2 p) {
     return v;
 }
 
-vec3 aces_tonemap(vec3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+float fbm2_bump(vec2 p) {
+    float v = 0.62 * vnoise2(p);
+    p = mat2(0.80, -0.60, 0.60, 0.80) * p * 2.13 + vec2(5.1, -3.7);
+    v += 0.38 * vnoise2(p);
+    return v;
 }
 
 void main() {
@@ -909,140 +991,244 @@ void main() {
     float cam_dist = length(to_cam);
     vec3 view_dir = to_cam / max(cam_dist, 1e-4);
 
-    // Geometric terrain normal from screen-space derivatives (gives crisp mountain ridges & slopes for free!)
+    // Local tangent basis aligned to the planet surface for micro-bump and wave normals
+    vec3 t_up = abs(sphere_n.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t_e = normalize(cross(t_up, sphere_n));
+    vec3 t_n = cross(sphere_n, t_e);
+
+    // Geometric terrain normal from screen-space derivatives — blend smoothly to sphere_n in the
+    // outer coarse rings & high altitude so ring facets NEVER show triangular shading seams!
     vec3 dpdx = dFdx(v_world_pos);
     vec3 dpdy = dFdy(v_world_pos);
     vec3 geom_n = normalize(cross(dpdx, dpdy));
     if (dot(geom_n, sphere_n) < 0.0) {
         geom_n = -geom_n;
     }
-    // Keep water mirror-flat on true sphere normal
-    vec3 surf_n = normalize(mix(geom_n, sphere_n, clamp(v_is_water * 0.95 + smoothstep(0.65, 0.95, v_ring_t) * 0.6, 0.0, 1.0)));
+    float facet_suppress = clamp(
+        v_is_water * 0.96
+        + smoothstep(0.32, 0.78, v_ring_t) * 0.88
+        + smoothstep(3500.0, 14000.0, u_alt_m) * 0.85,
+        0.0,
+        1.0
+    );
+    vec3 surf_n = normalize(mix(geom_n, sphere_n, facet_suppress));
 
     float slope = 1.0 - clamp(dot(surf_n, sphere_n), 0.0, 1.0);
     float dist_ksc = length(v_ksc_en);
+    float inland_m = v_radial_dist;
 
-    // Distance-adaptive procedural micro-detail bands (zero aliasing at orbit, crisp blades/asphalt near pad!)
-    float near_w = 1.0 - smoothstep(120.0, 1800.0, cam_dist);
-    float mid_w  = (1.0 - smoothstep(4500.0, 28000.0, cam_dist));
-    float micro_grain = (vnoise2(v_ksc_en * 0.55) - 0.5) * near_w;
-    float meadow_var  = fbm3_2d(v_ksc_en * 0.0045) * mid_w + 0.5 * (1.0 - mid_w);
-    float macro_var   = fbm3_2d(v_ksc_en * 0.00038);
+    // Multi-scale distance-adaptive procedural detail (zero aliasing at orbit, crisp coastal textures near pad)
+    float near_w = 1.0 - smoothstep(140.0, 2200.0, cam_dist);
+    float mid_w  = 1.0 - smoothstep(4500.0, 32000.0, cam_dist);
+    float micro_grain = (vnoise2(v_ksc_en * 0.48) - 0.5) * near_w;
+    float scrub_var   = fbm3_2d(v_ksc_en * 0.0065 + vec2(1.4, -2.2)) * mid_w + 0.5 * (1.0 - mid_w);
+    float forest_var  = fbm3_2d(v_ksc_en * 0.0021 - vec2(4.7, 3.1));
+    float macro_var   = fbm3_2d(v_ksc_en * 0.00038 + vec2(0.8, 5.2));
 
-    // --- 1. Base Biome Surface Colors (KSP 1 Launchpad reference palette) ---
-    vec3 ksc_lawn_a = vec3(0.145, 0.235, 0.092);
-    vec3 ksc_lawn_b = vec3(0.185, 0.275, 0.105);
-    vec3 meadow_col = mix(vec3(0.125, 0.220, 0.082), vec3(0.215, 0.295, 0.115), meadow_var);
-    meadow_col = mix(meadow_col, vec3(0.175, 0.245, 0.100), macro_var * 0.5);
+    // --- 1. Art-Directed Cape Canaveral / Vandenberg Coastal Palette (Zero Neon Green!) ---
+    vec3 sage_dark   = vec3(0.110, 0.145, 0.085);
+    vec3 sage_olive  = vec3(0.180, 0.200, 0.110);
+    vec3 dry_scrub   = vec3(0.240, 0.230, 0.160);
+    vec3 pine_forest = vec3(0.065, 0.095, 0.058);
 
-    // Manicured Space Center green campus apron (0..1800 m)
-    float campus_mask = 1.0 - smoothstep(1200.0, 2100.0, dist_ksc);
-    vec3 grass_col = mix(meadow_col, mix(ksc_lawn_a, ksc_lawn_b, meadow_var), campus_mask);
+    // Organic mosaic of coastal olive-sage, dry sandy coastal scrub patches, and dark cypress/pine clusters
+    vec3 flora_col = mix(sage_dark, sage_olive, smoothstep(0.25, 0.78, scrub_var));
+    float scrub_patch = smoothstep(0.54, 0.80, fbm3_2d(v_ksc_en * 0.0032 + vec2(8.1, -6.3)));
+    flora_col = mix(flora_col, dry_scrub, scrub_patch * 0.68);
+    // Keep dense cypress/pine clusters outside the immediate launchpad clearance zone (r > 130 m)
+    float clear_zone = smoothstep(115.0, 240.0, dist_ksc);
+    float forest_mask = smoothstep(0.52, 0.76, forest_var + (macro_var - 0.5) * 0.25) * clear_zone * smoothstep(180.0, 620.0, inland_m);
+    flora_col = mix(flora_col, pine_forest, forest_mask * 0.82);
 
-    // Subtle mowed lawn mowing-bands near KSC
-    float mow_stripe = sin(v_ksc_en.x * 0.16) * 0.014 * campus_mask * near_w;
-    grass_col *= (1.0 + mow_stripe + micro_grain * 0.14);
+    // Subtle graded coastal security grass inside launch complex (natural olive-tan, never manicured neon)
+    float campus_mask = 1.0 - smoothstep(280.0, 680.0, dist_ksc);
+    vec3 pad_grass = mix(vec3(0.145, 0.170, 0.100), vec3(0.195, 0.205, 0.128), scrub_var);
+    vec3 grass_col = mix(flora_col, pad_grass, campus_mask * 0.62);
+    grass_col *= (1.0 + micro_grain * 0.16 + (scrub_var - 0.5) * 0.08);
 
-    // Beach sand near shoreline (elevation 0.05..4.5 m)
-    float beach_mask = (1.0 - smoothstep(0.6, 5.2, v_height_m)) * (1.0 - campus_mask * 0.9);
-    vec3 sand_col = vec3(0.58, 0.53, 0.40) * (0.94 + micro_grain * 0.12);
-    vec3 land_col = mix(grass_col, sand_col, beach_mask);
+    // Barrier-island coastal beach: dry sunlit dune sand + darker wet tide-line shoreline sand!
+    float dry_beach_mask = (1.0 - smoothstep(25.0, 260.0, inland_m)) * smoothstep(-25.0, 15.0, inland_m);
+    float wet_shore_mask = (1.0 - smoothstep(-10.0, 58.0, inland_m)) * smoothstep(-35.0, 6.0, inland_m);
+    vec3 dry_sand = vec3(0.50, 0.45, 0.34) * (0.94 + micro_grain * 0.14);
+    vec3 wet_sand = vec3(0.26, 0.23, 0.18) * (0.95 + micro_grain * 0.10);
+    vec3 sand_col = mix(dry_sand, wet_sand, wet_shore_mask * 0.85);
+    vec3 land_col = mix(grass_col, sand_col, clamp(dry_beach_mask * (1.0 - campus_mask * 0.85), 0.0, 1.0));
 
-    // Foothill forest -> exposed mountain strata rock -> bright alpine snowcaps (15-65 km ridges)
-    float rock_mask = clamp(smoothstep(260.0, 950.0, v_height_m) + smoothstep(0.06, 0.24, slope) * 0.85, 0.0, 1.0);
-    float strata = sin(v_height_m * 0.028 + macro_var * 5.0) * 0.07;
-    vec3 rock_col = vec3(0.32, 0.31, 0.30) * (0.92 + macro_var * 0.22 + strata);
+    // Inland hills -> exposed sedimentary mountain rock strata -> alpine snowcaps (15-65 km ridges)
+    float rock_mask = clamp(smoothstep(240.0, 920.0, v_height_m) + smoothstep(0.055, 0.23, slope) * 0.85, 0.0, 1.0);
+    float strata = sin(v_height_m * 0.030 + macro_var * 5.0) * 0.075;
+    vec3 rock_col = vec3(0.27, 0.255, 0.24) * (0.90 + macro_var * 0.24 + strata);
     land_col = mix(land_col, rock_col, rock_mask * 0.88);
 
-    float snow_line = 1280.0 + (macro_var - 0.5) * 320.0 + slope * 650.0;
+    float snow_line = 1320.0 + (macro_var - 0.5) * 320.0 + slope * 650.0;
     float snow_mask = smoothstep(snow_line, snow_line + 420.0, v_height_m);
-    vec3 snow_col = vec3(0.86, 0.90, 0.95);
-    land_col = mix(land_col, snow_col, snow_mask * 0.92);
+    vec3 snow_col = vec3(0.80, 0.84, 0.89);
+    land_col = mix(land_col, snow_col, snow_mask * 0.90);
 
-    // --- 2. Space Center Concrete Roads, Crawlerway & Service Pads (matching KSP 1 reference!) ---
-    // Note: in local launchpad coordinates: East = +x, North = +y (which is -Z in scene.rs where VAB sits at -Z = North!)
+    // --- 2. Natural Space Center Crawlerway, Concrete Pad Apron & VAB Plaza (No Infinite White Lines!) ---
     float e = v_ksc_en.x;
     float n = v_ksc_en.y;
 
-    // Octagonal concrete launchpad perimeter apron (r < 42 m)
-    float pad_apron = 1.0 - smoothstep(34.0, 44.0, dist_ksc);
-    // North crawlerway connecting launchpad to VAB (scene.rs places VAB at z = -175 m => n = +175 m)
-    float north_road = (1.0 - smoothstep(10.0, 13.5, abs(e))) * step(-10.0, n) * (1.0 - smoothstep(230.0, 260.0, n));
-    // Western main crawlerway & KSC facility road extending west (-East, 0..-1400 m)
-    float west_road = (1.0 - smoothstep(11.0, 15.0, abs(n))) * step(e, 10.0) * (1.0 - smoothstep(1350.0, 1480.0, -e));
-    // Secondary KSC service avenues & runway/tracking-station perimeter roads
-    float cross_road_1 = (1.0 - smoothstep(6.0, 8.5, abs(e + 420.0))) * (1.0 - smoothstep(420.0, 480.0, abs(n)));
-    float cross_road_2 = (1.0 - smoothstep(6.0, 8.5, abs(n - 190.0))) * step(e, 45.0) * (1.0 - smoothstep(820.0, 880.0, -e));
-    // VAB concrete foundation plaza around (e=0, n=185) and western KSC runway strip at (e=-700, n=-240)
-    float vab_plaza = (1.0 - smoothstep(55.0, 72.0, max(abs(e), abs(n - 185.0))));
-    float runway = (1.0 - smoothstep(22.0, 26.0, abs(n + 260.0))) * (1.0 - smoothstep(560.0, 620.0, abs(e + 620.0)));
+    // Octagonal weathered concrete launchpad apron (r < 46 m) with subtle perimeter berm
+    float pad_oct = max(max(abs(e), abs(n)), (abs(e) + abs(n)) * 0.7071);
+    float pad_apron = 1.0 - smoothstep(38.0, 46.0, pad_oct);
+    float pad_berm  = (1.0 - smoothstep(45.0, 58.0, pad_oct)) * (1.0 - pad_apron);
 
-    float concrete_mask = clamp(max(max(pad_apron, max(north_road, west_road)), max(max(cross_road_1, cross_road_2), max(vab_plaza, runway))), 0.0, 1.0);
-    // Darker crawlerway center track stripes & runway centerline markings
-    float west_stripe = (1.0 - smoothstep(2.2, 3.8, abs(abs(n) - 4.5))) * west_road;
-    float runway_mark = (1.0 - smoothstep(0.8, 1.6, abs(n + 260.0))) * step(0.45, fract(e * 0.025)) * runway;
-    vec3 concrete_col = vec3(0.31, 0.32, 0.33) * (1.0 + micro_grain * 0.16);
-    concrete_col = mix(concrete_col, vec3(0.20, 0.21, 0.22), west_stripe * 0.65);
-    concrete_col = mix(concrete_col, vec3(0.78, 0.78, 0.74), runway_mark * 0.75);
+    // Gravel crawlerway leading cleanly north from launchpad (n = 0) to VAB plaza (n = 185 m) and terminating there!
+    float cw_len = smoothstep(-8.0, 8.0, n) * (1.0 - smoothstep(182.0, 202.0, n));
+    float crawlerway_bed = (1.0 - smoothstep(9.5, 13.0, abs(e))) * cw_len;
+    float crawlerway_berm = (1.0 - smoothstep(12.5, 19.5, abs(e))) * cw_len * (1.0 - crawlerway_bed);
+    float crawler_treads = (1.0 - smoothstep(1.8, 3.2, abs(abs(e) - 4.4))) * crawlerway_bed;
 
-    land_col = mix(land_col, concrete_col, concrete_mask * (1.0 - v_is_water));
+    // VAB concrete assembly plaza terminating cleanly around (e=0, n=185 m)
+    float vab_plaza = 1.0 - smoothstep(48.0, 62.0, max(abs(e) * 0.92, abs(n - 185.0)));
 
-    // --- 3. Coastal Ocean Water + Animated Ripples + Specular Sun-Glint ---
-    float water_depth = clamp((v_ksc_en.x - 4200.0) / 14000.0, 0.0, 1.0);
-    vec3 shallow_water = vec3(0.055, 0.34, 0.42);
-    vec3 deep_water    = vec3(0.012, 0.095, 0.245);
-    vec3 water_col = mix(shallow_water, deep_water, smoothstep(0.0, 1.0, water_depth));
+    // Compact tracking / telemetry pad & short service spur to the west-northwest (terminates cleanly at e = -260 m)
+    float spur_len = smoothstep(-265.0, -245.0, e) * (1.0 - smoothstep(-20.0, 0.0, e));
+    float service_spur = (1.0 - smoothstep(4.2, 6.2, abs(n - 185.0))) * spur_len;
+    float tracking_pad = 1.0 - smoothstep(22.0, 30.0, length(vec2(e + 275.0, n - 185.0)));
 
-    // Subtle shoreline foam along coast
-    float foam = smoothstep(0.42, 0.55, v_is_water) * (1.0 - smoothstep(0.55, 0.88, v_is_water)) * (0.65 + 0.35 * sin(u_time_s * 1.4 + v_ksc_en.y * 0.03));
-    water_col = mix(water_col, vec3(0.75, 0.84, 0.88), foam * 0.55);
+    // Subtle dusty gravel shoulder berms transition roads organically into coastal scrub
+    float berm_mask = clamp(max(pad_berm, crawlerway_berm), 0.0, 1.0) * (1.0 - v_is_water);
+    vec3 berm_col = vec3(0.24, 0.225, 0.185) * (0.94 + micro_grain * 0.18);
+    land_col = mix(land_col, berm_col, berm_mask * 0.72);
 
-    // Subtle wave ripple perturbation on water normal
-    vec3 water_n = surf_n;
-    if (v_is_water > 0.2) {
-        float w1 = vnoise2(v_ksc_en * 0.035 + vec2(u_time_s * 0.25, -u_time_s * 0.18));
-        float w2 = vnoise2(v_ksc_en * 0.085 - vec2(u_time_s * 0.16, u_time_s * 0.22));
-        vec3 t_up = abs(sphere_n.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        vec3 t_e = normalize(cross(t_up, sphere_n));
-        vec3 t_n = cross(sphere_n, t_e);
-        water_n = normalize(sphere_n + (t_e * (w1 - 0.5) + t_n * (w2 - 0.5)) * 0.065 * mid_w);
+    // Weathered sunlit concrete (pad apron, VAB plaza, tracking pad) vs crushed gravel crawlerway (0.28..0.33)
+    float slab_mask = clamp(max(pad_apron, max(vab_plaza, tracking_pad)), 0.0, 1.0);
+    float gravel_mask = clamp(max(crawlerway_bed, service_spur), 0.0, 1.0);
+    float hard_mask = clamp(max(slab_mask, gravel_mask), 0.0, 1.0) * (1.0 - v_is_water);
+
+    // Concrete slab joint weathering + dark rubber/exhaust scorch marks around the launchpad center!
+    float slab_var = fbm3_2d(v_ksc_en * 0.065) - 0.5;
+    vec3 weathered_concrete = vec3(0.38, 0.37, 0.35) * (1.0 + slab_var * 0.14 + micro_grain * 0.14);
+    float scorch_noise = fbm3_2d(v_ksc_en * 0.11 + vec2(2.1, -1.7));
+    float scorch_rad = 1.0 - smoothstep(10.0, 36.0, dist_ksc + (scorch_noise - 0.5) * 12.0);
+    // Elongate scorch along east-west flame trench exhaust exits (+/-E)
+    float trench_scorch = (1.0 - smoothstep(6.0, 14.0, abs(n))) * (1.0 - smoothstep(16.0, 42.0, abs(e)));
+    float scorch = clamp(max(scorch_rad * 0.85, trench_scorch * 0.78), 0.0, 1.0) * pad_apron;
+    weathered_concrete = mix(weathered_concrete, vec3(0.11, 0.105, 0.10), scorch * 0.78);
+
+    // Realistic crushed river-rock gravel crawlerway (0.28..0.33) with compacted dark tread tracks
+    vec3 gravel_col = mix(vec3(0.28, 0.285, 0.275), vec3(0.33, 0.325, 0.31), clamp(0.5 + slab_var * 1.4, 0.0, 1.0));
+    gravel_col *= (1.0 + micro_grain * 0.20);
+    gravel_col = mix(gravel_col, vec3(0.21, 0.21, 0.205), crawler_treads * 0.62);
+
+    vec3 hard_col = mix(gravel_col, weathered_concrete, slab_mask);
+    land_col = mix(land_col, hard_col, hard_mask);
+
+    // --- 3. 2-Octave Micro-Bump Terrain Normal Perturbation (Sunlit Ridges & Cool Shadows!) ---
+    vec3 land_n = surf_n;
+    if (v_is_water < 0.92 && mid_w > 0.01) {
+        float eps = mix(2.5, 18.0, clamp(cam_dist / 8000.0, 0.0, 1.0));
+        float freq = mix(0.045, 0.0045, clamp(cam_dist / 12000.0, 0.0, 1.0));
+        float b0 = fbm2_bump(v_ksc_en * freq);
+        float bx = fbm2_bump((v_ksc_en + vec2(eps, 0.0)) * freq);
+        float by = fbm2_bump((v_ksc_en + vec2(0.0, eps)) * freq);
+        // Stronger bump on hills/mountains/forests, gentler on flat concrete slabs
+        float bump_amp = mix(0.24, 0.04, hard_mask) * (0.75 + 0.85 * rock_mask + 0.45 * forest_mask) * mid_w;
+        vec3 bump_grad = (t_e * (b0 - bx) + t_n * (b0 - by)) * bump_amp;
+        land_n = normalize(surf_n + bump_grad);
+    }
+
+    // --- 4. Coastal Ocean Bay + Animated Rolling Surf Waves + Sparkling GGX Sun-Glint ---
+    float offshore_m = max(-inland_m, 0.0);
+    float water_depth = clamp(offshore_m / 6500.0, 0.0, 1.0);
+    vec3 shallow_turquoise = vec3(0.055, 0.34, 0.40);
+    vec3 mid_coastal       = vec3(0.024, 0.185, 0.32);
+    vec3 deep_atlantic     = vec3(0.010, 0.068, 0.185);
+    vec3 water_col = mix(shallow_turquoise, mid_coastal, smoothstep(0.0, 0.35, water_depth));
+    water_col = mix(water_col, deep_atlantic, smoothstep(0.25, 1.0, water_depth));
+
+    // Animated rolling shoreline surf wave bands (breaking inward toward the beach)
+    float surf_zone = smoothstep(-25.0, 20.0, offshore_m) * (1.0 - smoothstep(140.0, 380.0, offshore_m));
+    float wave_phase = offshore_m * 0.058 + u_time_s * 1.65 + fbm3_2d(v_ksc_en * 0.005) * 4.5;
+    float surf_crest = pow(max(sin(wave_phase), 0.0), 5.0);
+    float shore_foam = (1.0 - smoothstep(0.0, 42.0, offshore_m)) * (0.65 + 0.35 * sin(u_time_s * 1.9 + v_ksc_en.y * 0.025));
+    float foam_amt = clamp((surf_crest * surf_zone * 0.75 + shore_foam * 0.85) * v_is_water, 0.0, 1.0);
+    water_col = mix(water_col, vec3(0.76, 0.83, 0.86), foam_amt * 0.72);
+
+    // Multi-frequency animated ocean capillary wave normals for sparkling GGX sun-glint
+    vec3 water_n = sphere_n;
+    if (v_is_water > 0.15) {
+        float w1 = vnoise2(v_ksc_en * 0.032 + vec2(u_time_s * 0.32, -u_time_s * 0.21));
+        float w2 = vnoise2(v_ksc_en * 0.095 - vec2(u_time_s * 0.24, u_time_s * 0.30));
+        float w3 = vnoise2(v_ksc_en * 0.220 + vec2(-u_time_s * 0.45, u_time_s * 0.18)) * near_w;
+        vec2 swell = vec2(w1 - 0.5 + (w3 - 0.5) * 0.45, w2 - 0.5 - (w3 - 0.5) * 0.45);
+        water_n = normalize(sphere_n + (t_e * swell.x + t_n * swell.y) * 0.095 * (0.35 + 0.65 * mid_w));
     }
 
     vec3 albedo = mix(land_col, water_col, v_is_water);
-    vec3 final_n = normalize(mix(surf_n, water_n, v_is_water));
+    vec3 final_n = normalize(mix(land_n, water_n, v_is_water));
 
-    // --- 4. Physically-inspired Daylight + Twilight + Ocean Glint ---
+    // --- 5. Physically-Inspired Warm Sunlight, Cool Sky Ambient & Sparkling Water Glint ---
     float ndotl_sphere = dot(sphere_n, sun_dir);
     float ndotl = max(dot(final_n, sun_dir), 0.0);
     float soft_day = smoothstep(-0.14, 0.18, ndotl_sphere);
     float twilight = exp(-pow((ndotl_sphere + 0.015) / 0.135, 2.0));
 
-    vec3 sun_tint = mix(vec3(1.02, 0.98, 0.92), vec3(1.0, 0.48, 0.18), twilight * 0.82);
-    vec3 sky_amb  = mix(vec3(0.018, 0.024, 0.040), vec3(0.16, 0.24, 0.38), soft_day);
+    // Warm golden direct sunlight vs cool atmospheric blue sky fill on shadowed slopes
+    vec3 sun_tint = mix(vec3(1.04, 0.96, 0.86), vec3(1.0, 0.46, 0.16), twilight * 0.84);
+    vec3 sky_amb  = mix(vec3(0.014, 0.020, 0.036), vec3(0.14, 0.22, 0.36), soft_day);
+    // Subtle sky-facing cavity ambient boost so ridges & hollows pop with contrast
+    float hemi = 0.65 + 0.35 * clamp(dot(final_n, sphere_n), 0.0, 1.0);
 
-    vec3 lit = albedo * (sky_amb + sun_tint * ndotl * 1.24 * soft_day);
+    vec3 lit = albedo * (sky_amb * hemi + sun_tint * ndotl * 1.18 * soft_day);
 
-    // GGX water sun glint
-    if (v_is_water > 0.05 && ndotl_sphere > -0.05) {
+    // Sparkling HDR GGX ocean sun-glint + subtle grazing wet-sand sheen (glint > 1.05 triggers Bloom!)
+    float water_spec_mask = clamp(v_is_water + wet_shore_mask * (1.0 - v_is_water) * 0.45, 0.0, 1.0);
+    if (water_spec_mask > 0.03 && ndotl_sphere > -0.05) {
         vec3 h = normalize(sun_dir + view_dir);
         float ndoth = max(dot(final_n, h), 0.0);
         float vdoth = max(dot(view_dir, h), 0.0);
-        float a2 = 0.022;
+        float a2 = mix(0.018, 0.055, foam_amt);
         float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
         float ggx_d = a2 / (3.14159265 * denom * denom + 1e-5);
         float fresnel = 0.025 + 0.975 * pow(1.0 - vdoth, 5.0);
-        float glint = (ggx_d * fresnel * 0.45 + pow(ndoth, 32.0) * 0.35) * smoothstep(-0.02, 0.16, ndotl_sphere);
-        lit += sun_tint * glint * v_is_water;
+        float glint = (ggx_d * fresnel * 0.52 + pow(ndoth, 42.0) * 0.42) * smoothstep(-0.02, 0.16, ndotl_sphere);
+        lit += sun_tint * glint * water_spec_mask * (1.0 - foam_amt * 0.72);
+        // Subtle sky reflection on calm grazing water
+        float ndotv = max(dot(final_n, view_dir), 0.0);
+        float water_fres = pow(1.0 - ndotv, 4.5) * v_is_water * (1.0 - foam_amt * 0.8);
+        vec3 sky_refl = mix(vec3(0.28, 0.48, 0.74), vec3(0.72, 0.42, 0.24), twilight * 0.7) * soft_day;
+        lit = mix(lit, sky_refl, clamp(water_fres * 0.55, 0.0, 0.58));
     }
 
-    // --- 5. Atmospheric Aerial Perspective (soft blue mountain distance haze matching KSP 1!) ---
-    float haze_scale = mix(65000.0, 175000.0, clamp(u_alt_m / 65000.0, 0.0, 1.0));
-    float dist_haze = 1.0 - exp(-cam_dist / haze_scale);
-    float atmo_thin = clamp(1.0 - u_alt_m / 85000.0, 0.15, 1.0);
-    vec3 haze_col = mix(vec3(0.28, 0.54, 0.88), vec3(0.86, 0.44, 0.22), twilight * 0.72) * (0.08 + 0.85 * soft_day);
-    lit = mix(lit, haze_col, clamp(dist_haze * 0.68 * atmo_thin, 0.0, 0.72));
+    // --- 6. Dynamic Inverse-Square Orange Rocket Engine Exhaust Ground Illumination ---
+    float eng_power = max(u_engine_light_col.r, max(u_engine_light_col.g, u_engine_light_col.b));
+    if (eng_power > 0.001) {
+        vec3 to_eng = u_engine_light_pos - v_world_pos;
+        float d2 = dot(to_eng, to_eng);
+        float eng_dist = sqrt(max(d2, 1e-4));
+        vec3 eng_dir = to_eng / eng_dist;
+        // Physical inverse-square falloff (1 / (1 + d^2 / 900)) with grazing wrap so pad apron & roads glow dramatically!
+        float atten = 1.0 / (1.0 + d2 / 900.0);
+        float eng_ndotl = clamp(dot(final_n, eng_dir) * 0.75 + 0.25, 0.0, 1.0);
+        // Slightly higher specular bounce on weathered concrete apron and crawlerway
+        vec3 bounce_albedo = mix(albedo, max(albedo, vec3(0.32, 0.28, 0.24)), hard_mask * 0.55);
+        lit += bounce_albedo * u_engine_light_col * (atten * eng_ndotl * 2.4);
+    }
 
-    frag_color = vec4(aces_tonemap(lit * 1.06), alpha);
+    // --- 7. True Photographic Aerial Perspective (Rayleigh Horizon Haze + Mie Sunward Scattering) ---
+    float alt_density = exp(-max(u_alt_m, 0.0) / 8500.0);
+    // Exponential optical depth along camera ray (distances 4 km -> 80 km melt smoothly into sky horizon!)
+    float opt_depth = (cam_dist / 34000.0) * (0.18 + 0.82 * alt_density);
+    float fog_factor = 1.0 - exp(-opt_depth);
+    fog_factor = clamp(fog_factor * smoothstep(250.0, 4200.0, cam_dist), 0.0, 0.90);
+
+    // Match SKY_FRAG_SRC horizon_col + Mie forward scattering toward the Sun
+    vec3 rayleigh_horizon = mix(vec3(0.66, 0.36, 0.18), vec3(0.56, 0.74, 0.90), smoothstep(-0.04, 0.26, ndotl_sphere));
+    float cos_view_sun = max(dot(-view_dir, sun_dir), 0.0);
+    float mie_fwd = pow(cos_view_sun, 5.0) * 0.38 + pow(cos_view_sun, 18.0) * 0.28;
+    vec3 mie_peach = mix(vec3(1.0, 0.56, 0.26), vec3(1.0, 0.88, 0.72), smoothstep(-0.02, 0.28, ndotl_sphere));
+    vec3 aerial_col = (rayleigh_horizon + mie_peach * mie_fwd) * (0.04 + 0.96 * soft_day);
+
+    // Subtle distance desaturation before horizon blend for extra atmospheric scale
+    float luma = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+    lit = mix(lit, vec3(luma), fog_factor * 0.22);
+    lit = mix(lit, aerial_col, fog_factor);
+
+    // Calibrated HDR radiance (normal ground stays ~0.12..0.82; sun-glint & rocket engine glow can exceed 1.05 for Bloom!)
+    frag_color = vec4(clamp(lit, vec3(0.0), vec3(4.0)), alpha);
 }
 "#;
 
@@ -1165,6 +1351,7 @@ struct SkyUniforms {
     local_up: Option<glow::UniformLocation>,
     altitude_norm: Option<glow::UniformLocation>,
     planet_enabled: Option<glow::UniformLocation>,
+    time_s: Option<glow::UniformLocation>,
 }
 
 struct StarUniforms {
@@ -1200,6 +1387,8 @@ struct TerrainUniforms {
     sun_dir: Option<glow::UniformLocation>,
     time_s: Option<glow::UniformLocation>,
     fade_alpha: Option<glow::UniformLocation>,
+    engine_light_pos: Option<glow::UniformLocation>,
+    engine_light_col: Option<glow::UniformLocation>,
 }
 
 struct AtmoUniforms {
@@ -1244,9 +1433,20 @@ pub struct PlanetGfx {
     sphere_vbo: glow::Buffer,
     sphere_ebo: glow::Buffer,
     sphere_index_count: i32,
+
+    engine_light_pos: Cell<Vec3>,
+    engine_light_col: Cell<Vec3>,
 }
 
 impl PlanetGfx {
+    /// Set dynamic orange rocket exhaust point light (render-space position & linear RGB intensity)
+    /// to physically illuminate the launchpad concrete, crawlerway, and surrounding coastal terrain.
+    #[allow(dead_code)]
+    pub fn set_engine_light(&self, pos: Vec3, color_intensity: Vec3) {
+        self.engine_light_pos.set(pos);
+        self.engine_light_col.set(color_intensity.max(Vec3::ZERO));
+    }
+
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let sky_program = super::compile_program(gl, SKY_VERT_SRC, SKY_FRAG_SRC)?;
@@ -1261,6 +1461,7 @@ impl PlanetGfx {
                 local_up: gl.get_uniform_location(sky_program, "u_local_up"),
                 altitude_norm: gl.get_uniform_location(sky_program, "u_altitude_norm"),
                 planet_enabled: gl.get_uniform_location(sky_program, "u_planet_enabled"),
+                time_s: gl.get_uniform_location(sky_program, "u_time_s"),
             };
 
             let star_uniforms = StarUniforms {
@@ -1296,6 +1497,8 @@ impl PlanetGfx {
                 sun_dir: gl.get_uniform_location(terrain_program, "u_sun_dir"),
                 time_s: gl.get_uniform_location(terrain_program, "u_time_s"),
                 fade_alpha: gl.get_uniform_location(terrain_program, "u_fade_alpha"),
+                engine_light_pos: gl.get_uniform_location(terrain_program, "u_engine_light_pos"),
+                engine_light_col: gl.get_uniform_location(terrain_program, "u_engine_light_col"),
             };
 
             let atmo_uniforms = AtmoUniforms {
@@ -1413,6 +1616,8 @@ impl PlanetGfx {
                 sphere_vbo,
                 sphere_ebo,
                 sphere_index_count: sphere_indices.len() as i32,
+                engine_light_pos: Cell::new(Vec3::ZERO),
+                engine_light_col: Cell::new(Vec3::ZERO),
             })
         }
     }
@@ -1463,6 +1668,9 @@ impl PlanetGfx {
             }
             if let Some(loc) = &self.sky_uniforms.planet_enabled {
                 gl.uniform_1_f32(Some(loc), if planet.enabled { 1.0 } else { 0.0 });
+            }
+            if let Some(loc) = &self.sky_uniforms.time_s {
+                gl.uniform_1_f32(Some(loc), planet.time_s);
             }
             gl.bind_vertex_array(Some(self.sky_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -1684,6 +1892,14 @@ impl PlanetGfx {
         }
         if let Some(loc) = &self.terrain_uniforms.fade_alpha {
             gl.uniform_1_f32(Some(loc), fade_alpha);
+        }
+        let eng_pos = self.engine_light_pos.get();
+        let eng_col = self.engine_light_col.get();
+        if let Some(loc) = &self.terrain_uniforms.engine_light_pos {
+            gl.uniform_3_f32(Some(loc), eng_pos.x, eng_pos.y, eng_pos.z);
+        }
+        if let Some(loc) = &self.terrain_uniforms.engine_light_col {
+            gl.uniform_3_f32(Some(loc), eng_col.x, eng_col.y, eng_col.z);
         }
 
         gl.bind_vertex_array(Some(self.clipmap_vao));

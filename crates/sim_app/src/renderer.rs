@@ -5,6 +5,7 @@ mod post_fx;
 
 pub use planet_gfx::{PlanetGfx, PlanetRenderParams};
 
+use crate::particles_gfx::ParticleGfx;
 use crate::scene::{LineVertex, MeshVertex, SceneGeometry};
 use glam::{Mat4, Vec3};
 use glow::HasContext;
@@ -67,6 +68,9 @@ in vec4 v_light_space_pos;
 uniform vec3 u_sun_dir;
 uniform vec3 u_earth_up;
 uniform float u_earthshine_strength;
+uniform float u_space_blend; // -1.0 = VAB Hangar interior, 0.0 = low atmosphere, 1.0 = orbital space
+uniform vec3 u_engine_light_pos;
+uniform vec3 u_engine_light_col;
 uniform float u_additive_mode;
 uniform float u_hdr_enabled;
 uniform float u_shadow_enabled;
@@ -102,35 +106,83 @@ float vnoise2(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// Analytic Procedural IBL Environment Reflection along R = reflect(-V, N)
+// - VAB Hangar (`space_blend < -0.5`): bright overhead skylights, industrial steel walls, concrete bounce
+// - Atmosphere (`space_blend ~ 0..0.5`): azure sky zenith, luminous horizon glow, olive/coastal ground bounce
+// - Orbit / Space (`space_blend ~ 1.0`): pitch-black sky above, vivid blue-and-white Earthshine hemisphere below
+vec3 sample_env_ibl(vec3 r_dir, float roughness, vec3 sun_dir, vec3 up_dir, float space_blend) {
+    float r_up = dot(r_dir, up_dir);
+    float r_sun = max(dot(r_dir, sun_dir), 0.0);
+    float blur = clamp(roughness, 0.06, 0.95);
+
+    if (space_blend < -0.5) {
+        // VAB industrial hangar bay with twin bright overhead daylight strips & sunlit concrete floor
+        vec3 floor_col = vec3(0.24, 0.25, 0.27);
+        vec3 wall_col  = vec3(0.32, 0.36, 0.42);
+        vec3 ceil_col  = vec3(0.42, 0.48, 0.56);
+        vec3 env = mix(floor_col, wall_col, smoothstep(-0.25 - blur * 0.25, 0.20 + blur * 0.25, r_up));
+        env = mix(env, ceil_col, smoothstep(0.25, 0.85, r_up));
+
+        // Overhead fluorescent/daylight skylight bays + clerestory window reflection
+        float sky_band = smoothstep(0.60 - blur * 0.22, 0.86, r_up);
+        float strip_x = 0.5 + 0.5 * cos(r_dir.x * 11.0);
+        float strip_z = smoothstep(-0.85, -0.35, -abs(r_dir.z));
+        env += vec3(0.95, 0.98, 1.05) * sky_band * mix(0.42, 0.85, strip_x * (1.0 - blur * 0.55));
+        // Back clerestory sunlit window (-Z)
+        float back_win = smoothstep(0.35, 0.82, -r_dir.z) * smoothstep(-0.05, 0.45, r_up) * (1.0 - smoothstep(0.55, 0.85, r_up));
+        env += vec3(0.92, 0.96, 1.04) * back_win * (1.0 - blur * 0.5) * 0.72 * (0.4 + 0.6 * strip_z);
+        return env;
+    }
+
+    float sp = clamp(space_blend, 0.0, 1.0);
+    float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir));
+
+    // Atmospheric sky + horizon + coastal ground
+    vec3 atmo_zenith  = vec3(0.14, 0.36, 0.76) * (0.35 + 0.65 * sun_lit);
+    vec3 atmo_horizon = vec3(0.62, 0.78, 0.94) * (0.30 + 0.70 * sun_lit);
+    vec3 atmo_ground  = vec3(0.16, 0.19, 0.14) * (0.25 + 0.75 * sun_lit);
+    float h_band = exp(-abs(r_up) * mix(10.0, 2.4, blur));
+    vec3 atmo_env = mix(atmo_ground, atmo_zenith, smoothstep(-0.08 - blur * 0.2, 0.12 + blur * 0.25, r_up));
+    atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.82 - blur * 0.28));
+
+    // Orbital space + vivid sunlit curved Earthshine hemisphere below
+    vec3 space_sky = vec3(0.012, 0.018, 0.032);
+    vec3 earth_hemi = mix(vec3(0.08, 0.18, 0.38), vec3(0.36, 0.64, 1.02), sun_lit);
+    float limb_glow = exp(-abs(r_up + 0.18) * mix(11.0, 3.0, blur)) * (0.35 + 0.65 * sun_lit);
+    vec3 orbit_env = mix(earth_hemi, space_sky, smoothstep(-0.24 - blur * 0.22, 0.04 + blur * 0.22, r_up));
+    orbit_env += vec3(0.42, 0.74, 1.15) * limb_glow * (0.75 - blur * 0.35);
+
+    vec3 env = mix(atmo_env, orbit_env, sp);
+    // Crisp specular solar glint inside IBL reflection
+    float sun_exp = mix(96.0, 10.0, blur);
+    env += vec3(1.45, 1.38, 1.25) * pow(r_sun, sun_exp) * mix(1.1, 0.18, blur);
+    return env;
+}
+
 // Procedural aerospace sheet-metal panel seams, rivets, and brushed grain on one 2D projection plane
-// Returns: x = panel groove darkening [0..1], y = rivet dimple [0..1], z = brushed grain [-0.5..0.5], w = normal slope hint
+// Refined to subtle aerospace tolerances (never noisy dark bricks!)
 vec4 panel_detail_2d(vec2 uv, float metallic) {
-    // Sheet-metal panel grid (~1.1 m horizontal x 1.65 m vertical aerospace skin panels)
-    vec2 cell_uv = uv * vec2(0.90, 0.62);
+    vec2 cell_uv = uv * vec2(0.85, 0.58);
     vec2 g = fract(cell_uv);
     vec2 cell_id = floor(cell_uv);
 
-    // Distance to panel seam edges
     float dx = min(g.x, 1.0 - g.x);
     float dy = min(g.y, 1.0 - g.y);
-    float seam_x = 1.0 - smoothstep(0.008, 0.028, dx);
-    float seam_y = 1.0 - smoothstep(0.007, 0.025, dy);
+    float seam_x = 1.0 - smoothstep(0.005, 0.018, dx);
+    float seam_y = 1.0 - smoothstep(0.004, 0.016, dy);
     float seam = max(seam_x, seam_y);
 
-    // Subtle bevel highlight just beside the seam
-    float bevel = (smoothstep(0.015, 0.045, dy) - smoothstep(0.045, 0.09, dy)) * 0.55;
+    float bevel = (smoothstep(0.010, 0.032, dy) - smoothstep(0.032, 0.068, dy)) * 0.42;
 
-    // Rivet line inset slightly from panel borders
     vec2 riv_uv = fract(cell_uv * 10.0);
-    float riv_dot = 1.0 - smoothstep(0.14, 0.28, length(riv_uv - 0.5));
-    float near_edge_x = (1.0 - smoothstep(0.04, 0.095, abs(dx - 0.055)));
-    float near_edge_y = (1.0 - smoothstep(0.04, 0.095, abs(dy - 0.055)));
+    float riv_dot = 1.0 - smoothstep(0.12, 0.24, length(riv_uv - 0.5));
+    float near_edge_x = (1.0 - smoothstep(0.035, 0.082, abs(dx - 0.048)));
+    float near_edge_y = (1.0 - smoothstep(0.035, 0.082, abs(dy - 0.048)));
     float rivets = riv_dot * max(near_edge_x, near_edge_y);
 
-    // Anisotropic brushed stainless steel / machined aluminum grain + subtle per-panel tint variance
-    float brush = vnoise2(vec2(uv.x * 34.0, uv.y * 4.5)) - 0.5;
-    float micro = vnoise2(uv * 18.0) - 0.5;
-    float panel_var = (hash21(cell_id) - 0.5) * mix(0.025, 0.055, metallic);
+    float brush = vnoise2(vec2(uv.x * 38.0, uv.y * 5.0)) - 0.5;
+    float micro = vnoise2(uv * 20.0) - 0.5;
+    float panel_var = (hash21(cell_id) - 0.5) * mix(0.016, 0.038, metallic);
     float grain = mix(micro, brush, metallic) + panel_var;
 
     return vec4(seam, rivets, grain, bevel);
@@ -209,8 +261,8 @@ void main() {
     float roughness = mix(0.48, 0.17, metallic);
 
     // --- Procedural Tri-Planar Aerospace Surface Micro-Detail (zero aliasing via distance LOD) ---
-    // Active on rocket/pad/VAB scale (< 140 m); cleanly fades out at orbital/map distances!
-    float detail_lod = (1.0 - smoothstep(22.0, 115.0, cam_dist)) * (1.0 - emissive * 0.85);
+    // Active on rocket/pad/VAB scale (< 95 m); subtle sheet-metal lines without noisy "brick" artifacts!
+    float detail_lod = (1.0 - smoothstep(18.0, 92.0, cam_dist)) * (1.0 - emissive * 0.85);
     float micro_ao = 1.0;
     vec3 shaded_n = n;
 
@@ -224,40 +276,40 @@ void main() {
         vec4 dz_p = panel_detail_2d(v_world_pos.xy, metallic);
         vec4 det = dx_p * bw.x + dy_p * bw.y + dz_p * bw.z;
 
-        float seam = det.x * detail_lod;
-        float rivets = det.y * detail_lod;
+        // Suppress panel seams on flat horizontal ground/floor & bright saturated structures so towers look sleek
+        float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(n.y)) * 0.65;
+        float sat_damp = 1.0 - smoothstep(0.25, 0.65, sat) * 0.55;
+        float seam_scale = detail_lod * horiz_damp * sat_damp;
+
+        float seam = det.x * seam_scale;
+        float rivets = det.y * seam_scale;
         float grain = det.z * detail_lod;
-        float bevel = det.w * detail_lod;
+        float bevel = det.w * seam_scale;
 
-        // Circumferential weld seams & vertical tank stringer ribs on cylindrical spacecraft hulls
-        float horiz_band = 1.0 - smoothstep(0.012, 0.038, abs(fract(v_world_pos.y * 0.55) - 0.5));
-        float weld_seam = horiz_band * (1.0 - abs(n.y)) * detail_lod * 0.65;
-        float total_seam = clamp(seam * 0.85 + weld_seam, 0.0, 1.0);
+        float horiz_band = 1.0 - smoothstep(0.008, 0.026, abs(fract(v_world_pos.y * 0.52) - 0.5));
+        float weld_seam = horiz_band * (1.0 - abs(n.y)) * seam_scale * 0.50;
+        float total_seam = clamp(seam * 0.72 + weld_seam, 0.0, 1.0);
 
-        // Painted thermal/cryo-foam micro-roughness (orange/white/yellow tanks) vs brushed bare steel
         float foam_tex = (vnoise2(v_world_pos.xz * 7.5 + v_world_pos.y * 5.2) - 0.5) * (1.0 - metallic) * detail_lod;
-
-        // Subtle heat patina / exhaust soot darkening on dark metallic lower nozzles
-        float dark_metal = smoothstep(0.42, 0.16, max_c) * (1.0 - sat);
+        float dark_metal = smoothstep(0.40, 0.15, max_c) * (1.0 - sat);
         float patina = vnoise2(v_world_pos.xy * 2.8 + v_world_pos.zy * 2.8) * dark_metal * detail_lod;
 
-        // Modulate albedo, roughness, and subtle micro-AO cleanly
-        albedo *= 1.0 - total_seam * 0.14 - rivets * 0.07 + bevel * 0.04 + grain * 0.09 - patina * 0.10;
+        // Subtle machined aerospace seams (0.05..0.08 darkening, never heavy brick outlines)
+        albedo *= 1.0 - total_seam * 0.075 - rivets * 0.035 + bevel * 0.025 + grain * 0.065 - patina * 0.08;
         albedo = max(albedo, vec3(0.01));
 
         roughness = clamp(
-            roughness + total_seam * 0.18 + rivets * 0.10 + foam_tex * 0.14 - grain * 0.08 * metallic + patina * 0.12,
-            0.09,
-            0.88
+            roughness + total_seam * 0.14 + rivets * 0.06 + foam_tex * 0.10 - grain * 0.07 * metallic + patina * 0.10,
+            0.08,
+            0.86
         );
-        micro_ao = 1.0 - total_seam * 0.18 - rivets * 0.08;
+        micro_ao = 1.0 - total_seam * 0.10 - rivets * 0.04;
 
-        // Analytical normal perturbation from panel bevels & brushed grain (zero extra texture taps!)
         vec3 up_ref = abs(n.y) < 0.94 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 t_u = normalize(cross(up_ref, n));
         vec3 t_v = cross(n, t_u);
-        float bump_u = (grain * 0.14 + foam_tex * 0.16) * (0.35 + 0.65 * detail_lod);
-        float bump_v = ((bevel - total_seam * 0.6) * 0.18 + rivets * 0.12) * detail_lod;
+        float bump_u = (grain * 0.09 + foam_tex * 0.10) * (0.35 + 0.65 * detail_lod);
+        float bump_v = ((bevel - total_seam * 0.45) * 0.10 + rivets * 0.07) * detail_lod;
         shaded_n = normalize(n + t_u * bump_u + t_v * bump_v);
     }
 
@@ -285,44 +337,55 @@ void main() {
     vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vdoth, 5.0);
 
     vec3 spec_brdf = (d_ggx * g_smith * fresnel) / max(4.0 * ndotv * ndotl, 0.02);
-    // Slight HDR specular headroom on sunlit bare aluminum/stainless steel
-    vec3 spec_clamped = min(spec_brdf, vec3(mix(2.2, 4.0, u_hdr_enabled)));
+    vec3 spec_clamped = min(spec_brdf, vec3(mix(2.2, 4.2, u_hdr_enabled)));
     vec3 kd = (vec3(1.0) - fresnel) * (1.0 - metallic * 0.65);
     vec3 sun_color = vec3(1.08, 1.03, 0.96);
-    vec3 direct = (kd * albedo * 0.98 + spec_clamped * 0.78) * sun_color * ndotl * shadow;
+    vec3 direct = (kd * albedo * 0.96 + spec_clamped * 0.82) * sun_color * ndotl * shadow;
 
-    // Subtle secondary rim highlight along sunlit metallic silhouettes (masked softly by shadow)
+    // --- Dynamic Engine Exhaust Point Light (illuminates aft skirt, fins, pad deck & umbilical tower!) ---
+    vec3 engine_lit = vec3(0.0);
+    float eng_power = max(u_engine_light_col.r, max(u_engine_light_col.g, u_engine_light_col.b));
+    if (eng_power > 0.005) {
+        vec3 to_eng = u_engine_light_pos - v_world_pos;
+        float dist2 = dot(to_eng, to_eng);
+        float atten = 1.0 / (1.0 + dist2 / 220.0);
+        if (atten > 0.004) {
+            vec3 l_eng = to_eng * inversesqrt(max(dist2, 1e-4));
+            // Wrapped diffuse catches rocket skirts & launch tower trusses realistically
+            float eng_ndotl = clamp(dot(shaded_n, l_eng) * 0.78 + 0.22, 0.0, 1.0);
+            vec3 h_eng = normalize(l_eng + v);
+            float eng_spec = pow(max(dot(shaded_n, h_eng), 0.0), mix(18.0, 64.0, 1.0 - roughness));
+            engine_lit = (albedo * (1.0 - metallic * 0.45) * eng_ndotl + f0 * eng_spec * (0.45 + 0.55 * metallic))
+                * u_engine_light_col * atten;
+        }
+    }
+
+    // Subtle secondary rim highlight along sunlit metallic silhouettes
     float fresnel_view = pow(1.0 - ndotv, 4.0);
     float rim_sun = smoothstep(-0.25, 0.55, ndotl_raw);
     vec3 rim_light = mix(vec3(0.42, 0.68, 1.0), sun_color, 0.55)
-        * fresnel_view * rim_sun * (0.15 + 0.26 * metallic) * (0.35 + 0.65 * shadow);
+        * fresnel_view * rim_sun * (0.14 + 0.24 * metallic) * (0.35 + 0.65 * shadow);
 
-    // Hemisphere ambient fill + sky reflection gradient on bare metal
-    float hemi_up = dot(shaded_n, up_dir) * 0.5 + 0.5;
-    vec3 hemi_col = mix(vec3(0.09, 0.10, 0.12), vec3(0.22, 0.26, 0.32), hemi_up);
-    vec3 ambient = albedo * hemi_col * (1.0 - metallic * 0.32) * micro_ao;
-
-    // Subtle environment sky/hangar reflection on unpainted metallic hulls
+    // --- Analytic Procedural IBL Diffuse & Specular Environment Reflections ---
     vec3 r_dir = reflect(-v, shaded_n);
-    float r_up = dot(r_dir, up_dir) * 0.5 + 0.5;
-    vec3 env_sky = mix(vec3(0.08, 0.10, 0.14), vec3(0.32, 0.44, 0.62), smoothstep(0.15, 0.92, r_up));
-    ambient += f0 * env_sky * metallic * (1.0 - roughness) * 0.34 * micro_ao;
+    vec3 env_diffuse = sample_env_ibl(shaded_n, 0.92, l, up_dir, u_space_blend);
+    vec3 env_spec    = sample_env_ibl(r_dir, roughness, l, up_dir, u_space_blend);
 
-    // Earthshine upward bounce light from the sunlit planet below when in flight/orbit!
+    vec3 fresnel_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+    vec3 ambient = albedo * env_diffuse * (0.58 * (1.0 - metallic * 0.55)) * micro_ao;
+    ambient += fresnel_ibl * env_spec * mix(0.28, 0.78, metallic) * (1.0 - roughness * 0.55) * micro_ao;
+
+    // Extra crisp downward Earthshine fill in flight/orbit
     float nadir_facing = clamp(dot(shaded_n, -up_dir) * 0.72 + 0.28, 0.0, 1.0);
     float planet_sunlit = smoothstep(-0.22, 0.45, dot(up_dir, l));
-    vec3 earth_bounce_tint = mix(vec3(0.10, 0.22, 0.42), vec3(0.24, 0.52, 0.94), planet_sunlit);
-    vec3 earthshine = (albedo * 0.55 + f0 * 0.45) * earth_bounce_tint * nadir_facing * u_earthshine_strength * 0.42 * micro_ao;
-
-    // Specular reflection of Earthshine on downward-facing bare metal
-    float r_nadir = pow(max(dot(r_dir, -up_dir), 0.0), mix(3.0, 9.0, metallic));
-    earthshine += f0 * earth_bounce_tint * r_nadir * u_earthshine_strength * (0.30 * metallic);
+    vec3 earth_bounce_tint = mix(vec3(0.08, 0.20, 0.40), vec3(0.24, 0.54, 0.96), planet_sunlit);
+    vec3 earthshine = albedo * earth_bounce_tint * nadir_facing * u_earthshine_strength * 0.28 * micro_ao;
 
     // Reentry / aerodynamic heating glow detection (orange-red hot nosecones/leading edges -> HDR bloom!)
     float heat_sig = smoothstep(0.32, 0.68, albedo.r - albedo.b) * smoothstep(0.68, 0.96, albedo.r);
     vec3 heat_emissive = vec3(1.25, 0.42, 0.08) * heat_sig * mix(0.32, 0.95, u_hdr_enabled) * u_earthshine_strength;
 
-    vec3 hdr_lit = (ambient + direct + earthshine + rim_light + heat_emissive) * 1.06;
+    vec3 hdr_lit = (ambient + direct + engine_lit + earthshine + rim_light + heat_emissive) * 1.04;
 
     if (u_hdr_enabled > 0.5) {
         // Leave HDR radiance unclamped for RGBA16F bloom + ACES composite!
@@ -371,6 +434,9 @@ struct SolidUniforms {
     camera_pos: Option<glow::UniformLocation>,
     earth_up: Option<glow::UniformLocation>,
     earthshine_strength: Option<glow::UniformLocation>,
+    space_blend: Option<glow::UniformLocation>,
+    engine_light_pos: Option<glow::UniformLocation>,
+    engine_light_col: Option<glow::UniformLocation>,
     additive_mode: Option<glow::UniformLocation>,
     hdr_enabled: Option<glow::UniformLocation>,
     shadow_enabled: Option<glow::UniformLocation>,
@@ -502,6 +568,7 @@ impl ShadowMap {
 /// - GPU-accelerated photorealistic procedural 3D Earth, local terrain clipmap, Rayleigh/Mie atmosphere & starfield
 pub struct GlSceneRenderer {
     planet_gfx: PlanetGfx,
+    particles_gfx: ParticleGfx,
     post_fx: PostFxPipeline,
     shadow_map: Option<ShadowMap>,
     solid_program: glow::Program,
@@ -520,6 +587,7 @@ impl GlSceneRenderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let planet_gfx = PlanetGfx::new(gl)?;
+            let particles_gfx = ParticleGfx::new(gl)?;
             let post_fx = PostFxPipeline::new(gl)?;
             let shadow_map = ShadowMap::new(gl).ok();
             let solid_program = compile_program(gl, SOLID_VERT_SRC, SOLID_FRAG_SRC)?;
@@ -532,6 +600,9 @@ impl GlSceneRenderer {
                 camera_pos: gl.get_uniform_location(solid_program, "u_camera_pos"),
                 earth_up: gl.get_uniform_location(solid_program, "u_earth_up"),
                 earthshine_strength: gl.get_uniform_location(solid_program, "u_earthshine_strength"),
+                space_blend: gl.get_uniform_location(solid_program, "u_space_blend"),
+                engine_light_pos: gl.get_uniform_location(solid_program, "u_engine_light_pos"),
+                engine_light_col: gl.get_uniform_location(solid_program, "u_engine_light_col"),
                 additive_mode: gl.get_uniform_location(solid_program, "u_additive_mode"),
                 hdr_enabled: gl.get_uniform_location(solid_program, "u_hdr_enabled"),
                 shadow_enabled: gl.get_uniform_location(solid_program, "u_shadow_enabled"),
@@ -568,6 +639,7 @@ impl GlSceneRenderer {
 
             Ok(Self {
                 planet_gfx,
+                particles_gfx,
                 post_fx,
                 shadow_map,
                 solid_program,
@@ -712,6 +784,10 @@ impl GlSceneRenderer {
             );
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 
+            // Sync dynamic rocket exhaust orange point light into terrain shader
+            self.planet_gfx
+                .set_engine_light(scene.engine_light_pos, scene.engine_light_col);
+
             // 1. Background sky dome / Milky Way / Sun corona + 3D multi-magnitude starfield
             if planet.draw_stars || planet.enabled {
                 self.planet_gfx
@@ -724,7 +800,7 @@ impl GlSceneRenderer {
                     .draw_earth(gl, scene.view_proj, scene.camera_pos, planet);
             }
 
-            // 3. Opaque Shadow-Mapped PBR 3D meshes with Procedural Tri-Planar Aerospace Detail
+            // 3. Opaque Shadow-Mapped PBR 3D meshes with Procedural IBL & Engine Firelight
             if has_solids {
                 let earth_up = if planet.enabled {
                     (scene.camera_pos - planet.center)
@@ -739,6 +815,11 @@ impl GlSceneRenderer {
                     (1.35 / (dist_r * dist_r).max(1.0)).clamp(0.08, 1.0)
                 } else {
                     0.0
+                };
+                let space_blend = if !planet.enabled {
+                    -1.0_f32 // VAB Hangar interior IBL
+                } else {
+                    planet.altitude_norm.clamp(0.0, 1.0)
                 };
 
                 gl.enable(glow::DEPTH_TEST);
@@ -771,6 +852,25 @@ impl GlSceneRenderer {
                 }
                 if let Some(loc) = &self.solid_uniforms.earthshine_strength {
                     gl.uniform_1_f32(Some(loc), earthshine_strength);
+                }
+                if let Some(loc) = &self.solid_uniforms.space_blend {
+                    gl.uniform_1_f32(Some(loc), space_blend);
+                }
+                if let Some(loc) = &self.solid_uniforms.engine_light_pos {
+                    gl.uniform_3_f32(
+                        Some(loc),
+                        scene.engine_light_pos.x,
+                        scene.engine_light_pos.y,
+                        scene.engine_light_pos.z,
+                    );
+                }
+                if let Some(loc) = &self.solid_uniforms.engine_light_col {
+                    gl.uniform_3_f32(
+                        Some(loc),
+                        scene.engine_light_col.x,
+                        scene.engine_light_col.y,
+                        scene.engine_light_col.z,
+                    );
                 }
                 if let Some(loc) = &self.solid_uniforms.additive_mode {
                     gl.uniform_1_f32(Some(loc), 0.0);
@@ -851,6 +951,18 @@ impl GlSceneRenderer {
                 gl.depth_mask(true);
             }
 
+            // 5b. Cinematic GPU Soft-Particle Volumetric Smoke, Sparks, Cumulus Clouds & Mach-1 Vapor Cone
+            if !scene.particles.is_empty() {
+                self.particles_gfx.draw(
+                    gl,
+                    scene.view_proj,
+                    scene.camera_pos,
+                    sun_dir,
+                    planet.time_s,
+                    &scene.particles,
+                );
+            }
+
             // 6. Orbital trajectory curves, hangar floor grid, CoM/CoP crosshairs
             if !scene.line_vertices.is_empty() {
                 gl.enable(glow::DEPTH_TEST);
@@ -873,14 +985,25 @@ impl GlSceneRenderer {
                 gl.draw_arrays(glow::LINES, 0, scene.line_vertices.len() as i32);
             }
 
-            // 7. Multi-pass HDR Bloom (1/2 + 1/4 separable Gaussian) + ACES Filmic Composite to caller FBO
+            // 7. Depth-Based SSAO + Dual-Scale HDR Bloom + ACES Filmic Composite to caller FBO
             let bloom_strength = if is_map_mode { 0.24 } else { 0.34 };
             let vignette_strength = if is_map_mode { 0.08 } else { 0.14 };
+            let ssao_strength = if is_map_mode {
+                0.0
+            } else if !planet.enabled {
+                0.52 // crisp contact shadows on VAB deck & part seams
+            } else {
+                0.42 // crisp contact occlusion on rocket interstages & launchpad
+            };
+            let (near_plane, far_plane) = (scene.near_plane.max(0.05), scene.far_plane.max(10.0));
             self.post_fx.end_hdr_and_composite(
                 gl,
                 &saved_frame,
                 bloom_strength,
                 vignette_strength,
+                ssao_strength,
+                near_plane,
+                far_plane,
             );
 
             // Restore GL state cleanly for egui
@@ -901,6 +1024,7 @@ impl GlSceneRenderer {
 
     pub fn destroy(&self, gl: &glow::Context) {
         self.planet_gfx.destroy(gl);
+        self.particles_gfx.destroy(gl);
         self.post_fx.destroy(gl);
         unsafe {
             if let Some(sm) = &self.shadow_map {

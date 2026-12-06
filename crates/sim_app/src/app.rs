@@ -200,15 +200,18 @@ impl OrbitalSimApp {
             StartupScene::Liftoff => {
                 world.vessel.throttle = 1.0;
                 world.trigger_stage();
+                // ~1.4s after ignition: rocket lifts ~12 m above the pad amid blazing flame-trench steam & sparks!
                 for _ in 0..85 {
                     world.step_physics_tick(dt);
                 }
                 world.step_frame(dt);
-                self.flight_cam.yaw = 0.78;
-                self.flight_cam.pitch = 0.16;
-                self.flight_cam.distance = 30.0;
+                self.flight_cam.yaw = 0.14;
+                self.flight_cam.pitch = 0.20;
+                self.flight_cam.distance = 36.0;
+                self.flight_cam.target = Vec3::new(0.0, -3.5, 0.0);
                 self.scene = AppScene::Flight;
-                self.toast_message = "Liftoff — engines at full thrust!".into();
+                self.flight_paused = true; // freeze heroic liftoff moment on startup (Space/P/click unpauses)
+                self.toast_message = "Liftoff — engines at full thrust! [Paused for inspection]".into();
             }
             StartupScene::Ascent => {
                 world.autopilot.enabled = true;

@@ -3,6 +3,7 @@ mod ascent_hud;
 mod hangar;
 mod ksp_ui;
 mod navball;
+mod particles_gfx;
 mod renderer;
 mod scene;
 

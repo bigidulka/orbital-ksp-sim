@@ -2,6 +2,10 @@
 pub mod part_meshes;
 
 use self::part_meshes::{get_or_build_part_mesh, stamp_cached_mesh, MeshTint};
+use crate::particles_gfx::{
+    generate_ascent_cloud_particles, generate_launchpad_smoke_particles,
+    generate_mach_vapor_particles, SoftParticle,
+};
 use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -32,10 +36,15 @@ pub struct SceneGeometry {
     pub solid_vertices: Vec<MeshVertex>,
     pub additive_vertices: Vec<MeshVertex>,
     pub line_vertices: Vec<LineVertex>,
+    pub particles: Vec<SoftParticle>,
     pub clear_color: [f32; 4],
     pub sun_dir: Vec3,
     pub view_proj: Mat4,
     pub camera_pos: Vec3,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub engine_light_pos: Vec3,
+    pub engine_light_col: Vec3,
 }
 
 /// Live 3D placement ghost preview descriptor for interactive KSP 1-style VAB snapping.
@@ -193,6 +202,8 @@ pub fn build_hangar_scene_v2(
     let (vp, eye) = camera.view_proj(aspect, 0.1, 400.0);
     geo.view_proj = vp;
     geo.camera_pos = eye;
+    geo.near_plane = 0.1;
+    geo.far_plane = 400.0;
 
     let Ok(vessel) = Vessel::from_blueprint(blueprint, catalog) else {
         return geo;
@@ -464,48 +475,71 @@ pub fn build_flight_scene(
         ..Default::default()
     };
 
-    let (vp, eye) = camera.view_proj(aspect, 0.2, 2_500_000.0);
+    // Acoustic & Max-Q aerodynamic camera micro-shake (strongest on pad liftoff & transonic Max-Q, zero in vacuum!)
+    let mut cam_frame = camera.clone();
+    let thrust_norm_shake = ((world.vessel.current_thrust_n / 1_400_000.0) as f32).clamp(0.0, 1.5);
+    let pad_acoustic = if alt < 240.0 && world.vessel.current_thrust_n > 5_000.0 {
+        (1.0 - (alt as f32 / 240.0)).powf(1.3) * thrust_norm_shake * 0.24
+    } else {
+        0.0
+    };
+    let q_shake = ((world.aero_state.dynamic_pressure_pa as f32 - 8_000.0) / 36_000.0).clamp(0.0, 1.0) * 0.16;
+    let mach_buffet = (1.0 - ((world.aero_state.mach as f32 - 1.0).abs() / 0.16)).clamp(0.0, 1.0)
+        * (world.last_atmo.density_kg_m3 as f32).clamp(0.0, 1.0)
+        * 0.12;
+    let shake_amp = (pad_acoustic + q_shake + mach_buffet) * (cam_frame.distance / 24.0).clamp(0.45, 1.5);
+    if shake_amp > 0.002 && !world.vessel.landed {
+        let t = anim_time_s;
+        let sx = (t * 47.3).sin() * 0.52 + (t * 91.7 + 1.3).cos() * 0.34 + (t * 23.1).sin() * 0.14;
+        let sy = (t * 53.9 + 0.7).cos() * 0.50 + (t * 83.3 + 2.1).sin() * 0.36 + (t * 19.7).cos() * 0.14;
+        let sz = (t * 41.1 + 2.4).sin() * 0.55 + (t * 77.9).cos() * 0.45;
+        cam_frame.target += Vec3::new(sx, sy, sz) * shake_amp;
+    }
+
+    let (vp, eye) = cam_frame.view_proj(aspect, 0.2, 2_500_000.0);
     geo.view_proj = vp;
     geo.camera_pos = eye;
+    geo.near_plane = 0.2;
+    geo.far_plane = 2_500_000.0;
 
-    // 1. Space Center Launchpad Complex (concrete deck, flame trench, 4 clamp towers, crawlerway & VAB silhouette)
+    // 1. Space Center Launchpad Complex (concrete deck, flame trench, 4 clamp towers, cryo farm, lightning masts, crawlerway & VAB silhouette)
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
     let pad_rel_w = pad_pos_w - world.vessel.pos;
     let pad_dist_m = pad_rel_w.length();
     if pad_dist_m < 40_000.0 {
         let pad_rel_l = (world_to_local * pad_rel_w).as_vec3();
-        let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize();
+        let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize_or(Vec3::Y);
         append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
 
-        // 1b. Launchpad Flame-Trench Exhaust Smoke & Steam Billows during ignition & liftoff
-        if pad_dist_m < 140.0 && world.vessel.current_thrust_n > 1_000.0 {
-            let thrust_norm = ((world.vessel.current_thrust_n / 1_600_000.0).sqrt() as f32).clamp(0.25, 1.4);
-            let proximity = (1.0 - (pad_dist_m as f32 / 140.0)).clamp(0.0, 1.0);
-            append_launchpad_smoke(
-                &mut geo.solid_vertices,
-                &mut geo.additive_vertices,
+        // 1b. Cinematic GPU Soft-Particle Launchpad Flame-Trench Exhaust Smoke, Steam & Sparks
+        if pad_dist_m < 185.0 && world.vessel.current_thrust_n > 1_000.0 {
+            let pad_east_w = glam::DVec3::Y.cross(pad_up_w).normalize_or(glam::DVec3::NEG_Z);
+            let pad_north_w = pad_up_w.cross(pad_east_w).normalize_or(glam::DVec3::Y);
+            let pad_east_l = (world_to_local * pad_east_w).as_vec3().normalize_or(Vec3::X);
+            let pad_north_l = (world_to_local * pad_north_w).as_vec3().normalize_or(Vec3::NEG_Z);
+            generate_launchpad_smoke_particles(
                 pad_rel_l,
                 pad_up_l,
-                thrust_norm,
-                proximity,
+                pad_east_l,
+                pad_north_l,
+                world.vessel.current_thrust_n as f32,
+                pad_dist_m as f32,
                 anim_time_s,
+                &mut geo.particles,
             );
         }
     }
 
-    // 1c. 3D Volumetric-Feel Ascent Cloud Deck Layer at 5.5-8.5 km Altitude (anchored in planet surface frame!)
-    if alt < 35_000.0 {
-        let rot_q = glam::DQuat::from_rotation_y(world.planet_rotation_rad());
-        let body_fixed_to_local = world_to_local * glam::DMat3::from_quat(rot_q);
-        append_ascent_clouds(
-            &mut geo.solid_vertices,
+    // 1c. Cinematic GPU Soft-Particle Volumetric Cumulus Cloud Deck (4.5-8.5 km, anchored in surface frame!)
+    if alt < 32_000.0 {
+        generate_ascent_cloud_particles(
+            world.vessel.pos,
             pad_pos_w,
             pad_up_w,
-            world.vessel.pos,
             world_to_local,
-            body_fixed_to_local,
             alt as f32,
-            sun_local,
+            anim_time_s,
+            &mut geo.particles,
         );
     }
 
@@ -521,6 +555,30 @@ pub fn build_flight_scene(
     let vessel_mat = Mat4::from_quat(vessel_rot_local) * Mat4::from_translation(com_shift);
     let heat_glow = ((world.aero_state.max_part_temp_k - 550.0) / 1400.0).clamp(0.0, 1.0) as f32;
     let rev = world.catalog.revision;
+
+    // 2a. Prandtl-Glauert Transonic Mach 1 Vapor Condensation Cone
+    let nose_dir_l = (vessel_rot_local * Vec3::Y).normalize_or(Vec3::Y);
+    generate_mach_vapor_particles(
+        Vec3::ZERO,
+        nose_dir_l,
+        world.aero_state.mach as f32,
+        world.last_atmo.density_kg_m3 as f32,
+        anim_time_s,
+        &mut geo.particles,
+    );
+
+    // 2b. Dynamic Rocket Exhaust Orange-Amber Point Light (illuminates aft skirt, fins, pad deck & terrain!)
+    if world.vessel.current_thrust_n > 2_000.0 {
+        let bottom_y = world.vessel.mass_props.bottom_extent_m as f32;
+        let exhaust_local = vessel_mat.transform_point3(Vec3::new(0.0, bottom_y - 2.2, 0.0));
+        let thrust_mag = ((world.vessel.current_thrust_n / 1_200_000.0) as f32).sqrt().clamp(0.25, 1.85);
+        let flicker = 0.90
+            + 0.07 * (anim_time_s * 43.0).sin()
+            + 0.05 * (anim_time_s * 71.0 + 1.4).cos();
+        let intensity = thrust_mag * flicker * 2.4;
+        geo.engine_light_pos = exhaust_local;
+        geo.engine_light_col = Vec3::new(1.0 * intensity, 0.56 * intensity, 0.18 * intensity);
+    }
 
     for p in &world.vessel.parts {
         let Some(def) = world.catalog.part(&p.part_id) else {
@@ -587,6 +645,8 @@ pub fn build_map_scene(
     let (vp, eye) = camera.view_proj(aspect, near, far);
     geo.view_proj = vp;
     geo.camera_pos = eye;
+    geo.near_plane = near;
+    geo.far_plane = far;
 
     // Equatorial reference grid ring
     push_circle_xz(
@@ -1409,69 +1469,114 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         [0.52, 0.54, 0.58, 0.0],
     );
     push_uv_sphere(verts, wt_pos, 4.2, 10, 7, [0.84, 0.86, 0.90, 0.0]);
+
+    // 6. Cape-Canaveral / Starbase Spaceport Surroundings:
+    //    - 4 tall perimeter lightning-protection masts around the pad
+    //    - Twin white spherical LOX & CH4 cryogenic propellant storage spheres on steel tripods
+    //    - Deep-space parabolic tracking dish beside the service road
+    for &(lx, lz) in &[(-26.0_f32, -22.0_f32), (26.0, -22.0), (-26.0, 22.0), (26.0, 22.0)] {
+        let mast_m = base_mat * Mat4::from_translation(Vec3::new(lx, 17.5, lz));
+        push_frustum(
+            verts,
+            mast_m,
+            0.16,
+            0.42,
+            39.0,
+            6,
+            [0.64, 0.67, 0.72, 0.0],
+            [0.44, 0.47, 0.52, 0.0],
+        );
+        // Subtle red aviation marker at lightning-mast peak
+        let tip = base_mat.transform_point3(Vec3::new(lx, 37.3, lz));
+        push_uv_sphere(verts, tip, 0.34, 6, 5, red_beacon);
+    }
+
+    // Twin cryogenic LOX / CH4 storage spheres (southeast & southwest of the pad apron)
+    for &(cx, cz, r_sphere, stripe_col) in &[
+        (36.0_f32, -32.0_f32, 5.2_f32, [0.22, 0.52, 0.78, 0.0]),
+        (48.0_f32, -24.0_f32, 4.4_f32, [0.76, 0.44, 0.20, 0.0]),
+    ] {
+        let sp_center = base_mat.transform_point3(Vec3::new(cx, r_sphere + 2.8, cz));
+        push_uv_sphere(verts, sp_center, r_sphere, 12, 8, [0.88, 0.90, 0.92, 0.0]);
+        // Equatorial identification band around cryo sphere
+        push_frustum(
+            verts,
+            base_mat * Mat4::from_translation(Vec3::new(cx, r_sphere + 2.8, cz)),
+            r_sphere * 1.015,
+            r_sphere * 1.015,
+            0.85,
+            12,
+            stripe_col,
+            stripe_col,
+        );
+        // 4 vertical steel support legs + concrete pad
+        push_frustum(
+            verts,
+            base_mat * Mat4::from_translation(Vec3::new(cx, -1.8, cz)),
+            r_sphere * 1.25,
+            r_sphere * 1.35,
+            1.6,
+            8,
+            [0.36, 0.37, 0.39, 0.0],
+            [0.30, 0.31, 0.33, 0.0],
+        );
+        for leg in 0..4 {
+            let la = (leg as f32) * FRAC_PI_2 + FRAC_PI_4;
+            let leg_m = base_mat
+                * Mat4::from_translation(Vec3::new(
+                    cx + la.cos() * r_sphere * 0.78,
+                    r_sphere * 0.55,
+                    cz + la.sin() * r_sphere * 0.78,
+                ));
+            push_frustum(
+                verts,
+                leg_m,
+                0.22,
+                0.28,
+                r_sphere * 1.35 + 2.0,
+                6,
+                [0.44, 0.47, 0.52, 0.0],
+                [0.36, 0.39, 0.44, 0.0],
+            );
+        }
+    }
+
+    // Telemetry & Tracking Station parabolic dish east of the crawlerway
+    let dish_x = -46.0_f32;
+    let dish_z = -74.0_f32;
+    push_frustum(
+        verts,
+        base_mat * Mat4::from_translation(Vec3::new(dish_x, 3.8, dish_z)),
+        1.6,
+        2.3,
+        10.5,
+        8,
+        [0.54, 0.57, 0.61, 0.0],
+        [0.42, 0.44, 0.48, 0.0],
+    );
+    let dish_mat = base_mat
+        * Mat4::from_translation(Vec3::new(dish_x, 10.6, dish_z))
+        * Mat4::from_rotation_y(0.55)
+        * Mat4::from_rotation_x(-0.62);
+    push_frustum(
+        verts,
+        dish_mat,
+        5.4,
+        1.4,
+        2.1,
+        12,
+        [0.86, 0.88, 0.91, 0.0],
+        [0.64, 0.67, 0.72, 0.0],
+    );
 }
 
 // ============================================================================
 // High-Craft Visual Flight FX:
-// 1. Launchpad Flame-Trench Exhaust Smoke & Steam Billows
-// 2. 3D Volumetric-Feel Ascent Cloud Deck (5.5-8.5 km, surface-anchored)
-// 3. 3D Deployed Parachute Canopy + 8 Taut Shroud Lines
-// 4. Dual-Layer Reentry Plasma Bow Shock & Ionization Wake
+// 1. Open-Ended Plume / Shock-Shell Frustum Helper
+// 2. 3D Deployed Parachute Canopy + 8 Taut Shroud Lines
+// 3. Dual-Layer Reentry Plasma Bow Shock & Ionization Wake
+// (Volumetric smoke, sparks, cumulus clouds & Mach-1 vapor now live in `particles_gfx.rs`!)
 // ============================================================================
-
-/// Deterministic low-discrepancy pseudo-random helper in `[0.0, 1.0)`.
-#[inline]
-fn hash_f32(n: u32) -> f32 {
-    let mut x = n.wrapping_mul(0x9E37_79B9);
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x85EB_CA6B);
-    x ^= x >> 13;
-    x = x.wrapping_mul(0xC2B2_AE35);
-    x ^= x >> 16;
-    (x as f32) / (u32::MAX as f32)
-}
-
-/// Push a lightweight 8-triangle octahedron puff (great for volumetric smoke/steam/cloud billows
-/// without blowing the Flight triangle budget!). Supports non-uniform ellipsoid scale & vertical
-/// top/bottom color shading.
-fn push_shaded_octa_puff(
-    verts: &mut Vec<MeshVertex>,
-    mat: Mat4,
-    radii: Vec3,
-    top_col: [f32; 4],
-    mid_col: [f32; 4],
-    bot_col: [f32; 4],
-) {
-    let normal_mat = glam::Mat3::from_mat4(mat);
-    let top = mat.transform_point3(Vec3::new(0.0, radii.y, 0.0));
-    let bot = mat.transform_point3(Vec3::new(0.0, -radii.y, 0.0));
-    let ring = [
-        mat.transform_point3(Vec3::new(radii.x, 0.0, 0.0)),
-        mat.transform_point3(Vec3::new(0.0, 0.0, radii.z)),
-        mat.transform_point3(Vec3::new(-radii.x, 0.0, 0.0)),
-        mat.transform_point3(Vec3::new(0.0, 0.0, -radii.z)),
-    ];
-    let n_top = (normal_mat * Vec3::Y).normalize_or(Vec3::Y);
-    let n_bot = (normal_mat * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
-    let n_ring = [
-        (normal_mat * Vec3::X).normalize_or(Vec3::X),
-        (normal_mat * Vec3::Z).normalize_or(Vec3::Z),
-        (normal_mat * Vec3::NEG_X).normalize_or(Vec3::NEG_X),
-        (normal_mat * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z),
-    ];
-
-    for i in 0..4 {
-        let j = (i + 1) & 3;
-        // Upper pyramid face
-        verts.push(MeshVertex { pos: top.to_array(), normal: n_top.to_array(), color: top_col });
-        verts.push(MeshVertex { pos: ring[j].to_array(), normal: n_ring[j].to_array(), color: mid_col });
-        verts.push(MeshVertex { pos: ring[i].to_array(), normal: n_ring[i].to_array(), color: mid_col });
-        // Lower pyramid face
-        verts.push(MeshVertex { pos: bot.to_array(), normal: n_bot.to_array(), color: bot_col });
-        verts.push(MeshVertex { pos: ring[i].to_array(), normal: n_ring[i].to_array(), color: mid_col });
-        verts.push(MeshVertex { pos: ring[j].to_array(), normal: n_ring[j].to_array(), color: mid_col });
-    }
-}
 
 /// Push an open-ended frustum (side wall only, no end caps) for clean additive plumes, shock diamonds,
 /// and plasma bow shock shells without interior cap artifacts.
@@ -1511,258 +1616,6 @@ fn push_open_frustum(
         verts.push(MeshVertex { pos: t0.to_array(), normal: n0.to_array(), color: top_col });
         verts.push(MeshVertex { pos: b1.to_array(), normal: n1.to_array(), color: bot_col });
         verts.push(MeshVertex { pos: t1.to_array(), normal: n1.to_array(), color: top_col });
-    }
-}
-
-/// Launchpad Volumetric Exhaust Smoke & Steam Plumes billowing out of both flame trench exits
-/// (`±X` primary dual-deflector exits + secondary radial pad spill along `±Z`).
-/// 40 animated low-poly octahedron puffs (~320 tris total) + warm fiery steam core glow under nozzles.
-fn append_launchpad_smoke(
-    solid: &mut Vec<MeshVertex>,
-    additive: &mut Vec<MeshVertex>,
-    pad_pos: Vec3,
-    pad_up: Vec3,
-    thrust_norm: f32,
-    proximity: f32,
-    anim_time_s: f32,
-) {
-    let up = pad_up.normalize_or(Vec3::Y);
-    let rot = glam::Quat::from_rotation_arc(Vec3::Y, up);
-    let base_mat = Mat4::from_translation(pad_pos) * Mat4::from_quat(rot);
-    let scale_env = (0.55 + 0.55 * thrust_norm) * (0.35 + 0.65 * proximity);
-
-    // Warm glowing exhaust impingement cloud right inside the flame trench beneath the nozzles
-    let core_pulse = 0.90 + 0.10 * (anim_time_s * 28.0).sin();
-    let core_r = (3.4 + 1.8 * thrust_norm) * (0.45 + 0.55 * proximity) * core_pulse;
-    let core_mat = base_mat * Mat4::from_translation(Vec3::new(0.0, 0.35, 0.0));
-    push_shaded_octa_puff(
-        additive,
-        core_mat,
-        Vec3::new(core_r * 1.45, core_r * 0.72, core_r * 1.15),
-        [1.15 * proximity, 0.78 * proximity, 0.36 * proximity, 1.0],
-        [1.05 * proximity, 0.64 * proximity, 0.26 * proximity, 1.0],
-        [0.85 * proximity, 0.38 * proximity, 0.12 * proximity, 1.0],
-    );
-
-    // 22 deterministic animated billowing smoke/steam puffs (rounded 8x4 ellipsoids -> smooth soft steam clouds!)
-    const TOTAL_PUFFS: usize = 22;
-    for i in 0..TOTAL_PUFFS {
-        let seed = (i as u32) * 37 + 11;
-        let r0 = hash_f32(seed);
-        let r1 = hash_f32(seed + 1);
-        let r2 = hash_f32(seed + 2);
-        let r3 = hash_f32(seed + 3);
-
-        // Staggered lifecycle age `u` in [0, 1) advancing smoothly with anim_time_s
-        let speed = 0.36 + 0.22 * r0;
-        let u = (anim_time_s * speed + (i as f32) / (TOTAL_PUFFS as f32) + r1 * 0.17).fract();
-
-        let (px, py, pz) = if i < 16 {
-            // Primary flame trench jet: side = -1.0 (-X) or +1.0 (+X)
-            let side = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
-            let dist = (2.6 + u.powf(0.82) * (34.0 + 14.0 * r2)) * scale_env;
-            // Billows hug the concrete trench early, then curl & rise gently as steam expands!
-            let rise = -0.35 + (u * u * (11.5 + 7.0 * r1) + u * 2.4) * scale_env;
-            let lateral = (r3 - 0.5) * (3.6 + u * 16.0) * scale_env
-                + (anim_time_s * 1.9 + i as f32).sin() * (0.4 + u * 1.4);
-            (side * dist, rise, lateral)
-        } else {
-            // Secondary cross-pad steam spill curling along ±Z away from the blast deflector
-            let side_z = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
-            let dist_z = (3.4 + u.powf(0.85) * (18.0 + 7.0 * r2)) * scale_env;
-            let rise = 0.2 + (u * u * (8.5 + 4.0 * r1) + u * 1.6) * scale_env;
-            let lateral_x = (r3 - 0.5) * (4.5 + u * 10.0) * scale_env;
-            (lateral_x, rise, side_z * dist_z)
-        };
-
-        // Puff swells as it rolls out, then shrinks gracefully near end of life (no sudden popping!)
-        let swell = (0.38 + u * 1.65) * (1.0 - (u - 0.78).max(0.0) / 0.22).clamp(0.0, 1.0);
-        let base_r = (1.55 + r2 * 1.35) * swell * scale_env;
-        if base_r < 0.22 {
-            continue;
-        }
-
-        // Near nozzles: warm orange-lit bright steam; further out: soft sunlit white billowing clouds!
-        let hot = (1.0 - (u / 0.34)).clamp(0.0, 1.0) * proximity;
-        let emissive = 0.42 + hot * 0.42; // high soft self-scatter so steam reads as white smoke, not gray metal!
-        let smoke_shade = 0.90 - u * 0.10 + r0 * 0.05;
-
-        let puff_col = [
-            (smoke_shade + hot * 0.15).min(1.0),
-            (smoke_shade * 0.98 + hot * 0.02).min(1.0),
-            (smoke_shade * 0.99 - hot * 0.28).clamp(0.0, 1.0),
-            emissive,
-        ];
-
-        let spin = anim_time_s * (0.45 + 0.55 * r1) * if i % 2 == 0 { 1.0 } else { -1.0 } + r3 * TAU;
-        let puff_mat = base_mat
-            * Mat4::from_translation(Vec3::new(px, py, pz))
-            * Mat4::from_rotation_y(spin)
-            * Mat4::from_rotation_z(spin * 0.35);
-
-        push_ellipsoid_puff(
-            solid,
-            puff_mat,
-            Vec3::new(base_r * 1.32, base_r * 0.90, base_r * 1.18),
-            puff_col,
-        );
-    }
-}
-
-/// 3D Volumetric-Feel Ascent Cloud Deck Layer floating at `5,500–8,500 m` altitude around the
-/// launch corridor (`radius 2.5 km .. 35 km`), anchored in the planet's rotating surface frame so
-/// the rocket genuinely climbs UP THROUGH and ABOVE the clouds from 0 km -> 14 km!
-#[allow(clippy::too_many_arguments)]
-fn append_ascent_clouds(
-    solid: &mut Vec<MeshVertex>,
-    pad_pos_w: glam::DVec3,
-    pad_up_w: glam::DVec3,
-    vessel_pos_w: glam::DVec3,
-    world_to_local: glam::DMat3,
-    _body_fixed_to_local: glam::DMat3,
-    vessel_alt_m: f32,
-    sun_local: Vec3,
-) {
-    // Smooth fade-out between 24 km and 35 km so the 3D cumulus deck blends cleanly into the orbital Earth clouds below.
-    let fade = if vessel_alt_m <= 24_000.0 {
-        1.0_f32
-    } else {
-        (1.0 - (vessel_alt_m - 24_000.0) / 11_000.0).clamp(0.0, 1.0)
-    };
-    if fade <= 0.02 {
-        return;
-    }
-
-    // Build a surface-anchored tangent basis right at the launchpad (rotates with the planet!)
-    let pad_up = pad_up_w.normalize_or(glam::DVec3::X);
-    let pad_east = glam::DVec3::Y.cross(pad_up).normalize_or(glam::DVec3::NEG_Z);
-    let pad_north = pad_up.cross(pad_east).normalize_or(glam::DVec3::Y);
-    let body_r = pad_pos_w.length();
-
-    // Sunlit warm white-cream tops, cool atmospheric blue-gray undersides; as `fade` drops above 24 km
-    // we shrink the cloud puffs smoothly down so there is zero harsh pop-out.
-    let sun_lit = (sun_local.y * 0.5 + 0.5).clamp(0.22, 1.0);
-    let top_col = [
-        (0.95 * sun_lit + 0.04).min(1.0),
-        (0.94 * sun_lit + 0.04).min(1.0),
-        (0.91 * sun_lit + 0.06).min(1.0),
-        0.18 * fade,
-    ];
-    let mid_col = [
-        0.82 * sun_lit + 0.06,
-        0.84 * sun_lit + 0.07,
-        0.89 * sun_lit + 0.08,
-        0.12 * fade,
-    ];
-    let bot_col = [
-        0.52 * sun_lit + 0.08,
-        0.58 * sun_lit + 0.10,
-        0.70 * sun_lit + 0.12,
-        0.06 * fade,
-    ];
-
-    // 18 soft multi-puff cumulus banks (rounded 8x4 ellipsoids — zero sharp pyramid facets, < 3.5k tris total!)
-    const NUM_CLUSTERS: usize = 18;
-    for i in 0..NUM_CLUSTERS {
-        let seed = (i as u32) * 53 + 101;
-        let r0 = hash_f32(seed);
-        let r1 = hash_f32(seed + 1);
-        let r2 = hash_f32(seed + 2);
-        let r3 = hash_f32(seed + 3);
-
-        // Golden-angle spiral ring from 3.5 km to 36 km around the launch corridor
-        let frac = (i as f32 + 0.5) / (NUM_CLUSTERS as f32);
-        let radial_km = 3.5 + frac.powf(1.18) * 32.5;
-        let angle = (i as f32) * 2.399_963_2 + r0 * 0.35;
-        let east_m = (radial_km * 1000.0 * angle.cos() + 2_200.0) as f64;
-        let north_m = (radial_km * 1000.0 * angle.sin()) as f64;
-        let cloud_alt_m = (5_800.0 + r1 * 2_800.0) as f64;
-
-        // Place accurately on the curved spherical atmosphere shell above the launchpad
-        let horiz = pad_east * east_m + pad_north * north_m;
-        let surface_dir = (pad_pos_w + horiz).normalize();
-        let cloud_pos_w = surface_dir * (body_r + cloud_alt_m);
-
-        let cloud_rel_l = (world_to_local * (cloud_pos_w - vessel_pos_w)).as_vec3();
-        let cloud_up_l = (world_to_local * surface_dir).as_vec3().normalize_or(Vec3::Y);
-        let q = glam::Quat::from_rotation_arc(Vec3::Y, cloud_up_l)
-            * glam::Quat::from_rotation_y(r2 * TAU);
-        let cluster_mat = Mat4::from_translation(cloud_rel_l) * Mat4::from_quat(q);
-
-        // Soft rounded cumulus lobes (flat wide cloud banks with high self-scattering emissive)
-        let s = (0.78 + r3 * 0.82) * fade;
-        let rx = 1280.0 * s;
-        let ry = 210.0 * s;
-        let rz = 940.0 * s;
-
-        let cloud_top = [
-            (0.97 * sun_lit + 0.03).min(1.0),
-            (0.97 * sun_lit + 0.03).min(1.0),
-            (0.98 * sun_lit + 0.02).min(1.0),
-            0.52 * fade,
-        ];
-        let cloud_mid = [
-            0.88 * sun_lit + 0.06,
-            0.91 * sun_lit + 0.06,
-            0.96 * sun_lit + 0.04,
-            0.40 * fade,
-        ];
-
-        push_ellipsoid_puff(
-            solid,
-            cluster_mat * Mat4::from_translation(Vec3::new(0.0, ry * 0.14, 0.0)),
-            Vec3::new(rx, ry * 1.05, rz),
-            cloud_top,
-        );
-        push_ellipsoid_puff(
-            solid,
-            cluster_mat * Mat4::from_translation(Vec3::new(rx * 0.62, -ry * 0.05, rz * 0.24)),
-            Vec3::new(rx * 0.72, ry * 0.80, rz * 0.68),
-            cloud_mid,
-        );
-        push_ellipsoid_puff(
-            solid,
-            cluster_mat * Mat4::from_translation(Vec3::new(-rx * 0.58, -ry * 0.08, -rz * 0.26)),
-            Vec3::new(rx * 0.66, ry * 0.74, rz * 0.70),
-            cloud_mid,
-        );
-    }
-    let _ = (top_col, mid_col, bot_col);
-}
-
-/// Soft low-poly rounded ellipsoid puff (8x4 segments = 64 tris, smooth normals).
-fn push_ellipsoid_puff(
-    verts: &mut Vec<MeshVertex>,
-    mat: Mat4,
-    radii: Vec3,
-    color: [f32; 4],
-) {
-    let normal_mat = glam::Mat3::from_mat4(mat);
-    let slices = 8usize;
-    let stacks = 4usize;
-    for st in 0..stacks {
-        let p0 = std::f32::consts::PI * (st as f32 / stacks as f32);
-        let p1 = std::f32::consts::PI * ((st + 1) as f32 / stacks as f32);
-        for sl in 0..slices {
-            let t0 = TAU * (sl as f32 / slices as f32);
-            let t1 = TAU * ((sl + 1) as f32 / slices as f32);
-            let pt = |phi: f32, theta: f32| -> (Vec3, Vec3) {
-                let u = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
-                let p = mat.transform_point3(u * radii);
-                let n = (normal_mat * (u / radii.max(Vec3::splat(1e-3)))).normalize_or(Vec3::Y);
-                (p, n)
-            };
-            let (p00, n00) = pt(p0, t0);
-            let (p10, n10) = pt(p1, t0);
-            let (p11, n11) = pt(p1, t1);
-            let (p01, n01) = pt(p0, t1);
-            verts.push(MeshVertex { pos: p00.to_array(), normal: n00.to_array(), color });
-            verts.push(MeshVertex { pos: p10.to_array(), normal: n10.to_array(), color });
-            verts.push(MeshVertex { pos: p11.to_array(), normal: n11.to_array(), color });
-            verts.push(MeshVertex { pos: p00.to_array(), normal: n00.to_array(), color });
-            verts.push(MeshVertex { pos: p11.to_array(), normal: n11.to_array(), color });
-            verts.push(MeshVertex { pos: p01.to_array(), normal: n01.to_array(), color });
-        }
     }
 }
 
@@ -2288,12 +2141,16 @@ mod tests {
         let pad_fire = build_flight_scene(&world, &cam, 16.0 / 9.0, 1.25);
 
         assert!(
-            pad_fire.solid_vertices.len() > pad_idle.solid_vertices.len(),
-            "Launchpad exhaust smoke/steam puffs should add solid geometry during ignition"
+            pad_fire.particles.len() > pad_idle.particles.len() + 80,
+            "Launchpad exhaust smoke/steam + sparks should emit GPU soft-particles during ignition"
+        );
+        assert!(
+            pad_fire.engine_light_col.length() > 0.5,
+            "Active engine should emit dynamic orange exhaust point light"
         );
         assert!(
             pad_fire.additive_vertices.len() > pad_idle.additive_vertices.len() + 200,
-            "Mach-diamond exhaust plume + trench steam core should emit rich additive geometry"
+            "Mach-diamond exhaust plume should emit rich additive geometry"
         );
         let fire_total_tris = (pad_fire.solid_vertices.len() + pad_fire.additive_vertices.len()) / 3;
         eprintln!(
