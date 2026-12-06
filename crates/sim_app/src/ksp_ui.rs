@@ -1115,15 +1115,15 @@ pub fn draw_ksp_staging_column(
                 painter.text(
                     up_rect.center(),
                     Align2::CENTER_CENTER,
-                    "▲",
-                    FontId::proportional(8.5),
+                    "^",
+                    FontId::monospace(10.0),
                     if up_resp.hovered() { Color32::WHITE } else { Color32::from_rgb(32, 20, 10) },
                 );
                 painter.text(
                     dn_rect.center(),
                     Align2::CENTER_CENTER,
-                    "▼",
-                    FontId::proportional(8.5),
+                    "v",
+                    FontId::monospace(10.0),
                     if dn_resp.hovered() { Color32::WHITE } else { Color32::from_rgb(32, 20, 10) },
                 );
                 if up_resp.clicked() {
@@ -1368,6 +1368,7 @@ pub fn draw_vab_bottom_dock(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                         ui.label(
                             egui::RichText::new(format!("Δv {:.0} m/s", total_dv_vac))
                                 .monospace()
@@ -1393,11 +1394,11 @@ pub fn draw_vab_bottom_dock(
 
                 ui.separator();
 
-                // 6. Engineer's Report Badge Button (green ✓ / amber ! / red ✕ — opens popover on click)
+                // 6. Engineer's Report Badge Button (green OK / amber ! / red ERR — opens popover on click)
                 let (badge_col, badge_sym, tip) = if err_count > 0 {
                     (
                         KSP_RED,
-                        format!("✕ {}", err_count),
+                        format!("ERR {}", err_count),
                         format!("Engineer's Report: {err_count} error(s), {warn_count} warning(s)"),
                     )
                 } else if warn_count > 0 {
@@ -1409,7 +1410,7 @@ pub fn draw_vab_bottom_dock(
                 } else {
                     (
                         KSP_GREEN,
-                        "✓ OK".to_string(),
+                        "OK".to_string(),
                         "Engineer's Report: All pre-flight checks nominal".to_string(),
                     )
                 };

@@ -468,8 +468,13 @@ pub fn draw_ascent_helper_2d(
                 .corner_radius(3.0)
                 .inner_margin(egui::Margin::symmetric(6, 1));
             badge_frame.show(ui, |ui| {
+                let badge_txt = if guidance.phase_label == "STABLE ORBIT ✓" {
+                    "STABLE ORBIT"
+                } else {
+                    guidance.phase_label
+                };
                 ui.label(
-                    egui::RichText::new(guidance.phase_label)
+                    egui::RichText::new(badge_txt)
                         .size(10.0)
                         .strong()
                         .monospace()

@@ -227,7 +227,7 @@ impl OrbitalSimApp {
                 }
                 world.step_frame(dt);
                 self.flight_cam.yaw = 0.72;
-                self.flight_cam.pitch = 0.20;
+                self.flight_cam.pitch = 0.42;
                 self.flight_cam.distance = 13.5;
                 self.scene = if startup == StartupScene::Map {
                     AppScene::Map
@@ -809,7 +809,7 @@ impl OrbitalSimApp {
                             }
                         }
                         if ui
-                            .add_enabled(self.hangar.can_undo(), egui::Button::new("↶").small())
+                            .add_enabled(self.hangar.can_undo(), egui::Button::new("Undo").small())
                             .on_hover_text("Undo (Ctrl+Z)")
                             .clicked()
                         {
@@ -818,7 +818,7 @@ impl OrbitalSimApp {
                             self.audio.trigger(SoundEvent::UiClick);
                         }
                         if ui
-                            .add_enabled(self.hangar.can_redo(), egui::Button::new("↷").small())
+                            .add_enabled(self.hangar.can_redo(), egui::Button::new("Redo").small())
                             .on_hover_text("Redo (Ctrl+Y)")
                             .clicked()
                         {
@@ -854,14 +854,14 @@ impl OrbitalSimApp {
 
                         if self.scene == AppScene::Hangar {
                             let launch_btn = egui::Button::new(
-                                egui::RichText::new("🚀 LAUNCH")
+                                egui::RichText::new("LAUNCH")
                                     .strong()
                                     .size(12.5)
                                     .color(Color32::from_rgb(14, 24, 16)),
                             )
                             .fill(KSP_GREEN)
                             .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(92.0, 24.0));
+                            .min_size(Vec2::new(84.0, 24.0));
                             if ui.add(launch_btn).clicked() {
                                 self.launch_current_vessel();
                             }
@@ -981,38 +981,41 @@ impl OrbitalSimApp {
                     });
 
                     // Right 3-column grid of 60x60 vector silhouette part tiles
-                    egui::ScrollArea::vertical()
-                        .id_salt("ksp_vab_tile_grid")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if filtered_ids.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No matching parts")
-                                        .small()
-                                        .color(TEXT_MUTED),
-                                );
-                                return;
-                            }
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                            for row in filtered_ids.chunks(3) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                    for pid in row {
-                                        if let Some(def) = self.catalog.part(pid) {
-                                            let is_holding = self
-                                                .dragging_part_id
-                                                .as_deref()
-                                                == Some(pid.as_str());
-                                            if draw_part_thumbnail(ui, def, 60.0, is_holding)
-                                                .clicked()
-                                            {
-                                                picked_part = Some(pid.clone());
+                    ui.vertical(|ui| {
+                        ui.set_width(188.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ksp_vab_tile_grid")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if filtered_ids.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No matching parts")
+                                            .small()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    return;
+                                }
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                for row in filtered_ids.chunks(3) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                        for pid in row {
+                                            if let Some(def) = self.catalog.part(pid) {
+                                                let is_holding = self
+                                                    .dragging_part_id
+                                                    .as_deref()
+                                                    == Some(pid.as_str());
+                                                if draw_part_thumbnail(ui, def, 58.0, is_holding)
+                                                    .clicked()
+                                                {
+                                                    picked_part = Some(pid.clone());
+                                                }
                                             }
                                         }
-                                    }
-                                });
-                            }
-                        });
+                                    });
+                                }
+                            });
+                    });
                 });
 
                 if let Some(pid) = picked_part {
@@ -1537,7 +1540,7 @@ impl OrbitalSimApp {
                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
                             if draw_toolbar_icon(
                                 ui,
-                                "🛰",
+                                "2D",
                                 self.show_ascent_helper,
                                 KSP_CYAN,
                                 "2D Orbit Helper [H]",
@@ -1550,7 +1553,7 @@ impl OrbitalSimApp {
                             }
                             if draw_toolbar_icon(
                                 ui,
-                                "📊",
+                                "TEL",
                                 self.show_telemetry_card,
                                 KSP_AMBER,
                                 "Telemetry Readout [I]",
@@ -1562,7 +1565,7 @@ impl OrbitalSimApp {
                             }
                             if draw_toolbar_icon(
                                 ui,
-                                "🗺",
+                                "MAP",
                                 self.scene == AppScene::Map,
                                 KSP_GREEN,
                                 "3D Orbital Map [M]",
@@ -1574,7 +1577,7 @@ impl OrbitalSimApp {
                             ui.separator();
                             if draw_toolbar_icon(
                                 ui,
-                                "↩",
+                                "PAD",
                                 false,
                                 KSP_ORANGE_BRIGHT,
                                 "Revert to Launchpad",
@@ -1585,7 +1588,7 @@ impl OrbitalSimApp {
                             }
                             if draw_toolbar_icon(
                                 ui,
-                                "🛠",
+                                "VAB",
                                 false,
                                 TEXT_BRIGHT,
                                 "Return to VAB [Esc]",
@@ -1757,11 +1760,13 @@ impl OrbitalSimApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
+                        ui.set_max_size(Vec2::new(348.0, 174.0));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
                             // Compact vertical throttle bar on left of Navball
-                            ui.vertical_centered(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(34.0);
                                 ui.label(
                                     egui::RichText::new("THR")
                                         .monospace()
@@ -1769,11 +1774,14 @@ impl OrbitalSimApp {
                                         .color(TEXT_MUTED),
                                 );
                                 let mut thr = world.vessel.throttle as f32;
-                                ui.add(
-                                    egui::Slider::new(&mut thr, 0.0..=1.0)
-                                        .vertical()
-                                        .show_value(false),
-                                );
+                                ui.scope(|ui| {
+                                    ui.style_mut().spacing.slider_width = 110.0;
+                                    ui.add(
+                                        egui::Slider::new(&mut thr, 0.0..=1.0)
+                                            .vertical()
+                                            .show_value(false),
+                                    );
+                                });
                                 world.vessel.throttle = thr as f64;
                                 ui.label(
                                     egui::RichText::new(format!("{:3.0}%", thr * 100.0))
@@ -1784,7 +1792,8 @@ impl OrbitalSimApp {
                             });
 
                             // Center Navball with compact velocity header above
-                            ui.vertical_centered(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(176.0);
                                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                                 let in_orbit_ref = telem.altitude_m > 36_000.0;
                                 let (spd_lbl, spd_val) = if in_orbit_ref {
@@ -1885,10 +1894,10 @@ impl OrbitalSimApp {
                     });
             });
 
-        // 8. Orbital Map 2D projected Ap / Pe / Vessel / Moon badges
+        // 8. Orbital Map 2D projected Ap / Pe / Vessel / Moon badges (rendered on Middle layer so HUD stays on top!)
         if self.scene == AppScene::Map {
             let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
+                egui::Order::Background,
                 egui::Id::new("map_badges"),
             ));
             let draw_badge = |pos_km: Vec3, label: String, color: Color32| {
@@ -2417,6 +2426,6 @@ fn short_ap_phase(phase: AscentPhase) -> &'static str {
         AscentPhase::GravityTurn => "TURN",
         AscentPhase::CoastToApoapsis => "COAST",
         AscentPhase::Circularize => "CIRC",
-        AscentPhase::OrbitAchieved => "ORBIT ✓",
+        AscentPhase::OrbitAchieved => "ORBIT OK",
     }
 }
