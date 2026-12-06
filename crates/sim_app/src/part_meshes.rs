@@ -120,9 +120,37 @@ fn apply_tint(c: [f32; 4], tint: MeshTint) -> [f32; 4] {
     }
 }
 
-/// Build the full detailed local-space mesh for a `PartDef`, dispatched purely from
-/// `PartCategory`, `PartShape`, and `PartModule`s.
+/// Build the full detailed local-space mesh for a `PartDef`.
+/// If the part TOML specifies `mesh = "assets/foo.glb"`, loads the external binary glTF 2.0
+/// model directly (with clean fallback to procedural aerospace geometry if file is missing).
 pub fn build_part_mesh_local(def: &PartDef) -> CachedPartMesh {
+    if let Some(ref mesh_rel) = def.mesh {
+        let p = std::path::Path::new(mesh_rel);
+        let candidate = if p.is_absolute() || p.exists() {
+            p.to_path_buf()
+        } else {
+            let data_rel = std::path::Path::new("data").join(p);
+            if data_rel.exists() {
+                data_rel
+            } else {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|d| d.parent())
+                    .map(|d| d.join("data").join(p))
+                    .unwrap_or(data_rel)
+            }
+        };
+        if let Ok(glb_verts) = crate::glb_loader::load_glb_file(
+            &candidate,
+            def.color_rgb,
+            def.mesh_scale.max(0.01),
+        ) {
+            if !glb_verts.is_empty() {
+                return CachedPartMesh { vertices: glb_verts };
+            }
+        }
+    }
+
     let mut verts = Vec::with_capacity(1200);
     match def.category {
         PartCategory::Pod => build_pod_or_probe(&mut verts, def),

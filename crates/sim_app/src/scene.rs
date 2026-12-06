@@ -508,36 +508,53 @@ pub fn build_flight_scene(
     geo.near_plane = near;
     geo.far_plane = 2_500_000.0;
 
-    // 1. Space Center Launchpad Complex (concrete deck, flame trench, 4 clamp towers, cryo farm, lightning masts, crawlerway & VAB silhouette)
+    // 1. Space Center Launchpad Complex (on home/launch-site bodies) OR Quadtree Cube-Sphere CDLOD
+    //    cratered surface (on airless moons like Selene, unified with `sim_core::terrain_height_at`!)
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
-    let pad_rel_w = pad_pos_w - world.vessel.pos;
-    let pad_dist_m = pad_rel_w.length();
-    if pad_dist_m < 40_000.0 {
-        let pad_rel_l = (world_to_local * pad_rel_w).as_vec3();
-        let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize_or(Vec3::Y);
-        append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
+    if body.launch_site.is_none() {
+        let rot_mat = glam::DMat3::from_rotation_y(world.planet_rotation_rad());
+        let qt_verts = crate::quadtree_planet::build_quadtree_surface_mesh(
+            body,
+            world.launchpad_up_body_fixed,
+            rot_mat,
+            world.vessel.pos,
+            world_to_local,
+            eye,
+            9,
+            10,
+            40,
+        );
+        geo.solid_vertices.extend(qt_verts);
+    } else {
+        let pad_rel_w = pad_pos_w - world.vessel.pos;
+        let pad_dist_m = pad_rel_w.length();
+        if pad_dist_m < 40_000.0 {
+            let pad_rel_l = (world_to_local * pad_rel_w).as_vec3();
+            let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize_or(Vec3::Y);
+            append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
 
-        // 1b. Cinematic GPU Soft-Particle Launchpad Flame-Trench Exhaust Smoke, Steam & Sparks
-        if pad_dist_m < 185.0 && world.vessel.current_thrust_n > 1_000.0 {
-            let pad_east_w = glam::DVec3::Y.cross(pad_up_w).normalize_or(glam::DVec3::NEG_Z);
-            let pad_north_w = pad_up_w.cross(pad_east_w).normalize_or(glam::DVec3::Y);
-            let pad_east_l = (world_to_local * pad_east_w).as_vec3().normalize_or(Vec3::X);
-            let pad_north_l = (world_to_local * pad_north_w).as_vec3().normalize_or(Vec3::NEG_Z);
-            generate_launchpad_smoke_particles(
-                pad_rel_l,
-                pad_up_l,
-                pad_east_l,
-                pad_north_l,
-                world.vessel.current_thrust_n as f32,
-                pad_dist_m as f32,
-                anim_time_s,
-                &mut geo.particles,
-            );
+            // 1b. Cinematic GPU Soft-Particle Launchpad Flame-Trench Exhaust Smoke, Steam & Sparks
+            if pad_dist_m < 185.0 && world.vessel.current_thrust_n > 1_000.0 {
+                let pad_east_w = glam::DVec3::Y.cross(pad_up_w).normalize_or(glam::DVec3::NEG_Z);
+                let pad_north_w = pad_up_w.cross(pad_east_w).normalize_or(glam::DVec3::Y);
+                let pad_east_l = (world_to_local * pad_east_w).as_vec3().normalize_or(Vec3::X);
+                let pad_north_l = (world_to_local * pad_north_w).as_vec3().normalize_or(Vec3::NEG_Z);
+                generate_launchpad_smoke_particles(
+                    pad_rel_l,
+                    pad_up_l,
+                    pad_east_l,
+                    pad_north_l,
+                    world.vessel.current_thrust_n as f32,
+                    pad_dist_m as f32,
+                    anim_time_s,
+                    &mut geo.particles,
+                );
+            }
         }
     }
 
-    // 1c. Cinematic GPU Soft-Particle Volumetric Cumulus Cloud Deck (4.5-8.5 km, anchored in surface frame!)
-    if alt < 32_000.0 {
+    // 1c. Cinematic GPU Soft-Particle Volumetric Cumulus Cloud Deck (only on bodies with atmosphere!)
+    if body.atmosphere.is_some() && alt < 32_000.0 {
         generate_ascent_cloud_particles(
             world.vessel.pos,
             pad_pos_w,
@@ -757,12 +774,22 @@ pub fn build_map_scene(
         [0.35, 0.55, 0.78, 0.35],
     );
 
-    // Child bodies (Moon / Selene) and their orbits
-    for (_id, _name, mpos, mrad, mcol) in world.child_body_positions() {
+    // Child bodies (Moon / Selene), their orbits, and Lagrange L1/L2/L4/L5 markers when N-body is enabled!
+    for (cid, _name, mpos, mrad, mcol) in world.child_body_positions() {
         let mp = (mpos / KM).as_vec3();
         let mr = ((mrad / KM) as f32).max(25.0);
         push_uv_sphere(&mut geo.solid_vertices, mp, mr, 20, 14, [mcol[0], mcol[1], mcol[2], 0.0]);
         push_circle_xz(&mut geo.line_vertices, Vec3::ZERO, mp.length(), 128, [0.42, 0.45, 0.52, 0.45]);
+        if world.use_nbody_integrator {
+            if let Some(moon_def) = world.catalog.body(&cid) {
+                if let Some(lp) = sim_core::compute_lagrange_l1_l2_l4_l5(body, moon_def, world.mission_time_s) {
+                    let lr = (camera.distance * 0.0085).clamp(10.0, 140.0);
+                    for p in [lp.l1, lp.l2, lp.l4, lp.l5] {
+                        push_uv_sphere(&mut geo.solid_vertices, (p / KM).as_vec3(), lr, 8, 5, [0.95, 0.80, 0.25, 0.95]);
+                    }
+                }
+            }
+        }
     }
 
     // Exact analytical Keplerian trajectory line

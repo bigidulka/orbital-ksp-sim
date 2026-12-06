@@ -305,6 +305,14 @@ pub fn step_asparagus_crossfeed(vessel: &mut Vessel, catalog: &GameCatalog) {
     if vessel.destroyed || vessel.parts.len() < 2 {
         return;
     }
+    // Zero-allocation fast path: if the vessel has NO radially mounted parts at all, no crossfeed is possible!
+    if !vessel
+        .parts
+        .iter()
+        .any(|p| p.attach_mode == AttachMode::Radial)
+    {
+        return;
+    }
 
     // Build quick lookup uid -> (parent_uid, attach_mode, has_propellant_capacity)
     let mut parent_of: HashMap<u64, Option<u64>> = HashMap::with_capacity(vessel.parts.len());

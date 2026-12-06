@@ -1,10 +1,12 @@
 mod app;
 mod ascent_hud;
+mod glb_loader;
 mod hangar;
 mod instanced_gfx;
 mod ksp_ui;
 mod navball;
 mod particles_gfx;
+mod quadtree_planet;
 mod renderer;
 mod scene;
 

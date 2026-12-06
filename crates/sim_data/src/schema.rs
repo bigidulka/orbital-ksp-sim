@@ -256,8 +256,18 @@ pub struct PartDef {
     pub color_rgb: [f32; 3],
     #[serde(default = "default_accent")]
     pub accent_rgb: [f32; 3],
+    /// Optional external glTF 2.0 binary mesh path (`.glb`, relative to `data/`) for zero-Rust modding!
+    #[serde(default)]
+    pub mesh: Option<String>,
+    /// Uniform scale factor applied to external `.glb` mesh (default `1.0`).
+    #[serde(default = "default_mesh_scale")]
+    pub mesh_scale: f32,
     #[serde(default)]
     pub modules: Vec<PartModule>,
+}
+
+fn default_mesh_scale() -> f32 {
+    1.0
 }
 
 fn default_accent() -> [f32; 3] {

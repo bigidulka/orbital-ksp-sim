@@ -1,3 +1,4 @@
+use crate::action_groups::{ActionGroupBank, ActionKind};
 use crate::aero::{
     compute_aero_forces_full, step_heatshield_ablation, step_part_temperature, AeroState,
     ABLATION_THRESHOLD_W_M2,
@@ -10,6 +11,7 @@ use crate::maneuver::{
     body_soi_radius_m, create_lunar_transfer_node, predict_maneuver, predict_soi_encounter,
     ManeuverNode, ManeuverPrediction, SoiEncounter,
 };
+use crate::nbody::{compute_suicide_burn, step_yoshida4_nbody};
 use crate::orbit::{body_orbit_state_at, KeplerianElements, OrbitPoint};
 use crate::persistence::WorldSnapshot;
 use crate::staging::{analyze_staging, VesselDeltaVSummary};
@@ -183,6 +185,12 @@ pub struct SimWorld {
     pub solar_deployed: bool,
     /// Enable automatic radial-to-core Asparagus fuel crossfeed.
     pub crossfeed_enabled: bool,
+    /// Optional symplectic 4th-order Yoshida N-body gravity integrator (includes child/parent tidal perturbations!).
+    pub use_nbody_integrator: bool,
+    /// Closed-loop propulsive Suicide-Burn landing autopilot (ideal for Selene / Falcon-9 booster touchdown!).
+    pub suicide_burn_enabled: bool,
+    /// Declarative KSP Action Groups (`1..=9`, `0`).
+    pub action_groups: ActionGroupBank,
     /// Latest electrical / battery / eclipse state.
     pub power_state: PowerState,
     /// Cached rendezvous info against `universe.target_vessel_id`.
@@ -301,6 +309,9 @@ impl SimWorld {
             universe,
             solar_deployed: false,
             crossfeed_enabled: true,
+            use_nbody_integrator: false,
+            suicide_burn_enabled: false,
+            action_groups: ActionGroupBank::default_aerospace(),
             power_state: PowerState {
                 powered: true,
                 ..PowerState::default()
@@ -480,6 +491,83 @@ impl SimWorld {
             (Some(a), Some(t)) => compute_rendezvous_info(a, t, &body, 7_200.0),
             _ => None,
         };
+    }
+
+    /// Execute all actions bound to KSP Action Group `slot` (`0..10` for keys `1..9, 0`).
+    pub fn trigger_action_group(&mut self, slot: usize) -> usize {
+        let actions: Vec<ActionKind> = self.action_groups.actions_for(slot).to_vec();
+        if actions.is_empty() || self.vessel.destroyed {
+            return 0;
+        }
+        let mut count = 0usize;
+        for act in actions {
+            match act {
+                ActionKind::ToggleSolarPanels => {
+                    self.toggle_solar_panels();
+                    count += 1;
+                }
+                ActionKind::ToggleLandingLegs => {
+                    self.toggle_landing_legs();
+                    count += 1;
+                }
+                ActionKind::ToggleRcs => {
+                    self.toggle_rcs();
+                    count += 1;
+                }
+                ActionKind::ToggleCrossfeed => {
+                    self.crossfeed_enabled = !self.crossfeed_enabled;
+                    self.record_event(
+                        FlightEventKind::Stage,
+                        if self.crossfeed_enabled {
+                            "Fuel crossfeed ON"
+                        } else {
+                            "Fuel crossfeed OFF"
+                        },
+                    );
+                    count += 1;
+                }
+                ActionKind::ToggleEngines => {
+                    let any_active = self.vessel.parts.iter().any(|p| p.engine_active);
+                    for p in &mut self.vessel.parts {
+                        if self.catalog.part(&p.part_id).is_some_and(|d| d.is_engine()) {
+                            p.engine_active = !any_active;
+                        }
+                    }
+                    self.record_event(
+                        FlightEventKind::Stage,
+                        if any_active {
+                            "AG: Engines shut down"
+                        } else {
+                            "AG: Engines activated"
+                        },
+                    );
+                    count += 1;
+                }
+                ActionKind::DeployParachutes => {
+                    let mut armed = 0usize;
+                    for p in &mut self.vessel.parts {
+                        if self.catalog.part(&p.part_id).is_some_and(|d| d.is_parachute())
+                            && !p.parachute_deployed
+                        {
+                            p.parachute_deployed = true;
+                            armed += 1;
+                        }
+                    }
+                    if armed > 0 {
+                        self.record_event(
+                            FlightEventKind::ParachuteDeployed,
+                            format!("AG: Armed {armed} parachute(s)"),
+                        );
+                        count += 1;
+                    }
+                }
+                ActionKind::FireDecouplers => {
+                    self.trigger_stage();
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Other tracked vessels orbiting the same primary body (for 3D flight/map rendering).
@@ -735,6 +823,9 @@ impl SimWorld {
             universe,
             solar_deployed: false,
             crossfeed_enabled: true,
+            use_nbody_integrator: false,
+            suicide_burn_enabled: false,
+            action_groups: ActionGroupBank::default_aerospace(),
             power_state: PowerState {
                 powered: true,
                 ..PowerState::default()
@@ -779,6 +870,20 @@ impl SimWorld {
     pub fn check_and_apply_soi_transition(&mut self) -> bool {
         if self.vessel.landed || self.vessel.destroyed {
             return false;
+        }
+        // Fast zero-allocation precheck: near the surface/LEO (< 40% of min child orbit), skip cloning `BodyDef`s!
+        let cur_r = self.vessel.pos.length();
+        let cur_has_parent = self.body().parent_id.is_some();
+        if !cur_has_parent {
+            let near_any_child = self.catalog.bodies.values().any(|b| {
+                b.parent_id.as_deref() == Some(self.body_id.as_str())
+                    && b.orbit
+                        .as_ref()
+                        .is_some_and(|o| cur_r > o.semi_major_axis_m * 0.45)
+            });
+            if !near_any_child {
+                return false;
+            }
         }
         let cur_body = self.body().clone();
 
@@ -1151,7 +1256,34 @@ impl SimWorld {
             }
         });
 
-        let pilot_cmd_body = if self.maneuver_auto_execute && self.maneuver_node.is_some() {
+        let pilot_cmd_body = if self.suicide_burn_enabled && !self.vessel.landed {
+            let body_rot_inv = DQuat::from_rotation_y(-self.planet_rotation_rad());
+            let up_now_sb = self.vessel.pos / r_mag;
+            let dir_bf = (body_rot_inv * up_now_sb).normalize_or(DVec3::X);
+            let ground_h = terrain_height_at(&body, dir_bf, self.launchpad_up_body_fixed);
+            let com_bot =
+                (self.vessel.mass_props.com_body.y - self.vessel.mass_props.bottom_extent_m)
+                    .max(0.5);
+            let agl = (alt - ground_h - com_bot).max(0.0);
+            let v_vert = v_surface.dot(up_now_sb);
+            let local_g = mu / (r_mag * r_mag);
+            let max_accel = self.estimate_active_stage_max_accel(atmo.pressure_ratio).max(local_g + 1.0);
+            let sb = compute_suicide_burn(agl, v_vert, v_surface.length(), max_accel, local_g);
+            if sb.should_ignite {
+                if !self.vessel.has_active_burning_engines() && self.vessel.next_stage.is_some() {
+                    self.trigger_stage();
+                }
+                self.vessel.throttle = sb.target_throttle;
+            } else {
+                self.vessel.throttle = 0.0;
+            }
+            let target_dir = if v_surface.length() > 6.0 && v_vert < -2.0 {
+                (-v_surface).normalize_or(up_now_sb)
+            } else {
+                up_now_sb
+            };
+            self.sas.track_direction(self.vessel.rot, self.vessel.ang_vel, target_dir)
+        } else if self.maneuver_auto_execute && self.maneuver_node.is_some() {
             let node = self.maneuver_node.clone().unwrap();
             let rem_dv = node.total_dv_m_s();
             if rem_dv <= 0.6 {
@@ -1620,17 +1752,29 @@ impl SimWorld {
             }
         }
 
-        // 5. RK4 Translational Integration (gravity + J2 + thrust + 6DOF RCS + aero)
+        // 5. Translational Integration: RK4 (default 2-body + J2) OR Symplectic Yoshida-4 N-Body!
         let non_grav_accel = (thrust_world + rcs_force_world + aero.force_world) / mass;
-        let (new_pos, new_vel) = rk4_translate(
-            self.vessel.pos,
-            self.vessel.vel,
-            non_grav_accel,
-            mu,
-            r_body,
-            j2,
-            dt,
-        );
+        let (new_pos, new_vel) = if self.use_nbody_integrator {
+            step_yoshida4_nbody(
+                self.vessel.pos,
+                self.vessel.vel,
+                non_grav_accel,
+                self.mission_time_s,
+                dt,
+                &body,
+                &self.catalog,
+            )
+        } else {
+            rk4_translate(
+                self.vessel.pos,
+                self.vessel.vel,
+                non_grav_accel,
+                mu,
+                r_body,
+                j2,
+                dt,
+            )
+        };
         self.vessel.pos = new_pos;
         self.vessel.vel = new_vel;
 

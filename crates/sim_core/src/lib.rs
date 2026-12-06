@@ -11,12 +11,14 @@
 //!   Then `up × east = (1,0,0)×(0,0,-1) = (0,1,0)` = North!
 //!   Every module in `sim_core` uses this exact right-handed `(up, north, east)` triad consistently.
 
+pub mod action_groups;
 pub mod aero;
 pub mod atmosphere;
 pub mod autopilot;
 pub mod craft;
 pub mod electrical;
 pub mod maneuver;
+pub mod nbody;
 pub mod orbit;
 pub mod persistence;
 pub mod staging;
@@ -27,6 +29,7 @@ pub const G0: f64 = 9.80665;
 pub const R_UNIVERSAL: f64 = 8.314462618;
 pub const STEFAN_BOLTZMANN: f64 = 5.670374419e-8;
 
+pub use action_groups::{ActionGroupBank, ActionGroupBinding, ActionKind};
 pub use aero::{AeroForces, AeroState};
 pub use atmosphere::{sample_atmosphere, AtmoSample};
 pub use autopilot::{AscentPhase, AutopilotMode, ControlCommand, GravityTurnAutopilot, SasMode, SasPid};
@@ -38,6 +41,10 @@ pub use electrical::{
 pub use maneuver::{
     body_soi_radius_m, create_lunar_transfer_node, predict_maneuver, predict_soi_encounter,
     ManeuverNode, ManeuverPrediction, SoiEncounter,
+};
+pub use nbody::{
+    compute_lagrange_l1_l2_l4_l5, compute_suicide_burn, nbody_gravity_accel, step_yoshida4_nbody,
+    LagrangePoints, SuicideBurnGuidance,
 };
 pub use orbit::{KeplerianElements, OrbitPoint};
 pub use persistence::WorldSnapshot;

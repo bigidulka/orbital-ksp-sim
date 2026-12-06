@@ -814,6 +814,27 @@ impl OrbitalSimApp {
                     ui_clicked = true;
                 }
 
+                // KSP Action Groups: Alt + 1..9 / 0 triggers ActionGroupBank slots 0..10 cleanly!
+                if i.modifiers.alt {
+                    let ag_keys = [
+                        (egui::Key::Num1, 0usize),
+                        (egui::Key::Num2, 1),
+                        (egui::Key::Num3, 2),
+                        (egui::Key::Num4, 3),
+                        (egui::Key::Num5, 4),
+                        (egui::Key::Num6, 5),
+                        (egui::Key::Num7, 6),
+                        (egui::Key::Num8, 7),
+                        (egui::Key::Num9, 8),
+                        (egui::Key::Num0, 9),
+                    ];
+                    for (k, slot) in ag_keys {
+                        if i.key_pressed(k) && world.trigger_action_group(slot) > 0 {
+                            ui_clicked = true;
+                        }
+                    }
+                }
+
                 // 6DOF RCS Linear Translation (H/N forward-aft, J/L left-right, I/K up-down) when RCS is armed!
                 let mut rcs_cmd = DVec3::ZERO;
                 if world.vessel.rcs_enabled {
@@ -2257,6 +2278,41 @@ impl OrbitalSimApp {
                                         .size(9.5)
                                         .color(sun_col),
                                 );
+                            });
+                            ui.separator();
+
+                            // Physics & Autonomy toggles (N-Body Yoshida-4, Suicide Burn Landing, Action Groups)
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(world.use_nbody_integrator, "N-Body (Yoshida4)")
+                                    .on_hover_text("Toggle 4th-order symplectic N-body gravity + L1/L2/L4/L5 Lagrange markers")
+                                    .clicked()
+                                {
+                                    world.use_nbody_integrator = !world.use_nbody_integrator;
+                                    ui_clicked = true;
+                                }
+                                if ui
+                                    .selectable_label(world.suicide_burn_enabled, "Suicide Burn")
+                                    .on_hover_text("Closed-loop propulsive hover-slam landing autopilot (Selene / Booster)")
+                                    .clicked()
+                                {
+                                    world.suicide_burn_enabled = !world.suicide_burn_enabled;
+                                    if world.suicide_burn_enabled {
+                                        world.autopilot.enabled = false;
+                                        world.maneuver_auto_execute = false;
+                                    }
+                                    ui_clicked = true;
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("AG [Alt+1..6]:").monospace().size(9.0).color(TEXT_MUTED));
+                                for (slot, lbl) in [(0, "1:SOL"), (1, "2:LEG"), (2, "3:RCS"), (3, "4:ENG"), (4, "5:CHT"), (5, "6:XFD")] {
+                                    if ui.small_button(lbl).clicked() {
+                                        world.trigger_action_group(slot);
+                                        ui_clicked = true;
+                                    }
+                                }
                             });
                             ui.separator();
 
