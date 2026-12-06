@@ -156,6 +156,13 @@ impl SasPid {
     }
 
     /// Compute SAS command given flight vectors, optional maneuver burn direction, and manual override.
+    ///
+    /// Matches real KSP 1 SAS behavior:
+    /// - In `Hold` mode, manual `WASD`/`QE` smoothly overrides ONLY the axes being pressed while
+    ///   SAS keeps damping untouched axes, and after releasing keys `hold_dir_world` locks to the
+    ///   settled heading (not snapping back!).
+    /// - If pilot holds `WASD`/`QE` while in a tracking mode (`Prograde`, `Retrograde`, etc.),
+    ///   manual torque still responds cleanly (instead of fighting or snapping unexpectedly).
     #[allow(clippy::too_many_arguments)]
     pub fn update_with_maneuver(
         &mut self,
@@ -171,12 +178,30 @@ impl SasPid {
         if self.mode == SasMode::Off {
             return manual_input_body;
         }
-        // If pilot actively touches attitude keys in HOLD mode, update hold reference & pass through
+        // Manual pilot steering override (KSP 1-style per-axis blending + rate damping):
+        // - Axes with active pilot input apply pilot torque + gentle rate limit damping so the ship
+        //   turns crisply and stops cleanly without whipping past your target!
+        // - Untouched axes remain damped by SAS (no unwanted roll/yaw drift while pitching!).
+        // - In HOLD mode, clear `hold_dir_world` while turning so after releasing keys SAS damps
+        //   rotation to a stop and locks onto the exact direction where the nose settles!
         if manual_input_body.length_squared() > 0.01 {
             if self.mode == SasMode::Hold {
-                self.hold_dir_world = Some((rot_body_to_world * DVec3::Y).normalize());
+                self.hold_dir_world = None;
             }
-            return manual_input_body;
+            let steer_axis = |cmd: f64, rate: f64| -> f64 {
+                if cmd.abs() > 0.05 {
+                    // Target angular rate ~1.1 rad/s (~63 deg/s) with responsive torque
+                    let target_rate = cmd * 1.1;
+                    (cmd * 0.85 + (target_rate - rate) * 1.2).clamp(-1.0, 1.0)
+                } else {
+                    (-self.kd * rate).clamp(-1.0, 1.0)
+                }
+            };
+            return DVec3::new(
+                steer_axis(manual_input_body.x, ang_vel_body.x),
+                steer_axis(manual_input_body.y, ang_vel_body.y),
+                steer_axis(manual_input_body.z, ang_vel_body.z),
+            );
         }
 
         let up = pos_world.normalize_or(DVec3::X);
@@ -190,10 +215,15 @@ impl SasPid {
         let target = match self.mode {
             SasMode::Off => return DVec3::ZERO,
             SasMode::Hold => {
-                let dir = *self
-                    .hold_dir_world
-                    .get_or_insert_with(|| (rot_body_to_world * DVec3::Y).normalize());
-                dir
+                // If pilot just released WASD, damp residual spin FIRST until angular speed settles
+                // below ~0.08 rad/s, and ONLY THEN lock `hold_dir_world` — zero rubber-band snapback!
+                if self.hold_dir_world.is_none() {
+                    if ang_vel_body.length_squared() > 0.08 * 0.08 {
+                        return (-ang_vel_body * (self.kd * 1.35)).clamp(DVec3::splat(-1.0), DVec3::splat(1.0));
+                    }
+                    self.hold_dir_world = Some((rot_body_to_world * DVec3::Y).normalize());
+                }
+                self.hold_dir_world.unwrap()
             }
             SasMode::Prograde => {
                 if ref_vel.length() > 5.0 {

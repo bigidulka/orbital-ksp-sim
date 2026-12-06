@@ -339,6 +339,9 @@ impl OrbitalSimApp {
                     ticks += 1;
                 }
                 world.step_frame(dt);
+                world.autopilot.enabled = false;
+                let ascent_nose = (world.vessel.rot * glam::DVec3::Y).normalize();
+                world.sas.set_mode(sim_core::SasMode::Hold, ascent_nose);
                 self.flight_cam.yaw = 1.15;
                 self.flight_cam.pitch = 0.16;
                 self.flight_cam.distance = 22.0;
@@ -360,6 +363,11 @@ impl OrbitalSimApp {
                     }
                 }
                 world.step_frame(dt);
+                // Hand control back to SAS HOLD once the startup scene reaches stable orbit
+                // so the player can immediately steer with WASD or click any SAS mode!
+                world.autopilot.enabled = false;
+                let orbit_nose = (world.vessel.rot * glam::DVec3::Y).normalize();
+                world.sas.set_mode(sim_core::SasMode::Hold, orbit_nose);
                 self.flight_cam.yaw = 0.72;
                 self.flight_cam.pitch = 0.42;
                 self.flight_cam.distance = 13.5;

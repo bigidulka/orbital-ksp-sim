@@ -99,6 +99,7 @@ impl OrbitalSimApp {
         let mut revert_to_pad = false;
         let mut go_to_vab = false;
         let mut toggle_map = false;
+        let mut new_toast: Option<String> = None;
 
         // 1. Top-Center: Mechanical Altimeter + Atmosphere Strip + V/S Analog Dial
         egui::Area::new(egui::Id::new("ksp_flight_altimeter"))
@@ -633,6 +634,20 @@ impl OrbitalSimApp {
                                             .min_size(Vec2::new(44.0, 22.0));
                                             if ui.add(btn).clicked() {
                                                 world.sas.set_mode(mode, nose);
+                                                // Clicking any SAS mode hands attitude control from Auto-Orbit back to SAS!
+                                                if world.autopilot.enabled {
+                                                    world.autopilot.enabled = false;
+                                                    new_toast = Some(format!(
+                                                        "SAS: {} (Auto-Orbit OFF)",
+                                                        mode.label()
+                                                    ));
+                                                }
+                                                if world.maneuver_auto_execute && mode != SasMode::Maneuver {
+                                                    world.maneuver_auto_execute = false;
+                                                }
+                                                if world.suicide_burn_enabled {
+                                                    world.suicide_burn_enabled = false;
+                                                }
                                                 ui_clicked = true;
                                             }
                                         }
@@ -691,6 +706,9 @@ impl OrbitalSimApp {
         // Apply deferred actions outside mutable `world` borrow
         if staged_now {
             self.refresh_flight_dv_cache();
+        }
+        if let Some(msg) = new_toast {
+            self.toast_message = msg;
         }
         if let Some(dir) = cycle_focus_dir {
             self.cycle_map_focus(dir);

@@ -171,6 +171,7 @@ impl OrbitalSimApp {
 
         let mut staged_now = false;
         let mut ui_clicked = false;
+        let mut new_toast: Option<String> = None;
         if let Some(world) = &mut self.world {
             ctx.input(|i| {
                 if i.modifiers.shift {
@@ -205,24 +206,57 @@ impl OrbitalSimApp {
                 if i.key_down(egui::Key::E) { att.y -= 1.0; }
                 world.manual_attitude_input = att;
 
+                // Manual WASD/QE takes priority over Auto-Orbit / Auto-Burn / Suicide Burn!
+                // If pilot grabs the stick while an autopilot is active, disengage AP cleanly so SAS/manual works!
+                if att.length_squared() > 0.01 {
+                    if world.autopilot.enabled {
+                        world.autopilot.enabled = false;
+                        new_toast = Some("Auto-Orbit disengaged (manual control)".into());
+                    }
+                    if world.maneuver_auto_execute {
+                        world.maneuver_auto_execute = false;
+                        new_toast = Some("Auto-Burn disengaged (manual control)".into());
+                    }
+                    if world.suicide_burn_enabled {
+                        world.suicide_burn_enabled = false;
+                        new_toast = Some("Suicide Burn disengaged (manual control)".into());
+                    }
+                }
+
                 let nose_w = (world.vessel.rot * DVec3::Y).normalize();
+                let mut set_sas_user = |world: &mut SimWorld, mode: SasMode| {
+                    world.sas.set_mode(mode, nose_w);
+                    // Selecting any SAS mode manually yields autopilot attitude lock!
+                    if world.autopilot.enabled {
+                        world.autopilot.enabled = false;
+                        new_toast = Some(format!("SAS: {} (Auto-Orbit OFF)", mode.label()));
+                    }
+                    if world.maneuver_auto_execute && mode != SasMode::Maneuver {
+                        world.maneuver_auto_execute = false;
+                    }
+                    if world.suicide_burn_enabled {
+                        world.suicide_burn_enabled = false;
+                    }
+                };
                 if i.key_pressed(egui::Key::T) {
                     let next = if world.sas.mode == SasMode::Off {
                         SasMode::Hold
                     } else {
                         SasMode::Off
                     };
-                    world.sas.set_mode(next, nose_w);
+                    set_sas_user(world, next);
                     ui_clicked = true;
                 }
-                if i.key_pressed(egui::Key::Num1) { world.sas.set_mode(SasMode::Hold, nose_w); ui_clicked = true; }
-                if i.key_pressed(egui::Key::Num2) { world.sas.set_mode(SasMode::Prograde, nose_w); ui_clicked = true; }
-                if i.key_pressed(egui::Key::Num3) { world.sas.set_mode(SasMode::Retrograde, nose_w); ui_clicked = true; }
-                if i.key_pressed(egui::Key::Num4) { world.sas.set_mode(SasMode::RadialOut, nose_w); ui_clicked = true; }
-                if i.key_pressed(egui::Key::Num5) { world.sas.set_mode(SasMode::Normal, nose_w); ui_clicked = true; }
-                if i.key_pressed(egui::Key::Num6) && world.maneuver_node.is_some() {
-                    world.sas.set_mode(SasMode::Maneuver, nose_w);
-                    ui_clicked = true;
+                if !i.modifiers.alt {
+                    if i.key_pressed(egui::Key::Num1) { set_sas_user(world, SasMode::Hold); ui_clicked = true; }
+                    if i.key_pressed(egui::Key::Num2) { set_sas_user(world, SasMode::Prograde); ui_clicked = true; }
+                    if i.key_pressed(egui::Key::Num3) { set_sas_user(world, SasMode::Retrograde); ui_clicked = true; }
+                    if i.key_pressed(egui::Key::Num4) { set_sas_user(world, SasMode::RadialOut); ui_clicked = true; }
+                    if i.key_pressed(egui::Key::Num5) { set_sas_user(world, SasMode::Normal); ui_clicked = true; }
+                    if i.key_pressed(egui::Key::Num6) && world.maneuver_node.is_some() {
+                        set_sas_user(world, SasMode::Maneuver);
+                        ui_clicked = true;
+                    }
                 }
 
                 if i.modifiers.alt {
@@ -277,6 +311,9 @@ impl OrbitalSimApp {
             });
         }
 
+        if let Some(msg) = new_toast {
+            self.toast_message = msg;
+        }
         if staged_now {
             self.refresh_flight_dv_cache();
         }
