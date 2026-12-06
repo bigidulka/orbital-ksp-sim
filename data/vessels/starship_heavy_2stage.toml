@@ -1,0 +1,87 @@
+# Heavy-lift 2-stage stainless-steel Methalox orbital rocket with radial aero surfaces
+# Stage 2: Super-Heavy RS-33 Methalox booster cluster ignition
+# Stage 1: Hot-stage TR-52 interstage separation + RV-3 vacuum upper stage ignition
+# Stage 0: Reentry/crew ship
+
+name = "Starship Heavy 2-Stage"
+description = "Super-heavy 2-stage Methalox orbital launcher (~5,600 m/s vac dV, TWR ~2.5 SL)."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "pod_starship_nose"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "tank_methalox_superheavy_short"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -4.20, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "eng_raptor_vac_heavy"
+parent_uid = 2
+attach_mode = "Bottom"
+local_offset = [0.0, -3.425, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "fin_grid_heavy"
+parent_uid = 2
+attach_mode = "Radial"
+local_offset = [1.25, -1.65, 0.0]
+symmetry_count = 4
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "decoupler_375"
+parent_uid = 3
+attach_mode = "Bottom"
+local_offset = [0.0, -1.25, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "tank_methalox_superheavy"
+parent_uid = 5
+attach_mode = "Bottom"
+local_offset = [0.0, -5.675, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "eng_raptor_sl_heavy"
+parent_uid = 6
+attach_mode = "Bottom"
+local_offset = [0.0, -6.30, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 8
+part_id = "wing_delta_heavy"
+parent_uid = 6
+attach_mode = "Radial"
+local_offset = [1.875, -3.95, 0.0]
+symmetry_count = 4
+stage_index = 2
+fuel_fill_ratio = 1.0

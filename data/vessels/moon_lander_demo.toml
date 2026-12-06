@@ -1,0 +1,96 @@
+# Compact 2-stage lunar lander demonstrator with radial landing legs & orbital transfer stage
+# Stage 2: Heavy Methalox lifter core
+# Stage 1: Interstage decoupler + Mk2 Lunar Lander descent/ascent stage with LT-1 landing legs
+
+name = "Moon Lander Demo"
+description = "2-stage lunar lander demonstrator with radial landing legs and high-efficiency Methalox descent stage."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "pod_lander_can"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "nosecone_aero"
+parent_uid = 1
+attach_mode = "Top"
+local_offset = [0.0, 0.985, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "tank_methalox_med"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -2.325, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "landing_leg_lt1"
+parent_uid = 3
+attach_mode = "Radial"
+local_offset = [0.625, -1.25, 0.0]
+symmetry_count = 4
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "eng_terrier_micro"
+parent_uid = 3
+attach_mode = "Bottom"
+local_offset = [0.0, -2.09, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "decoupler_250"
+parent_uid = 5
+attach_mode = "Bottom"
+local_offset = [0.0, -0.665, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "tank_methalox_heavy"
+parent_uid = 6
+attach_mode = "Bottom"
+local_offset = [0.0, -4.025, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 8
+part_id = "eng_titan_heavy"
+parent_uid = 7
+attach_mode = "Bottom"
+local_offset = [0.0, -4.625, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 9
+part_id = "fin_delta"
+parent_uid = 7
+attach_mode = "Radial"
+local_offset = [1.25, -2.90, 0.0]
+symmetry_count = 4
+stage_index = 2
+fuel_fill_ratio = 1.0

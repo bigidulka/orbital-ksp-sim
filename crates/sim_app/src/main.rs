@@ -1,12 +1,18 @@
 mod app;
+mod ascent_hud;
 mod hangar;
 mod navball;
 mod renderer;
 mod scene;
 
 use crate::app::OrbitalSimApp;
+use crate::ascent_hud::compute_ascent_guidance;
 use crate::hangar::HangarState;
-use crate::scene::{build_flight_scene, build_hangar_scene, build_map_scene, OrbitCamera};
+use crate::scene::{
+    build_flight_planet_params, build_flight_scene, build_hangar_scene, build_map_planet_params,
+    build_map_scene, OrbitCamera,
+};
+use sim_audio::{AudioTelemetry, RocketSynth, SoundEvent};
 use sim_core::{analyze_staging, AscentPhase, SimWorld};
 use sim_data::GameCatalog;
 use std::path::PathBuf;
@@ -33,8 +39,13 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
     let reloaded = catalog.reload().map_err(|e| e.to_string())?;
     let body = reloaded.home_body().ok_or("No home body")?;
 
-    // 1. Exercise Hangar/VAB state & 3D vertex buffer construction
-    let hangar = HangarState::new(&reloaded);
+    // 1. Exercise Hangar/VAB state, engineering checks, auto-stage & 3D vertex buffer construction
+    let mut hangar = HangarState::new(&reloaded);
+    let checks = hangar.run_engineering_checks(&reloaded);
+    if checks.is_empty() {
+        return Err("Engineering checks produced empty result".into());
+    }
+    hangar.auto_stage(&reloaded);
     let dv = analyze_staging(&hangar.blueprint, &reloaded, body.surface_gravity_m_s2());
     let hangar_geo = build_hangar_scene(
         &hangar.blueprint,
@@ -50,6 +61,10 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
 
     // 2. Launch default orbital_starter and fly full automated ascent to stable orbit
     let mut world = SimWorld::new_on_launchpad(reloaded.clone(), &hangar.blueprint)?;
+    let pad_guidance = compute_ascent_guidance(&world, 135_000.0);
+    if pad_guidance.phase_label.is_empty() || pad_guidance.action_hint.is_empty() {
+        return Err("Ascent guidance produced empty launchpad guidance".into());
+    }
     world.autopilot.enabled = true;
     world.autopilot.target_orbit_alt_m = 135_000.0;
 
@@ -66,12 +81,51 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
     let sim_elapsed = t_sim.elapsed();
     let us_per_tick = (sim_elapsed.as_secs_f64() * 1e6) / (ticks as f64);
 
-    // Refresh orbital curve and generate Flight + Orbital Map 3D vertex buffers
+    // Refresh orbital curve, ascent guidance, GPU planet params, and Flight/Map 3D vertex buffers
     world.step_frame(1.0 / 60.0);
+    let orbit_guidance = compute_ascent_guidance(&world, 135_000.0);
+    if orbit_guidance.phase_label.is_empty() || orbit_guidance.action_hint.is_empty() {
+        return Err("Ascent guidance produced empty orbital guidance".into());
+    }
+    let flight_planet = build_flight_planet_params(&world, 1.0);
+    let map_planet = build_map_planet_params(&world, 1.0);
+    if !flight_planet.enabled || !map_planet.enabled || flight_planet.radius <= 0.0 || map_planet.radius <= 0.0 {
+        return Err("GPU PlanetRenderParams validation failed".into());
+    }
     let flight_geo = build_flight_scene(&world, &OrbitCamera::flight_default(), 16.0 / 9.0, 1.0);
     let map_geo = build_map_scene(&world, &OrbitCamera::map_default(body.radius_m), 16.0 / 9.0);
     if flight_geo.solid_vertices.is_empty() || map_geo.solid_vertices.is_empty() || map_geo.line_vertices.is_empty() {
         return Err("Flight or Orbital Map 3D scene produced empty vertex buffers".into());
+    }
+
+    // 3. Exercise procedural DSP rocket audio synthesizer (512 samples w/ active throttle + staging)
+    let mut synth = RocketSynth::new(48_000.0);
+    synth.set_telemetry(AudioTelemetry {
+        throttle: 0.85,
+        thrust_fraction: 0.90,
+        atmo_density_norm: 0.80,
+        dynamic_pressure_norm: 0.35,
+        mach: 0.95,
+        heat_norm: 0.05,
+        rcs_active: 0.0,
+        paused: false,
+        in_hangar: false,
+        master_volume: 0.75,
+        muted: false,
+    });
+    synth.trigger(SoundEvent::StageSeparate);
+    let mut audio_energy = 0.0_f64;
+    for _ in 0..512 {
+        let s = synth.next_sample();
+        if !s.is_finite() {
+            return Err(format!("RocketSynth emitted non-finite audio sample: {s}"));
+        }
+        audio_energy += (s as f64) * (s as f64);
+    }
+    if audio_energy <= 1e-6 {
+        return Err(format!(
+            "RocketSynth rendered silent buffer under active throttle (energy={audio_energy})"
+        ));
     }
 
     let telem = world.telemetry();
@@ -124,6 +178,13 @@ fn run_smoke_test(data_dir: PathBuf) -> Result<(), String> {
         flight_geo.additive_vertices.len() / 3,
         map_geo.solid_vertices.len() / 3,
         map_geo.line_vertices.len() / 2,
+    );
+    println!(
+        "Subsystems: EngineeringChecks={} | Guidance='{}' -> '{}' | AudioRMS={:.4}",
+        checks.len(),
+        pad_guidance.phase_label,
+        orbit_guidance.phase_label,
+        (audio_energy / 512.0).sqrt(),
     );
     println!("Total smoke-test wall time: {:.3}s", t_start.elapsed().as_secs_f64());
     Ok(())

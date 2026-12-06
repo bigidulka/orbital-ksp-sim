@@ -110,3 +110,88 @@ sas_capable = true
 [[parts.modules]]
 type = "Tank"
 capacities = { ec = 200.0 }
+
+[[parts]]
+id = "pod_lander_can"
+name = "Mk2 Lunar Lander Can"
+category = "Pod"
+description = "Lightweight low-profile two-crew lander cabin with strong SAS reaction wheels."
+dry_mass_kg = 1180.0
+drag_cd = 0.34
+cross_section_m2 = 2.54
+max_temp_k = 2100.0
+color_rgb = [0.78, 0.76, 0.72]
+accent_rgb = [0.74, 0.58, 0.22]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.90
+radius_bottom = 0.90
+height = 1.25
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.625, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.625, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.90, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 11500.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 320.0, monoprop = 0.03 }
+
+[[parts]]
+id = "pod_starship_nose"
+name = "SH-900 Heavy Crew Ship Core"
+category = "Pod"
+description = "Stainless-steel orbital command nose for 3.75m super-heavy vehicles with high thermal tolerance."
+dry_mass_kg = 3200.0
+drag_cd = 0.20
+cross_section_m2 = 4.91
+max_temp_k = 3100.0
+color_rgb = [0.80, 0.83, 0.87]
+accent_rgb = [0.16, 0.18, 0.22]
+
+[parts.dimensions]
+kind = "Cone"
+radius_top = 0.12
+radius_bottom = 1.25
+height = 3.20
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -1.60, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.95, -0.65, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 34000.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 800.0, monoprop = 0.06 }
+
+[[parts.modules]]
+type = "HeatShield"
+ablator_kg = 350.0
+emissivity = 0.92
+

@@ -1,0 +1,9 @@
+[package]
+name = "sim_audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-asset procedural mathematical DSP audio engine for orbital rocket flight simulation"
+
+[dependencies]
+cpal = "0.15"

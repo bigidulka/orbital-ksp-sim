@@ -3,7 +3,19 @@ use sim_core::FlightTelemetry;
 
 /// Custom-rendered KSP-style artificial-horizon Navball widget (pitch ladder, sky/ground split,
 /// heading/pitch readout, Prograde & Retrograde markers).
+#[allow(dead_code)]
 pub fn draw_navball(ui: &mut egui::Ui, telem: &FlightTelemetry) {
+    draw_navball_with_guidance(ui, telem, None, 90.0);
+}
+
+/// Enhanced Navball renderer with an optional cyan target-pitch guidance ring & east-heading
+/// chevron for the recommended gravity-turn pitch angle (`target_pitch_deg`, `target_heading_deg`).
+pub fn draw_navball_with_guidance(
+    ui: &mut egui::Ui,
+    telem: &FlightTelemetry,
+    target_pitch_deg: Option<f64>,
+    target_heading_deg: f64,
+) {
     let diameter = 166.0;
     let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(diameter), egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -58,6 +70,39 @@ pub fn draw_navball(ui: &mut egui::Ui, telem: &FlightTelemetry) {
             let p0 = rotate_local(center, -tick_w, dy, sr, cr);
             let p1 = rotate_local(center, tick_w, dy, sr, cr);
             painter.line_segment([p0, p1], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(235, 240, 250, 150)));
+        }
+    }
+
+    // Optional cyan Target Gravity-Turn Pitch ring & crosshair marker
+    if let Some(tgt_pitch) = target_pitch_deg {
+        let t_dy = ((telem.pitch_deg - tgt_pitch) as f32 / 90.0) * radius;
+        if t_dy.abs() < radius * 0.92 {
+            // Subtle dashed target-pitch horizon band across the navball
+            let chord_half = (radius * radius - t_dy * t_dy).max(0.0).sqrt() * 0.85;
+            let band_col = Color32::from_rgba_unmultiplied(72, 224, 255, 110);
+            let segs = 10;
+            for i in (0..segs).step_by(2) {
+                let x0 = -chord_half + (2.0 * chord_half) * (i as f32 / segs as f32);
+                let x1 = -chord_half + (2.0 * chord_half) * ((i + 1) as f32 / segs as f32);
+                painter.line_segment(
+                    [
+                        rotate_local(center, x0, t_dy, sr, cr),
+                        rotate_local(center, x1, t_dy, sr, cr),
+                    ],
+                    Stroke::new(1.2_f32, band_col),
+                );
+            }
+        }
+
+        // Exact target-pitch + target-heading marker ring (e.g. East 090° at recommended pitch)
+        let t_dh = wrap_deg(target_heading_deg - telem.heading_deg) as f32;
+        let t_dx = (t_dh / 90.0) * radius;
+        let t_dist = (t_dx * t_dx + t_dy * t_dy).sqrt();
+        if t_dist < radius * 0.92 {
+            let t_pos = rotate_local(center, t_dx, t_dy, sr, cr);
+            let t_col = Color32::from_rgb(72, 224, 255);
+            painter.circle_stroke(t_pos, 7.5, Stroke::new(1.7_f32, t_col));
+            painter.circle_stroke(t_pos, 3.0, Stroke::new(1.2_f32, t_col));
         }
     }
 

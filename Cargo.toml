@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sim_data",
     "crates/sim_core",
+    "crates/sim_audio",
     "crates/sim_app",
 ]
 

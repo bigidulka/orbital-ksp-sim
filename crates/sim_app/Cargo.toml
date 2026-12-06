@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 sim_data = { path = "../sim_data" }
 sim_core = { path = "../sim_core" }
+sim_audio = { path = "../sim_audio" }
 glam.workspace = true
 bytemuck.workspace = true
 eframe.workspace = true

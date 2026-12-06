@@ -1,3 +1,4 @@
+use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use sim_core::{DebrisBody, OrbitPoint, RuntimePart, SimWorld, Vessel};
@@ -100,6 +101,32 @@ impl OrbitCamera {
         let factor = (-scroll_delta * 0.0025).exp();
         self.distance = (self.distance * factor).clamp(min_dist, max_dist);
     }
+
+    /// Unproject normalized viewport coordinates (`uv_x`, `uv_y` in `0.0..=1.0`, top-left origin)
+    /// into a world-space picking ray `(origin, unit_dir)` matching `view_proj(aspect, near, far)`.
+    pub fn screen_ray(&self, aspect: f32, uv_x: f32, uv_y: f32) -> (Vec3, Vec3) {
+        let (vp, eye) = self.view_proj(aspect, 0.1, 400.0);
+        let inv_vp = vp.inverse();
+        let ndc_x = uv_x * 2.0 - 1.0;
+        let ndc_y = 1.0 - uv_y * 2.0;
+
+        let near_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
+        let far_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near_p = if near_h.w.abs() > 1e-6 {
+            near_h.truncate() / near_h.w
+        } else {
+            eye
+        };
+        let far_p = if far_h.w.abs() > 1e-6 {
+            far_h.truncate() / far_h.w
+        } else {
+            self.target
+        };
+        let dir = (far_p - near_p)
+            .try_normalize()
+            .unwrap_or_else(|| (self.target - eye).normalize_or(Vec3::NEG_Z));
+        (eye, dir)
+    }
 }
 
 /// Build the 3D Hangar / VAB scene geometry (floor grid, lit blueprint rocket, CoM/CoP markers, selection ring).
@@ -142,8 +169,32 @@ pub fn build_hangar_scene(
         push_line(&mut geo.line_vertices, Vec3::new(-half as f32, floor_y, f), Vec3::new(half as f32, floor_y, f), col);
     }
 
-    // Launchpad gantry ring on floor
-    push_circle_xz(&mut geo.line_vertices, Vec3::new(0.0, floor_y + 0.02, 0.0), 3.2, 48, [0.85, 0.68, 0.22, 0.85]);
+    // Launchpad gantry ring + VAB floor reference markers
+    push_circle_xz(
+        &mut geo.line_vertices,
+        Vec3::new(0.0, floor_y + 0.02, 0.0),
+        3.2,
+        48,
+        [0.88, 0.68, 0.22, 0.90],
+    );
+    push_circle_xz(
+        &mut geo.line_vertices,
+        Vec3::new(0.0, floor_y + 0.02, 0.0),
+        5.8,
+        64,
+        [0.34, 0.56, 0.78, 0.55],
+    );
+    // Cardinal orientation ticks (N/E/S/W) around the VAB floor bay
+    for &(dx, dz, col) in &[
+        (1.0_f32, 0.0_f32, [0.92, 0.42, 0.28, 0.85]),
+        (-1.0, 0.0, [0.46, 0.58, 0.74, 0.75]),
+        (0.0, 1.0, [0.46, 0.58, 0.74, 0.75]),
+        (0.0, -1.0, [0.36, 0.82, 0.52, 0.85]),
+    ] {
+        let a = Vec3::new(dx * 3.2, floor_y + 0.03, dz * 3.2);
+        let b = Vec3::new(dx * 6.4, floor_y + 0.03, dz * 6.4);
+        push_line(&mut geo.line_vertices, a, b, col);
+    }
 
     // Render all parts of the blueprint
     for p in &vessel.parts {
@@ -181,9 +232,95 @@ pub fn build_hangar_scene(
     geo
 }
 
+/// Build matching GPU `PlanetRenderParams` for the floating-origin Flight view.
+/// Coordinates, scale factor, sun direction, and altitude normalization match `build_flight_scene`
+/// exactly so the photorealistic GLSL Earth, Rayleigh/Mie atmosphere, and starfield align seamlessly
+/// with the Launchpad and spacecraft meshes.
+pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
+    let body = world.body();
+    let r_body = body.radius_m;
+    let alt = (world.vessel.pos.length() - r_body).max(0.0);
+    let atmo_max = body
+        .atmosphere
+        .as_ref()
+        .map(|a| a.max_altitude_m)
+        .unwrap_or(0.0);
+
+    let up_d = world.vessel.pos.normalize_or(glam::DVec3::X);
+    let east_d = glam::DVec3::Y.cross(up_d).normalize_or(glam::DVec3::NEG_Z);
+    let north_d = up_d.cross(east_d).normalize_or(glam::DVec3::Y);
+    let local_to_world = glam::DMat3::from_cols(east_d, up_d, -north_d);
+    let world_to_local = local_to_world.transpose();
+
+    let sun_world = glam::DVec3::new(0.75, 0.35, 0.56).normalize();
+    let sun_local = (world_to_local * sun_world).as_vec3().normalize();
+
+    let planet_center_local = (world_to_local * (-world.vessel.pos)).as_vec3();
+    let dist_to_center = planet_center_local.length();
+    let scale_down = if dist_to_center > 850_000.0 {
+        850_000.0 / dist_to_center
+    } else {
+        1.0
+    };
+    let p_center = planet_center_local * scale_down;
+    let p_rad = (r_body as f32) * scale_down;
+    let atmo_top_radius = if atmo_max > 0.0 {
+        p_rad + ((atmo_max as f32) * scale_down).max(p_rad * 0.045)
+    } else {
+        p_rad
+    };
+    let altitude_norm = if atmo_max > 1.0 {
+        (alt / (atmo_max * 0.92)).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+
+    PlanetRenderParams {
+        enabled: true,
+        center: p_center,
+        radius: p_rad,
+        atmo_top_radius,
+        rotation_rad: world.planet_rotation_rad() as f32,
+        sun_dir: sun_local,
+        time_s,
+        altitude_norm,
+        draw_stars: true,
+    }
+}
+
+/// Build matching GPU `PlanetRenderParams` for the 1 unit = 1 km Orbital Map view.
+pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
+    const KM: f64 = 1000.0;
+    let body = world.body();
+    let r_km = (body.radius_m / KM) as f32;
+    let atmo_top_radius = if let Some(atmo) = &body.atmosphere {
+        ((body.radius_m + atmo.max_altitude_m) / KM) as f32
+    } else {
+        r_km
+    };
+
+    PlanetRenderParams {
+        enabled: true,
+        center: Vec3::ZERO,
+        radius: r_km,
+        atmo_top_radius: atmo_top_radius.max(if body.atmosphere.is_some() {
+            r_km * 1.045
+        } else {
+            r_km
+        }),
+        rotation_rad: world.planet_rotation_rad() as f32,
+        sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize(),
+        time_s,
+        altitude_norm: 1.0,
+        draw_stars: true,
+    }
+}
+
 /// Build the 3D Launchpad & Flight scene using floating-origin vessel-centered rendering!
 /// Because `sim_core` holds planet-centered `f64` coordinates and we subtract `vessel.pos` in `f64`
 /// before converting to `f32`, there is ZERO floating-point jitter at any altitude (0m to 100,000 km).
+/// Note: The planet globe, Rayleigh/Mie atmosphere, and starfield are rendered on GPU via
+/// `PlanetGfx` (`build_flight_planet_params`) to eliminate CPU z-fighting and achieve photorealistic Earth visuals.
 pub fn build_flight_scene(
     world: &SimWorld,
     camera: &OrbitCamera,
@@ -195,8 +332,7 @@ pub fn build_flight_scene(
     let alt = (world.vessel.pos.length() - r_body).max(0.0);
     let atmo_max = body.atmosphere.as_ref().map(|a| a.max_altitude_m).unwrap_or(1.0);
 
-    // Sky-to-space atmospheric scattering transition!
-    // 0 km: crisp daytime sky -> 25 km: deep royal indigo -> 65+ km: pitch black space
+    // Fallback clear color (overdrawn by GPU sky dome in `GlSceneRenderer::paint_with_planet`)
     let sky_t = (1.0 - (alt / (atmo_max * 0.92)).clamp(0.0, 1.0)).powf(1.85) as f32;
     let ac = body.atmo_color;
     let clear_color = [
@@ -227,55 +363,13 @@ pub fn build_flight_scene(
     geo.view_proj = vp;
     geo.camera_pos = eye;
 
-    // 1. Starfield in upper atmosphere / space (fades cleanly as sky darkens)
-    if sky_t < 0.72 {
-        let star_alpha = ((0.72 - sky_t) / 0.72).clamp(0.0, 1.0);
-        append_starfield(&mut geo.line_vertices, world_to_local, 240, 800_000.0, star_alpha);
-    }
-
-    // 2. Curved 3D planet sphere (rendered at scaled distance if needed, or true scale up to 1.5M m)
-    // Scale planet smoothly to stay within depth buffer precision without clipping!
-    let planet_center_local = (world_to_local * (-world.vessel.pos)).as_vec3();
-    let dist_to_center = planet_center_local.length();
-    let scale_down = if dist_to_center > 850_000.0 {
-        850_000.0 / dist_to_center
-    } else {
-        1.0
-    };
-    let p_center = planet_center_local * scale_down;
-    let p_rad = (r_body as f32) * scale_down;
-    append_planet_sphere(
-        &mut geo.solid_vertices,
-        p_center,
-        p_rad,
-        body.surface_color,
-        body.land_color,
-        world.planet_rotation_rad() as f32,
-        world_to_local,
-        36,
-        24,
-    );
-
-    // Glowing atmospheric limb halo around the planet
-    if body.atmosphere.is_some() {
-        let limb_rad = p_rad * (1.0 + (atmo_max as f32 * 0.42) / (r_body as f32));
-        append_atmo_shell(
-            &mut geo.additive_vertices,
-            p_center,
-            limb_rad,
-            [ac[0] * 0.32, ac[1] * 0.50, ac[2] * 0.78, 0.22],
-            28,
-            18,
-        );
-    }
-
-    // 3. Launchpad deck & umbilical tower (when within 40 km of pad)
+    // 1. Launchpad deck, flame trench, blast deflector & umbilical tower (when within 40 km of pad)
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
     let pad_rel_w = pad_pos_w - world.vessel.pos;
     if pad_rel_w.length() < 40_000.0 {
         let pad_rel_l = (world_to_local * pad_rel_w).as_vec3();
         let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize();
-        append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l);
+        append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
     }
 
     // 4. Active spacecraft centered at floating origin (0, 0, 0)
@@ -349,39 +443,15 @@ pub fn build_map_scene(
     geo.view_proj = vp;
     geo.camera_pos = eye;
 
-    // Starfield backdrop
-    append_starfield(&mut geo.line_vertices, glam::DMat3::IDENTITY, 200, 120_000.0, 0.85);
-
-    // Primary planet centered at origin (scale: km)
+    // Equatorial reference grid ring (planet globe, atmosphere & stars rendered by GPU PlanetGfx)
     let r_km = (body.radius_m / KM) as f32;
-    append_planet_sphere(
-        &mut geo.solid_vertices,
+    push_circle_xz(
+        &mut geo.line_vertices,
         Vec3::ZERO,
-        r_km,
-        body.surface_color,
-        body.land_color,
-        world.planet_rotation_rad() as f32,
-        glam::DMat3::IDENTITY,
-        42,
-        28,
+        r_km * 1.005,
+        96,
+        [0.35, 0.55, 0.78, 0.35],
     );
-
-    // Equatorial reference grid ring
-    push_circle_xz(&mut geo.line_vertices, Vec3::ZERO, r_km * 1.005, 96, [0.35, 0.55, 0.78, 0.35]);
-
-    // Atmosphere halo
-    if let Some(atmo) = &body.atmosphere {
-        let ac = body.atmo_color;
-        let atmo_r = ((body.radius_m + atmo.max_altitude_m) / KM) as f32;
-        append_atmo_shell(
-            &mut geo.additive_vertices,
-            Vec3::ZERO,
-            atmo_r,
-            [ac[0] * 0.25, ac[1] * 0.45, ac[2] * 0.75, 0.25],
-            28,
-            18,
-        );
-    }
 
     // Child bodies (Moon / Selene) and their orbits
     for (_id, _name, mpos, mrad, mcol) in world.child_body_positions() {
@@ -648,183 +718,163 @@ fn append_part_shape(
     }
 }
 
-fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3) {
+fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, anim_time_s: f32) {
     let up = pad_up.normalize_or(Vec3::Y);
     let rot = glam::Quat::from_rotation_arc(Vec3::Y, up);
     let base_mat = Mat4::from_translation(pad_pos) * Mat4::from_quat(rot);
 
-    // Concrete octagonal flame-trench apron
-    let apron = base_mat * Mat4::from_translation(Vec3::new(0.0, -1.2, 0.0));
-    push_frustum(verts, apron, 14.0, 17.0, 2.4, 12, [0.42, 0.44, 0.46, 0.0], [0.34, 0.36, 0.38, 0.0]);
-
-    // Steel launch table
-    let table = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.25, 0.0));
-    push_frustum(verts, table, 4.8, 5.4, 0.55, 8, [0.28, 0.30, 0.34, 0.0], [0.22, 0.24, 0.28, 0.0]);
-
-    // Red-and-white umbilical service tower standing beside the rocket
-    let tower = base_mat * Mat4::from_translation(Vec3::new(-7.5, 11.0, 0.0));
-    push_frustum(verts, tower, 1.4, 1.8, 22.0, 4, [0.76, 0.24, 0.18, 0.0], [0.58, 0.18, 0.14, 0.0]);
-
-    // Swing umbilical arm
-    let arm = base_mat
-        * Mat4::from_translation(Vec3::new(-4.0, 14.5, 0.0))
-        * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
-    push_frustum(verts, arm, 0.35, 0.35, 6.2, 6, [0.85, 0.85, 0.88, 0.0], [0.85, 0.85, 0.88, 0.0]);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_planet_sphere(
-    verts: &mut Vec<MeshVertex>,
-    center: Vec3,
-    radius: f32,
-    ocean_col: [f32; 3],
-    land_col: [f32; 3],
-    spin_rad: f32,
-    world_to_local: glam::DMat3,
-    lon_segs: usize,
-    lat_segs: usize,
-) {
-    let w2l = glam::Mat3::from_cols(
-        world_to_local.x_axis.as_vec3(),
-        world_to_local.y_axis.as_vec3(),
-        world_to_local.z_axis.as_vec3(),
+    // Concrete octagonal pad apron with raised perimeter blast wall
+    let apron = base_mat * Mat4::from_translation(Vec3::new(0.0, -1.3, 0.0));
+    push_frustum(
+        verts,
+        apron,
+        15.5,
+        18.5,
+        2.6,
+        12,
+        [0.42, 0.44, 0.46, 0.0],
+        [0.32, 0.34, 0.37, 0.0],
     );
-    let spin_rot = glam::Mat3::from_rotation_y(spin_rad);
-    let xform = w2l * spin_rot;
 
-    for iy in 0..lat_segs {
-        let v0 = iy as f32 / lat_segs as f32;
-        let v1 = (iy + 1) as f32 / lat_segs as f32;
-        let theta0 = v0 * std::f32::consts::PI;
-        let theta1 = v1 * std::f32::consts::PI;
-
-        for ix in 0..lon_segs {
-            let u0 = ix as f32 / lon_segs as f32;
-            let u1 = (ix + 1) as f32 / lon_segs as f32;
-            let phi0 = u0 * TAU;
-            let phi1 = u1 * TAU;
-
-            let s00 = sphere_dir(theta0, phi0);
-            let s10 = sphere_dir(theta0, phi1);
-            let s01 = sphere_dir(theta1, phi0);
-            let s11 = sphere_dir(theta1, phi1);
-
-            let c00 = planet_biome_color(s00, ocean_col, land_col);
-            let c10 = planet_biome_color(s10, ocean_col, land_col);
-            let c01 = planet_biome_color(s01, ocean_col, land_col);
-            let c11 = planet_biome_color(s11, ocean_col, land_col);
-
-            let n00 = (xform * s00).normalize();
-            let n10 = (xform * s10).normalize();
-            let n01 = (xform * s01).normalize();
-            let n11 = (xform * s11).normalize();
-
-            let p00 = center + n00 * radius;
-            let p10 = center + n10 * radius;
-            let p01 = center + n01 * radius;
-            let p11 = center + n11 * radius;
-
-            verts.push(MeshVertex { pos: p00.to_array(), normal: n00.to_array(), color: c00 });
-            verts.push(MeshVertex { pos: p01.to_array(), normal: n01.to_array(), color: c01 });
-            verts.push(MeshVertex { pos: p11.to_array(), normal: n11.to_array(), color: c11 });
-
-            verts.push(MeshVertex { pos: p00.to_array(), normal: n00.to_array(), color: c00 });
-            verts.push(MeshVertex { pos: p11.to_array(), normal: n11.to_array(), color: c11 });
-            verts.push(MeshVertex { pos: p10.to_array(), normal: n10.to_array(), color: c10 });
-        }
+    // Flame trench walls & sloped concrete exhaust blast deflector under the launch mount
+    let trench_col = [0.22, 0.24, 0.27, 0.0];
+    let deflector_col = [0.36, 0.34, 0.32, 0.0];
+    // Left & right flame trench cheek walls along +X / -X
+    for side in [-1.0_f32, 1.0] {
+        let wall_mat = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.55, side * 3.4));
+        push_box(verts, wall_mat, Vec3::new(13.0, 1.3, 1.1), trench_col);
     }
-}
+    // Dual-slope V-shaped blast deflector wedge beneath rocket nozzle
+    let left_ramp = base_mat
+        * Mat4::from_translation(Vec3::new(-2.4, -0.85, 0.0))
+        * Mat4::from_rotation_z(0.32);
+    push_box(verts, left_ramp, Vec3::new(5.4, 0.45, 5.2), deflector_col);
+    let right_ramp = base_mat
+        * Mat4::from_translation(Vec3::new(2.4, -0.85, 0.0))
+        * Mat4::from_rotation_z(-0.32);
+    push_box(verts, right_ramp, Vec3::new(5.4, 0.45, 5.2), deflector_col);
 
-fn planet_biome_color(dir: Vec3, ocean: [f32; 3], land: [f32; 3]) -> [f32; 4] {
-    // Polar ice caps
-    let lat = dir.y.abs();
-    if lat > 0.86 {
-        return [0.88, 0.92, 0.96, 0.0];
+    // Steel launch table + 4 hold-down clamp pedestals
+    let table = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.18, 0.0));
+    push_frustum(
+        verts,
+        table,
+        4.9,
+        5.5,
+        0.55,
+        8,
+        [0.28, 0.30, 0.34, 0.0],
+        [0.21, 0.23, 0.27, 0.0],
+    );
+    for k in 0..4 {
+        let a = (k as f32) * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
+        let clamp_mat = base_mat
+            * Mat4::from_translation(Vec3::new(a.cos() * 3.4, 0.55, a.sin() * 3.4))
+            * Mat4::from_rotation_y(-a);
+        push_box(
+            verts,
+            clamp_mat,
+            Vec3::new(0.85, 1.15, 0.65),
+            [0.72, 0.54, 0.14, 0.0],
+        );
     }
-    // Procedural deterministic continents via trigonometric fBM
-    let h = (dir.x * 3.1 + dir.z * 2.3).sin() * (dir.y * 2.8 - dir.x * 1.9).cos()
-        + 0.45 * (dir.z * 6.4 - dir.y * 5.2).sin()
-        + 0.22 * (dir.x * 11.0 + dir.z * 9.0).cos();
-    if h > 0.12 {
-        let elev = ((h - 0.12) / 1.1).clamp(0.0, 1.0);
-        [
-            land[0] * (1.0 - elev * 0.3) + 0.35 * elev,
-            land[1] * (1.0 - elev * 0.25) + 0.32 * elev,
-            land[2] * (1.0 - elev * 0.3) + 0.26 * elev,
-            0.0,
-        ]
+
+    // Red-and-white segmented umbilical service tower standing beside the rocket
+    let tower_levels = 5;
+    let level_h = 4.6_f32;
+    for lvl in 0..tower_levels {
+        let y = 2.3 + (lvl as f32) * level_h;
+        let col = if lvl % 2 == 0 {
+            [0.78, 0.24, 0.18, 0.0]
+        } else {
+            [0.86, 0.87, 0.90, 0.0]
+        };
+        let t_mat = base_mat * Mat4::from_translation(Vec3::new(-7.8, y, 0.0));
+        push_frustum(verts, t_mat, 1.55, 1.65, level_h, 4, col, col);
+    }
+
+    // Upper & lower umbilical swing arms reaching toward the launch vehicle
+    for &(arm_y, arm_len, arm_r) in &[(10.5_f32, 5.8_f32, 0.28_f32), (16.8, 5.4, 0.32)] {
+        let arm = base_mat
+            * Mat4::from_translation(Vec3::new(-7.8 + arm_len * 0.5 + 1.1, arm_y, 0.0))
+            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        push_frustum(
+            verts,
+            arm,
+            arm_r,
+            arm_r,
+            arm_len,
+            6,
+            [0.82, 0.84, 0.88, 0.0],
+            [0.70, 0.72, 0.76, 0.0],
+        );
+    }
+
+    // Lightning arrestor mast + blinking aviation warning beacons (tower top & pad perimeter)
+    let mast = base_mat * Mat4::from_translation(Vec3::new(-7.8, 25.0, 0.0));
+    push_frustum(
+        verts,
+        mast,
+        0.08,
+        0.22,
+        4.2,
+        6,
+        [0.76, 0.78, 0.82, 0.0],
+        [0.64, 0.66, 0.70, 0.0],
+    );
+    let blink = if (anim_time_s * 2.2).sin() > 0.0 {
+        1.0_f32
     } else {
-        let depth = ((-h + 0.12) / 1.2).clamp(0.0, 1.0);
-        [
-            ocean[0] * (1.0 - depth * 0.35),
-            ocean[1] * (1.0 - depth * 0.28),
-            ocean[2] * (1.0 - depth * 0.18),
-            0.0,
-        ]
+        0.22_f32
+    };
+    let red_beacon = [1.0 * blink, 0.16 * blink, 0.10 * blink, 1.0];
+    let amber_beacon = [1.0 * (1.22 - blink * 0.5), 0.68, 0.14, 1.0];
+
+    let tower_top_pos = base_mat.transform_point3(Vec3::new(-7.8, 27.2, 0.0));
+    push_uv_sphere(verts, tower_top_pos, 0.42, 8, 6, red_beacon);
+
+    // 4 perimeter lightning/warning pylons with glowing amber warning beacons
+    for k in 0..4 {
+        let a = (k as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
+        let px = a.cos() * 14.2;
+        let pz = a.sin() * 14.2;
+        let pylon = base_mat * Mat4::from_translation(Vec3::new(px, 3.6, pz));
+        push_frustum(
+            verts,
+            pylon,
+            0.14,
+            0.24,
+            7.2,
+            6,
+            [0.62, 0.64, 0.68, 0.0],
+            [0.45, 0.47, 0.52, 0.0],
+        );
+        let lamp_pos = base_mat.transform_point3(Vec3::new(px, 7.35, pz));
+        push_uv_sphere(verts, lamp_pos, 0.32, 8, 6, amber_beacon);
     }
 }
 
-fn append_atmo_shell(
-    verts: &mut Vec<MeshVertex>,
-    center: Vec3,
-    radius: f32,
-    color: [f32; 4],
-    lon_segs: usize,
-    lat_segs: usize,
-) {
-    let em_col = [color[0], color[1], color[2], 1.0];
-    for iy in 0..lat_segs {
-        let theta0 = (iy as f32 / lat_segs as f32) * std::f32::consts::PI;
-        let theta1 = ((iy + 1) as f32 / lat_segs as f32) * std::f32::consts::PI;
-        for ix in 0..lon_segs {
-            let phi0 = (ix as f32 / lon_segs as f32) * TAU;
-            let phi1 = ((ix + 1) as f32 / lon_segs as f32) * TAU;
-            let n00 = sphere_dir(theta0, phi0);
-            let n10 = sphere_dir(theta0, phi1);
-            let n01 = sphere_dir(theta1, phi0);
-            let n11 = sphere_dir(theta1, phi1);
-            let p00 = center + n00 * radius;
-            let p10 = center + n10 * radius;
-            let p01 = center + n01 * radius;
-            let p11 = center + n11 * radius;
+fn push_box(verts: &mut Vec<MeshVertex>, mat: Mat4, size: Vec3, color: [f32; 4]) {
+    let hx = size.x * 0.5;
+    let hy = size.y * 0.5;
+    let hz = size.z * 0.5;
 
-            verts.push(MeshVertex { pos: p00.to_array(), normal: n00.to_array(), color: em_col });
-            verts.push(MeshVertex { pos: p01.to_array(), normal: n01.to_array(), color: em_col });
-            verts.push(MeshVertex { pos: p11.to_array(), normal: n11.to_array(), color: em_col });
+    let p000 = Vec3::new(-hx, -hy, -hz);
+    let p100 = Vec3::new(hx, -hy, -hz);
+    let p110 = Vec3::new(hx, hy, -hz);
+    let p010 = Vec3::new(-hx, hy, -hz);
+    let p001 = Vec3::new(-hx, -hy, hz);
+    let p101 = Vec3::new(hx, -hy, hz);
+    let p111 = Vec3::new(hx, hy, hz);
+    let p011 = Vec3::new(-hx, hy, hz);
 
-            verts.push(MeshVertex { pos: p00.to_array(), normal: n00.to_array(), color: em_col });
-            verts.push(MeshVertex { pos: p11.to_array(), normal: n11.to_array(), color: em_col });
-            verts.push(MeshVertex { pos: p10.to_array(), normal: n10.to_array(), color: em_col });
-        }
-    }
-}
-
-fn append_starfield(
-    lines: &mut Vec<LineVertex>,
-    world_to_local: glam::DMat3,
-    count: usize,
-    radius: f32,
-    alpha: f32,
-) {
-    let w2l = glam::Mat3::from_cols(
-        world_to_local.x_axis.as_vec3(),
-        world_to_local.y_axis.as_vec3(),
-        world_to_local.z_axis.as_vec3(),
-    );
-    for i in 0..count {
-        let fi = (i as f32) + 1.0;
-        // Golden-angle Fibonacci sphere distribution (deterministic, zero RNG deps)
-        let y = 1.0 - 2.0 * (fi / (count as f32 + 1.0));
-        let r = (1.0 - y * y).max(0.0).sqrt();
-        let phi = fi * 2.3999632;
-        let dir_w = Vec3::new(r * phi.cos(), y, r * phi.sin());
-        let dir_l = (w2l * dir_w).normalize();
-        let p = dir_l * radius;
-        let tangent = dir_l.any_orthogonal_vector() * (radius * 0.0022);
-        let b = (0.55 + 0.45 * (fi * 17.3).sin().abs()) * alpha;
-        let col = [b, b * 0.98, (b * 1.08).min(1.0), alpha];
-        push_line(lines, p - tangent, p + tangent, col);
-    }
+    // +Z, -Z, +X, -X, +Y, -Y faces
+    push_quad(verts, mat, p001, p101, p111, p011, color);
+    push_quad(verts, mat, p100, p000, p010, p110, color);
+    push_quad(verts, mat, p101, p100, p110, p111, color);
+    push_quad(verts, mat, p000, p001, p011, p010, color);
+    push_quad(verts, mat, p011, p111, p110, p010, color);
+    push_quad(verts, mat, p000, p100, p101, p001, color);
 }
 
 #[inline]

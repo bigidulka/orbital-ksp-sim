@@ -151,3 +151,156 @@ offset = [1.25, 0.0, 0.0]
 type = "Tank"
 # 17.6 m3 LOX (20081.6 kg) + 13.2 m3 CH4 (5578.3 kg) = 25660 kg prop
 capacities = { lox = 17.6, ch4 = 13.2 }
+
+[[parts]]
+id = "tank_methalox_superheavy"
+name = "SH-6400 Super-Heavy Methalox Tank"
+category = "Tank"
+description = "Colossal 3.75m stainless-steel Methalox first-stage tank for super-heavy orbital launches."
+dry_mass_kg = 5600.0
+drag_cd = 0.20
+cross_section_m2 = 11.04
+max_temp_k = 2400.0
+color_rgb = [0.80, 0.83, 0.87]
+accent_rgb = [0.22, 0.26, 0.34]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.875
+radius_bottom = 1.875
+height = 10.50
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 5.25, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -5.25, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [1.875, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 45.0 m3 LOX (51345 kg) + 33.75 m3 CH4 (14262.75 kg) = 65608 kg prop
+capacities = { lox = 45.0, ch4 = 33.75 }
+
+[[parts]]
+id = "tank_methalox_superheavy_short"
+name = "SH-3200 Upper Methalox Tank"
+category = "Tank"
+description = "Compact 2.5m stainless-steel Methalox upper-stage tank paired with vacuum Raptors."
+dry_mass_kg = 1550.0
+drag_cd = 0.18
+cross_section_m2 = 4.91
+max_temp_k = 2400.0
+color_rgb = [0.82, 0.85, 0.89]
+accent_rgb = [0.20, 0.44, 0.68]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 5.20
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 2.60, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -2.60, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [1.25, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 11.2 m3 LOX (12779.2 kg) + 8.4 m3 CH4 (3549.84 kg) = 16329 kg prop
+capacities = { lox = 11.2, ch4 = 8.4 }
+
+[[parts]]
+id = "tank_rp1_radial"
+name = "RK-450 Radial Side Tank"
+category = "Tank"
+description = "Streamlined 1.0m Kerolox drop tank for radial strap-on booster cores."
+dry_mass_kg = 440.0
+drag_cd = 0.18
+cross_section_m2 = 0.79
+max_temp_k = 2000.0
+color_rgb = [0.95, 0.92, 0.88]
+accent_rgb = [0.85, 0.38, 0.14]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.50
+radius_bottom = 0.50
+height = 4.20
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 2.10, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -2.10, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.50, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 2.90 m3 LOX (3308.9 kg) + 1.57 m3 RP-1 (1271.7 kg) = 4580.6 kg prop
+capacities = { lox = 2.90, rp1 = 1.57 }
+
+[[parts]]
+id = "tank_monoprop_ion"
+name = "PB-X600 Deep-Space Propellant Tank"
+category = "Tank"
+description = "High-pressure hydrazine/electric propellant torus for deep-space Hall-effect probes."
+dry_mass_kg = 95.0
+drag_cd = 0.16
+cross_section_m2 = 1.23
+max_temp_k = 1900.0
+color_rgb = [0.76, 0.78, 0.84]
+accent_rgb = [0.24, 0.74, 0.94]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 0.75
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.375, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.375, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# 0.72 m3 monoprop (722.9 kg) + generous EC reserve
+capacities = { monoprop = 0.72, ec = 1200.0 }
+

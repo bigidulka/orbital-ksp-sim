@@ -239,3 +239,150 @@ height = 1.15
 id = "radial"
 kind = "Radial"
 offset = [0.0, 0.0, 0.0]
+
+[[parts]]
+id = "decoupler_radial"
+name = "TT-70 Radial Detachment Manifold"
+category = "Decoupler"
+description = "Heavy-duty radial standoff decoupler that kicks spent side boosters cleanly away from the core."
+dry_mass_kg = 55.0
+drag_cd = 0.22
+cross_section_m2 = 0.28
+max_temp_k = 2100.0
+color_rgb = [0.34, 0.36, 0.40]
+accent_rgb = [0.94, 0.72, 0.14]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.16
+radius_bottom = 0.16
+height = 0.72
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.16, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Decoupler"
+ejection_impulse_ns = 4800.0
+
+[[parts]]
+id = "decoupler_375"
+name = "TR-52 Super-Heavy Interstage"
+category = "Decoupler"
+description = "Reinforced 2.5m-to-3.75m hot-stage interstage ring for super-heavy Methalox stacks."
+dry_mass_kg = 480.0
+drag_cd = 0.22
+cross_section_m2 = 11.04
+max_temp_k = 2600.0
+color_rgb = [0.22, 0.25, 0.30]
+accent_rgb = [0.94, 0.68, 0.16]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 1.25
+radius_bottom = 1.875
+height = 0.85
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.425, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.425, 0.0]
+
+[[parts.modules]]
+type = "Decoupler"
+ejection_impulse_ns = 16000.0
+
+[[parts]]
+id = "fin_grid_heavy"
+name = "GF-4 Titanium Grid Fin"
+category = "Aero"
+description = "Hypersonic waffle-grid aerodynamic stabilizer and descent control fin for heavy cores."
+dry_mass_kg = 145.0
+drag_cd = 0.14
+cross_section_m2 = 0.92
+max_temp_k = 2800.0
+color_rgb = [0.34, 0.37, 0.42]
+accent_rgb = [0.68, 0.72, 0.78]
+
+[parts.dimensions]
+kind = "Fin"
+radius_top = 0.65
+radius_bottom = 1.35
+height = 1.65
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.0, 0.0, 0.0]
+
+[[parts.modules]]
+type = "AeroSurface"
+lift_coeff = 3.60
+drag_coeff = 0.16
+control_authority = 0.55
+
+[[parts]]
+id = "wing_delta_heavy"
+name = "DW-8 Heavy Delta Wing"
+category = "Aero"
+description = "Swept high-authority aerodynamic wing for super-heavy first stages and spaceplanes."
+dry_mass_kg = 185.0
+drag_cd = 0.11
+cross_section_m2 = 1.25
+max_temp_k = 2500.0
+color_rgb = [0.84, 0.86, 0.90]
+accent_rgb = [0.20, 0.24, 0.32]
+
+[parts.dimensions]
+kind = "Fin"
+radius_top = 0.35
+radius_bottom = 1.75
+height = 2.40
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.0, 0.0, 0.0]
+
+[[parts.modules]]
+type = "AeroSurface"
+lift_coeff = 4.40
+drag_coeff = 0.14
+control_authority = 0.65
+
+[[parts]]
+id = "fairing_nose_250"
+name = "PF-250 Orbital Payload Fairing"
+category = "Aero"
+description = "2.5m aerodynamic payload fairing nosecone protecting upper-stage satellites through Max-Q."
+dry_mass_kg = 210.0
+drag_cd = 0.09
+cross_section_m2 = 4.91
+max_temp_k = 2400.0
+color_rgb = [0.95, 0.95, 0.97]
+accent_rgb = [0.20, 0.45, 0.78]
+
+[parts.dimensions]
+kind = "Cone"
+radius_top = 0.05
+radius_bottom = 1.25
+height = 2.60
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -1.30, 0.0]
+
+[[parts.modules]]
+type = "AeroSurface"
+lift_coeff = 0.22
+drag_coeff = 0.09
+control_authority = 0.0
+

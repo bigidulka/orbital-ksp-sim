@@ -159,3 +159,174 @@ min_throttle = 0.0
 mixture = { lox = 0.7826, ch4 = 0.2174 }
 plume_color_rgb = [0.55, 0.80, 1.0]
 plume_core_rgb = [0.95, 0.98, 1.0]
+
+[[parts]]
+id = "srb_hammer_radial"
+name = "RT-10 Hammer Radial SRB"
+category = "Engine"
+description = "Self-contained strap-on solid rocket booster with integral casing propellant and punchy liftoff thrust."
+dry_mass_kg = 520.0
+drag_cd = 0.24
+cross_section_m2 = 0.79
+max_temp_k = 2400.0
+color_rgb = [0.92, 0.91, 0.89]
+accent_rgb = [0.88, 0.34, 0.14]
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.48
+radius_bottom = 0.52
+height = 4.60
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 2.30, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -2.30, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.50, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+# Integral solid grain modeled as dense RP-1/LOX composite (3.60 m3 LOX + 1.95 m3 RP-1 = 5687 kg)
+capacities = { lox = 3.60, rp1 = 1.95 }
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 285000.0
+thrust_sl_n = 245000.0
+isp_vac_s = 235.0
+isp_sl_s = 205.0
+gimbal_deg = 1.5
+min_throttle = 0.35
+mixture = { lox = 0.722, rp1 = 0.278 }
+plume_color_rgb = [1.0, 0.74, 0.32]
+plume_core_rgb = [1.0, 0.97, 0.88]
+
+[[parts]]
+id = "eng_raptor_sl_heavy"
+name = "RS-33 Super-Heavy Methalox Cluster"
+category = "Engine"
+description = "Full-flow staged-combustion Methalox sea-level engine cluster built for 3.75m super-heavy cores."
+dry_mass_kg = 3400.0
+drag_cd = 0.30
+cross_section_m2 = 10.20
+max_temp_k = 2850.0
+color_rgb = [0.24, 0.27, 0.32]
+accent_rgb = [0.36, 0.64, 0.96]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 1.78
+radius_bottom = 1.52
+height = 2.10
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 1.05, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -1.05, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 2650000.0
+thrust_sl_n = 2380000.0
+isp_vac_s = 356.0
+isp_sl_s = 327.0
+gimbal_deg = 6.5
+min_throttle = 0.0
+mixture = { lox = 0.7826, ch4 = 0.2174 }
+plume_color_rgb = [0.46, 0.76, 1.0]
+plume_core_rgb = [0.96, 0.98, 1.0]
+
+[[parts]]
+id = "eng_raptor_vac_heavy"
+name = "RV-3 Heavy Vacuum Methalox"
+category = "Engine"
+description = "Triple high-expansion vacuum Methalox bells for 2.5m heavy orbital upper stages."
+dry_mass_kg = 1150.0
+drag_cd = 0.26
+cross_section_m2 = 4.50
+max_temp_k = 2750.0
+color_rgb = [0.26, 0.29, 0.35]
+accent_rgb = [0.28, 0.62, 0.94]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 1.18
+radius_bottom = 1.24
+height = 1.65
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.825, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.825, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 560000.0
+thrust_sl_n = 290000.0
+isp_vac_s = 380.0
+isp_sl_s = 210.0
+gimbal_deg = 5.0
+min_throttle = 0.0
+mixture = { lox = 0.7826, ch4 = 0.2174 }
+plume_color_rgb = [0.38, 0.70, 1.0]
+plume_core_rgb = [0.94, 0.98, 1.0]
+
+[[parts]]
+id = "eng_ion_hall"
+name = "IX-6315 Hall-Effect Ion Thruster"
+category = "Engine"
+description = "Ultra-high-Isp electric deep-space thruster for interplanetary probes and station-keeping."
+dry_mass_kg = 195.0
+drag_cd = 0.22
+cross_section_m2 = 0.95
+max_temp_k = 2000.0
+color_rgb = [0.34, 0.37, 0.44]
+accent_rgb = [0.24, 0.82, 1.0]
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.56
+radius_bottom = 0.44
+height = 0.62
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.31, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.31, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 6500.0
+thrust_sl_n = 150.0
+isp_vac_s = 3200.0
+isp_sl_s = 120.0
+gimbal_deg = 2.0
+min_throttle = 0.0
+mixture = { monoprop = 1.0 }
+plume_color_rgb = [0.22, 0.78, 1.0]
+plume_core_rgb = [0.85, 0.97, 1.0]
+
