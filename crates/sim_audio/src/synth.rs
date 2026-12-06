@@ -822,7 +822,8 @@ impl RocketSynth {
     /// - Subtle turbopump whine harmonic
     /// - Smooth atmospheric low-pass + attenuation down to ~140 Hz hull rumble in vacuum
     fn render_engine_roar(&mut self, dt: f32, sr: f32) -> f32 {
-        let power = self.s_thrust.max(self.s_throttle * 0.25);
+        // Sound power strictly follows actual active thrust (throttle only colors timbre when thrust > 0)
+        let power = self.s_thrust;
         if power <= 1e-4 {
             return 0.0;
         }

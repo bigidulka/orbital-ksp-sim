@@ -102,26 +102,30 @@ impl SharedAudioState {
     }
 
     fn push_event(&self, event: SoundEvent) {
-        let idx = self.write_idx.fetch_add(1, Ordering::Relaxed) & EVENT_RING_MASK;
-        self.event_slots[idx].store(event.to_tag(), Ordering::Release);
+        let w = self.write_idx.load(Ordering::Relaxed);
+        let r = self.read_idx.load(Ordering::Acquire);
+        // Drop new event if SPSC ring is full instead of overwriting an unread slot
+        if w.wrapping_sub(r) >= EVENT_RING_CAPACITY {
+            return;
+        }
+        let idx = w & EVENT_RING_MASK;
+        self.event_slots[idx].store(event.to_tag(), Ordering::Relaxed);
+        // Publish slot write before advancing write_idx so consumer sees initialized data
+        self.write_idx.store(w.wrapping_add(1), Ordering::Release);
     }
 
     fn drain_events(&self, synth: &mut RocketSynth) {
         let mut r = self.read_idx.load(Ordering::Relaxed);
         let w = self.write_idx.load(Ordering::Acquire);
-        // If producer lapped the ring while audio was stalled, skip ahead cleanly
-        if w.wrapping_sub(r) > EVENT_RING_CAPACITY {
-            r = w.wrapping_sub(EVENT_RING_CAPACITY);
-        }
         while r != w {
             let slot = &self.event_slots[r & EVENT_RING_MASK];
-            let tag = slot.swap(0, Ordering::Acquire);
+            let tag = slot.load(Ordering::Relaxed);
             if let Some(ev) = SoundEvent::from_tag(tag) {
                 synth.trigger(ev);
             }
             r = r.wrapping_add(1);
         }
-        self.read_idx.store(r, Ordering::Relaxed);
+        self.read_idx.store(r, Ordering::Release);
     }
 }
 

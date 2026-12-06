@@ -426,9 +426,8 @@ impl OrbitalSimApp {
             });
         }
 
-        if staged_now {
-            self.audio.trigger(SoundEvent::StageSeparate);
-        } else if ui_clicked {
+        if staged_now || ui_clicked {
+            // StageSeparate sound is triggered centrally in update_audio() when actual stage separation occurs
             self.audio.trigger(SoundEvent::UiClick);
         }
 
@@ -1249,7 +1248,7 @@ impl OrbitalSimApp {
         let mut ui_clicked = false;
 
         // Top-center Altimeter & Orbit pill
-        egui::Area::new(egui::Id::new("hud_top_altimeter"))
+        let altimeter_resp = egui::Area::new(egui::Id::new("hud_top_altimeter"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 44.0))
             .show(ctx, |ui| {
                 egui::Frame::window(ui.style())
@@ -1278,10 +1277,12 @@ impl OrbitalSimApp {
                         });
                     });
             });
+        // Place side panels cleanly below the altimeter row so narrow viewports (e.g. 960px) never overlap
+        let side_panel_top_y = (altimeter_resp.response.rect.bottom() + 8.0).max(86.0);
 
         // Left Flight Telemetry + Staging + Autopilot control card
         egui::Area::new(egui::Id::new("hud_left_telemetry"))
-            .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 48.0))
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, side_panel_top_y))
             .show(ctx, |ui| {
                 egui::Frame::window(ui.style())
                     .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 24, 210))
@@ -1375,7 +1376,7 @@ impl OrbitalSimApp {
         // Right Toggleable 2D Ascent Helper & Trajectory Mini-Map (default ON in Flight, hotkey H)
         if self.show_ascent_helper {
             egui::Area::new(egui::Id::new("hud_right_ascent_helper"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 48.0))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, side_panel_top_y))
                 .show(ctx, |ui| {
                     egui::Frame::window(ui.style())
                         .fill(egui::Color32::from_rgba_unmultiplied(10, 14, 22, 224))
@@ -1421,11 +1422,31 @@ impl OrbitalSimApp {
                 });
         }
 
-        // Bottom-center Navball (with cyan gravity-turn pitch target!) + Throttle + SAS panel
-        let nav_target_pitch = if guidance.phase_label == "STABLE ORBIT ✓" {
-            None
+        // Bottom-center Navball (with cyan pitch/heading guidance target!) + Throttle + SAS panel
+        let (nav_target_pitch, nav_target_heading) = if guidance.phase_label == "STABLE ORBIT ✓" {
+            (None, 90.0)
+        } else if guidance.phase_label == "REENTRY" {
+            // Compute both pitch & heading from -v_surface so Retrograde points opposite surface velocity
+            let omega_vec = DVec3::new(0.0, world.body().angular_velocity_rad_s(), 0.0);
+            let v_srf = world.vessel.vel - omega_vec.cross(world.vessel.pos);
+            let speed = v_srf.length();
+            if speed > 5.0 {
+                let retro = -v_srf / speed;
+                let up = world.vessel.pos.normalize();
+                let east = DVec3::Y.cross(up).normalize_or(DVec3::NEG_Z);
+                let north = up.cross(east).normalize_or(DVec3::Y);
+                let pitch = retro.dot(up).clamp(-1.0, 1.0).asin().to_degrees();
+                let heading = retro
+                    .dot(east)
+                    .atan2(retro.dot(north))
+                    .to_degrees()
+                    .rem_euclid(360.0);
+                (Some(pitch), heading)
+            } else {
+                (None, 90.0)
+            }
         } else {
-            Some(guidance.recommended_pitch_deg)
+            (Some(guidance.recommended_pitch_deg), 90.0)
         };
         egui::Area::new(egui::Id::new("hud_bottom_navball"))
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
@@ -1447,7 +1468,12 @@ impl OrbitalSimApp {
                                 ui.monospace(format!("{:3.0}%", world.vessel.throttle * 100.0));
                             });
 
-                            draw_navball_with_guidance(ui, &telem, nav_target_pitch, 90.0);
+                            draw_navball_with_guidance(
+                                ui,
+                                &telem,
+                                nav_target_pitch,
+                                nav_target_heading,
+                            );
 
                             // SAS Mode selector buttons
                             ui.vertical(|ui| {
@@ -1541,9 +1567,7 @@ impl OrbitalSimApp {
             }
         }
 
-        if staged_now {
-            self.audio.trigger(SoundEvent::StageSeparate);
-        } else if ui_clicked {
+        if staged_now || ui_clicked {
             self.audio.trigger(SoundEvent::UiClick);
         }
     }

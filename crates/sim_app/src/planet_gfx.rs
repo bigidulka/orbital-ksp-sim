@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use glow::HasContext;
 use std::f32::consts::{PI, TAU};
 use std::mem::size_of;
@@ -11,8 +11,10 @@ pub struct PlanetRenderParams {
     pub center: Vec3,         // planet center in current render coordinates (floating origin in Flight, Vec3::ZERO in Map)
     pub radius: f32,          // planet radius in current render units (meters in Flight, km in Map)
     pub atmo_top_radius: f32, // e.g. radius + atmo_max_alt (or radius * 1.035 visual shell)
-    pub rotation_rad: f32,    // planet spin angle around +Y
-    pub sun_dir: Vec3,        // unit vector toward Sun
+    #[allow(dead_code)]
+    pub rotation_rad: f32,    // planet spin angle around +Y (encoded in body_basis)
+    pub body_basis: Mat3,     // orthonormal transform from planet body-fixed texture space -> render space
+    pub sun_dir: Vec3,        // unit vector toward Sun in render space
     pub time_s: f32,          // elapsed seconds for slow cloud drift
     pub altitude_norm: f32,   // 0.0 on launchpad .. 1.0 in deep space (blends sky dome & star visibility!)
     pub draw_stars: bool,     // true in Flight & Map, false in Hangar
@@ -26,6 +28,7 @@ impl Default for PlanetRenderParams {
             radius: 600_000.0,
             atmo_top_radius: 625_000.0,
             rotation_rad: 0.0,
+            body_basis: Mat3::IDENTITY,
             sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize(),
             time_s: 0.0,
             altitude_norm: 0.0,
@@ -238,20 +241,14 @@ layout (location = 0) in vec3 a_unit_pos;
 uniform mat4 u_view_proj;
 uniform vec3 u_planet_center;
 uniform float u_radius;
-uniform float u_rotation_rad;
+uniform mat3 u_body_basis;
 
 out vec3 v_local_dir;
 out vec3 v_world_normal;
 out vec3 v_world_pos;
 
 void main() {
-    float c = cos(u_rotation_rad);
-    float s = sin(u_rotation_rad);
-    vec3 world_n = vec3(
-        a_unit_pos.x * c + a_unit_pos.z * s,
-        a_unit_pos.y,
-        -a_unit_pos.x * s + a_unit_pos.z * c
-    );
+    vec3 world_n = normalize(u_body_basis * a_unit_pos);
     vec3 world_p = u_planet_center + world_n * u_radius;
 
     v_local_dir = a_unit_pos;
@@ -269,7 +266,7 @@ in vec3 v_world_pos;
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
 uniform float u_time_s;
-uniform float u_rotation_rad;
+uniform mat3 u_body_basis;
 uniform float u_atmo_strength;
 
 out vec4 frag_color;
@@ -508,26 +505,14 @@ void main() {
         float e_0 = snoise(local_n * 14.0);
         float bump_amp = land_mask * (1.0 - polar_ice * 0.7) * (0.14 + 0.45 * smoothstep(0.08, 0.32, elev));
         vec3 local_bumped = normalize(local_n - (t_u * (e_u - e_0) + t_v * (e_v - e_0)) * (bump_amp / eps * 0.0035));
-        float cr = cos(u_rotation_rad);
-        float sr = sin(u_rotation_rad);
-        shaded_n = normalize(vec3(
-            local_bumped.x * cr + local_bumped.z * sr,
-            local_bumped.y,
-            -local_bumped.x * sr + local_bumped.z * cr
-        ));
+        shaded_n = normalize(u_body_basis * local_bumped);
     }
 
     // 5. Animated Clouds + Parallax Cloud Shadows onto Surface
     float clouds = u_atmo_strength * cloud_field(local_n, u_time_s);
 
-    // Transform sun_dir into body-fixed local space to offset cloud shadow properly
-    float cr_inv = cos(-u_rotation_rad);
-    float sr_inv = sin(-u_rotation_rad);
-    vec3 local_sun = vec3(
-        sun_dir.x * cr_inv + sun_dir.z * sr_inv,
-        sun_dir.y,
-        -sun_dir.x * sr_inv + sun_dir.z * cr_inv
-    );
+    // Transform sun_dir into body-fixed local space via transpose (inverse of orthonormal u_body_basis)
+    vec3 local_sun = normalize(transpose(u_body_basis) * sun_dir);
     vec3 sun_tangent = local_sun - local_n * dot(local_sun, local_n);
     float cloud_shadow = 0.0;
     if (u_atmo_strength > 0.5 && ndotl > -0.05) {
@@ -740,7 +725,7 @@ struct EarthUniforms {
     view_proj: Option<glow::UniformLocation>,
     planet_center: Option<glow::UniformLocation>,
     radius: Option<glow::UniformLocation>,
-    rotation_rad: Option<glow::UniformLocation>,
+    body_basis: Option<glow::UniformLocation>,
     camera_pos: Option<glow::UniformLocation>,
     sun_dir: Option<glow::UniformLocation>,
     time_s: Option<glow::UniformLocation>,
@@ -809,7 +794,7 @@ impl PlanetGfx {
                 view_proj: gl.get_uniform_location(earth_program, "u_view_proj"),
                 planet_center: gl.get_uniform_location(earth_program, "u_planet_center"),
                 radius: gl.get_uniform_location(earth_program, "u_radius"),
-                rotation_rad: gl.get_uniform_location(earth_program, "u_rotation_rad"),
+                body_basis: gl.get_uniform_location(earth_program, "u_body_basis"),
                 camera_pos: gl.get_uniform_location(earth_program, "u_camera_pos"),
                 sun_dir: gl.get_uniform_location(earth_program, "u_sun_dir"),
                 time_s: gl.get_uniform_location(earth_program, "u_time_s"),
@@ -1025,8 +1010,9 @@ impl PlanetGfx {
             if let Some(loc) = &self.earth_uniforms.radius {
                 gl.uniform_1_f32(Some(loc), planet.radius);
             }
-            if let Some(loc) = &self.earth_uniforms.rotation_rad {
-                gl.uniform_1_f32(Some(loc), planet.rotation_rad);
+            if let Some(loc) = &self.earth_uniforms.body_basis {
+                let basis = planet.body_basis.to_cols_array();
+                gl.uniform_matrix_3_f32_slice(Some(loc), false, &basis);
             }
             if let Some(loc) = &self.earth_uniforms.camera_pos {
                 gl.uniform_3_f32(Some(loc), camera_pos.x, camera_pos.y, camera_pos.z);

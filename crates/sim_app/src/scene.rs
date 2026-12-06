@@ -275,12 +275,21 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
         1.0
     };
 
+    let rot_rad = world.planet_rotation_rad() as f32;
+    let body_rot = glam::Mat3::from_rotation_y(rot_rad);
+    let w2l_f32 = glam::Mat3::from_cols(
+        world_to_local.x_axis.as_vec3(),
+        world_to_local.y_axis.as_vec3(),
+        world_to_local.z_axis.as_vec3(),
+    );
+
     PlanetRenderParams {
         enabled: true,
         center: p_center,
         radius: p_rad,
         atmo_top_radius,
-        rotation_rad: world.planet_rotation_rad() as f32,
+        rotation_rad: rot_rad,
+        body_basis: w2l_f32 * body_rot,
         sun_dir: sun_local,
         time_s,
         altitude_norm,
@@ -298,6 +307,7 @@ pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderPar
     } else {
         r_km
     };
+    let rot_rad = world.planet_rotation_rad() as f32;
 
     PlanetRenderParams {
         enabled: true,
@@ -308,7 +318,8 @@ pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderPar
         } else {
             r_km
         }),
-        rotation_rad: world.planet_rotation_rad() as f32,
+        rotation_rad: rot_rad,
+        body_basis: glam::Mat3::from_rotation_y(rot_rad),
         sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize(),
         time_s,
         altitude_norm: 1.0,
@@ -439,16 +450,19 @@ pub fn build_map_scene(
         ..Default::default()
     };
 
-    let (vp, eye) = camera.view_proj(aspect, 10.0, 500_000.0);
+    // Dynamic near plane scaled by camera distance to preserve 24-bit depth precision at far zoom
+    let r_km = (body.radius_m / KM) as f32;
+    let near = (camera.distance * 0.02).clamp(10.0, (camera.distance - r_km * 1.15).max(10.0));
+    let far = (camera.distance * 12.0).max(500_000.0);
+    let (vp, eye) = camera.view_proj(aspect, near, far);
     geo.view_proj = vp;
     geo.camera_pos = eye;
 
     // Equatorial reference grid ring (planet globe, atmosphere & stars rendered by GPU PlanetGfx)
-    let r_km = (body.radius_m / KM) as f32;
     push_circle_xz(
         &mut geo.line_vertices,
         Vec3::ZERO,
-        r_km * 1.005,
+        r_km * 1.008,
         96,
         [0.35, 0.55, 0.78, 0.35],
     );

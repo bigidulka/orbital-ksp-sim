@@ -1159,23 +1159,28 @@ impl HangarState {
 
                 let hit_t = match def.dimensions.kind {
                     ShapeKind::Fin => {
-                        // Swept fin extends along +X in [0..span], Y in [-h/2..h/2], Z in [-t..t]
+                        // Exact swept-fin silhouette check matching scene.rs (tapered trapezoid in XY, thin Z)
                         let span = (def.dimensions.radius_bottom.max(def.dimensions.radius_top)
                             as f32)
                             .max(0.25);
                         let hh = (def.dimensions.height as f32) * 0.5;
-                        let thick = 0.14_f32; // slight picking pad around 0.06m fin thickness
-                        ray_intersect_aabb(
-                            local_o,
-                            local_d,
-                            Vec3::new(-0.05, -hh, -thick),
-                            Vec3::new(span, hh, thick),
-                        )
+                        let thick = 0.08_f32;
+                        ray_intersect_swept_fin(local_o, local_d, span, hh, thick)
                     }
-                    ShapeKind::Cylinder | ShapeKind::Cone | ShapeKind::Frustum => {
+                    ShapeKind::Cylinder => {
                         let radius = (def.dimensions.max_radius() as f32).max(0.12);
                         let half_h = (def.dimensions.height as f32) * 0.5;
                         ray_intersect_capped_cylinder(local_o, local_d, radius, half_h)
+                    }
+                    ShapeKind::Cone | ShapeKind::Frustum => {
+                        let r_bot = (def.dimensions.radius_bottom as f32).max(0.02);
+                        let r_top = if def.dimensions.kind == ShapeKind::Cone {
+                            (def.dimensions.radius_top as f32).max(0.01)
+                        } else {
+                            (def.dimensions.radius_top as f32).max(0.02)
+                        };
+                        let half_h = (def.dimensions.height as f32) * 0.5;
+                        ray_intersect_capped_frustum(local_o, local_d, r_bot, r_top, half_h)
                     }
                 };
 
@@ -1323,6 +1328,131 @@ fn ray_intersect_capped_cylinder(o: Vec3, d: Vec3, r: f32, half_h: f32) -> Optio
     }
 
     best_t
+}
+
+/// Exact analytical ray vs capped frustum/cone along Y in `[-half_h, +half_h]`
+/// with radius linearly interpolating from `r_bot` at `-half_h` to `r_top` at `+half_h`.
+fn ray_intersect_capped_frustum(
+    o: Vec3,
+    d: Vec3,
+    r_bot: f32,
+    r_top: f32,
+    half_h: f32,
+) -> Option<f32> {
+    if (r_bot - r_top).abs() < 1e-5 {
+        return ray_intersect_capped_cylinder(o, d, r_bot, half_h);
+    }
+    let mut best_t: Option<f32> = None;
+    let h = (2.0 * half_h).max(1e-5);
+    // r(y) = r0 + k * y where r0 = (r_bot + r_top)/2, k = (r_top - r_bot)/h
+    let r0 = 0.5 * (r_bot + r_top);
+    let k = (r_top - r_bot) / h;
+
+    // Side surface: (ox + t*dx)^2 + (oz + t*dz)^2 = (r0 + k*(oy + t*dy))^2
+    let p = r0 + k * o.y;
+    let q = k * d.y;
+    let a = d.x * d.x + d.z * d.z - q * q;
+    let b = 2.0 * (o.x * d.x + o.z * d.z - p * q);
+    let c = o.x * o.x + o.z * o.z - p * p;
+
+    if a.abs() > 1e-8 {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            for t in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)] {
+                if t >= 0.0 {
+                    let y = o.y + t * d.y;
+                    if y >= -half_h && y <= half_h && best_t.map_or(true, |bt| t < bt) {
+                        best_t = Some(t);
+                    }
+                }
+            }
+        }
+    } else if b.abs() > 1e-8 {
+        let t = -c / b;
+        if t >= 0.0 {
+            let y = o.y + t * d.y;
+            if y >= -half_h && y <= half_h && best_t.map_or(true, |bt| t < bt) {
+                best_t = Some(t);
+            }
+        }
+    }
+
+    // Bottom and top caps with their exact radii
+    if d.y.abs() > 1e-8 {
+        for (cap_y, cap_r) in [(-half_h, r_bot), (half_h, r_top)] {
+            let t = (cap_y - o.y) / d.y;
+            if t >= 0.0 {
+                let x = o.x + t * d.x;
+                let z = o.z + t * d.z;
+                if x * x + z * z <= cap_r * cap_r && best_t.map_or(true, |bt| t < bt) {
+                    best_t = Some(t);
+                }
+            }
+        }
+    }
+
+    best_t
+}
+
+/// Exact ray vs swept fin prism matching `scene.rs` fin silhouette:
+/// X in `[0, span]`, Z in `[-thick, +thick]`, and Y in `[-half_h, half_h - sweep*(x/span)]`
+/// (leading edge sweeps back from `(0, +half_h)` to `(span, -0.15*half_h)`).
+fn ray_intersect_swept_fin(o: Vec3, d: Vec3, span: f32, half_h: f32, thick: f32) -> Option<f32> {
+    // Broad-phase AABB first
+    let t_box = ray_intersect_aabb(
+        o,
+        d,
+        Vec3::new(-0.02, -half_h, -thick),
+        Vec3::new(span, half_h, thick),
+    )?;
+    // Verify intersection against the swept leading edge plane:
+    // y <= half_h - (1.15 * half_h / span) * x  <=>  (1.15 * half_h / span) * x + y <= half_h
+    let slope = (1.15 * half_h) / span.max(1e-4);
+    let n_le = Vec3::new(slope, 1.0, 0.0);
+
+    // Clip interval [tmin, tmax] of AABB against the swept leading-edge half-space n_le · p <= half_h
+    let mut tmin = t_box;
+    let mut tmax = f32::INFINITY;
+    for axis in 0..3 {
+        let lo = match axis {
+            0 => -0.02,
+            1 => -half_h,
+            _ => -thick,
+        };
+        let hi = match axis {
+            0 => span,
+            1 => half_h,
+            _ => thick,
+        };
+        let da = d[axis];
+        if da.abs() >= 1e-8 {
+            let t0 = (lo - o[axis]) / da;
+            let t1 = (hi - o[axis]) / da;
+            tmax = tmax.min(t0.max(t1));
+        }
+    }
+
+    let denom = n_le.dot(d);
+    let rhs = half_h - n_le.dot(o);
+    if denom.abs() < 1e-8 {
+        if rhs < 0.0 {
+            return None;
+        }
+    } else {
+        let t_le = rhs / denom;
+        if denom > 0.0 {
+            tmax = tmax.min(t_le);
+        } else {
+            tmin = tmin.max(t_le);
+        }
+    }
+
+    if tmin <= tmax && tmax >= 0.0 {
+        Some(tmin.max(0.0))
+    } else {
+        None
+    }
 }
 
 /// Exact slab ray-AABB intersection returning nearest non-negative hit distance.
