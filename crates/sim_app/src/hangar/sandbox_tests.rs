@@ -106,11 +106,16 @@ fn park_and_unpark_subtree_with_ray_pick_and_undo() {
     assert_eq!(hangar.blueprint.parts.len(), orig_count);
     catalog.validate_vessel(&hangar.blueprint).unwrap();
 
-    // Two undos: first reverts re-attach, second reverts original detach -> restores full rocket
-    hangar.undo();
+    // Undo history now faithfully records every parked ghost operation (park_new_part + delete_parked_subtree
+    // + re-attach + original detach), so undoing back through the stack cleanly restores the full rocket
+    // with ZERO duplicated parked ghosts!
+    hangar.undo(); // revert re-attach
     assert_eq!(hangar.blueprint.parts.len(), orig_count - 3);
-    hangar.undo();
+    hangar.undo(); // revert delete_parked_subtree
+    hangar.undo(); // revert park_new_part
+    hangar.undo(); // revert original detach + park_subtree
     assert_eq!(hangar.blueprint.parts.len(), orig_count);
+    assert!(hangar.parked_subtrees.is_empty());
     catalog.validate_vessel(&hangar.blueprint).unwrap();
 
     // Loading a preset or blank rocket clears parked ghost subtrees

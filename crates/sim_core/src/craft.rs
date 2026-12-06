@@ -937,6 +937,12 @@ impl Vessel {
                     }
                 }
                 self.parts = keep_parts;
+                if self.parts.is_empty() {
+                    self.destroyed = true;
+                    self.throttle = 0.0;
+                    self.current_thrust_n = 0.0;
+                    self.next_stage = None;
+                }
                 self.mark_mass_dirty();
                 self.recompute_mass_properties(catalog);
 
@@ -2340,6 +2346,16 @@ mod tests {
         assert!((world.vessel.pos - ship_pos).length() > 3.0);
         assert!((world.vessel.pos - ship_pos).length() < 4.0);
         assert!(world.vessel.monoprop_remaining_kg(&catalog) > 15.0);
+        assert_eq!(
+            world.universe.target_vessel_id,
+            Some(ship_id),
+            "EVA astronaut must immediately target parent ship for rendezvous/docking"
+        );
+        assert!(
+            world.power_state.ec_capacity > 0.0
+                && (world.power_state.ec_stored - world.power_state.ec_capacity).abs() < 1e-6,
+            "EVA suit must start with 100% EC immediately upon spawn"
+        );
 
         // Switch back to main spacecraft cleanly
         world.switch_to_vessel(ship_id).expect("switch back to ship");
@@ -2390,6 +2406,95 @@ mod tests {
             "warp_to_maneuver_node stopped at {}, expected {}",
             world.mission_time_s,
             node_time - 30.0
+        );
+    }
+
+    #[test]
+    fn single_decoupler_vessel_marks_destroyed_when_emptied() {
+        let catalog = test_catalog();
+        let bp = VesselBlueprint {
+            name: "Single Decoupler".into(),
+            description: String::new(),
+            target_body_id: "terran".into(),
+            parts: vec![PartInstance {
+                uid: 1,
+                part_id: "decoupler_125".into(),
+                parent_uid: None,
+                attach_mode: AttachMode::Root,
+                local_offset: [0.0, 0.0, 0.0],
+                symmetry_count: 1,
+                stage_index: 0,
+                fuel_fill_ratio: 1.0,
+                local_rotation_deg: [0.0; 3],
+            }],
+        };
+        let mut vessel = Vessel::from_blueprint(&bp, &catalog).expect("build decoupler vessel");
+        let mut next_debris_id = 0;
+        let debris = vessel.activate_next_stage(&catalog, 101_325.0, &mut next_debris_id);
+        assert_eq!(debris.len(), 1);
+        assert!(vessel.parts.is_empty());
+        assert!(
+            vessel.destroyed,
+            "Emptying vessel.parts via decoupler must mark vessel.destroyed = true immediately"
+        );
+    }
+
+    #[test]
+    fn maneuver_auto_execute_uses_live_burn_frame_and_cuts_off_cleanly() {
+        let catalog = test_catalog();
+        let starter = catalog
+            .vessels
+            .get("orbital_starter")
+            .expect("orbital_starter");
+        let mut world =
+            crate::world::SimWorld::new_on_launchpad(catalog.clone(), starter).expect("world");
+
+        // Place rocket in 150 km circular orbit around Terran with active engine ready
+        let body = world.body().clone();
+        let r_orb = body.radius_m + 150_000.0;
+        let v_circ = (body.mu_m3_s2 / r_orb).sqrt();
+        world.vessel.landed = false;
+        world.vessel.pos = DVec3::new(r_orb, 0.0, 0.0);
+        world.vessel.vel = DVec3::new(0.0, 0.0, -v_circ);
+        // Align nose (+Y) with orbital prograde (-Z)
+        let prograde = world.vessel.vel.normalize();
+        let up = world.vessel.pos.normalize();
+        let side = prograde.cross(up).normalize();
+        world.vessel.rot = DQuat::from_mat3(&glam::DMat3::from_cols(side, prograde, up)).normalize();
+        world.vessel.ang_vel = DVec3::ZERO;
+        world.trigger_stage(); // ignite first stage engine
+        world.vessel.throttle = 0.0;
+
+        // Schedule a small 25 m/s prograde burn right now with a deliberately STALE prediction
+        // pointing OPPOSITE to prograde so we prove live burn_frame overrides stale prediction!
+        world.set_maneuver_node(world.mission_time_s + 1.0, 25.0, 0.0, 0.0);
+        if let Some(pred) = world.maneuver_prediction.as_mut() {
+            pred.burn_dir_inertial = -prograde;
+        }
+        world.maneuver_auto_execute = true;
+
+        let dt = 1.0 / 60.0;
+        let v_before = world.vessel.vel.length();
+        for _ in 0..600 {
+            world.step_physics_tick(dt);
+            if !world.maneuver_auto_execute && world.maneuver_node.is_none() {
+                break;
+            }
+        }
+        let v_after = world.vessel.vel.length();
+        assert!(
+            !world.maneuver_auto_execute && world.maneuver_node.is_none(),
+            "Maneuver auto-execute must cut off and clear node cleanly"
+        );
+        assert!(
+            world.vessel.throttle <= 1e-6,
+            "Throttle must be zero after maneuver completion"
+        );
+        let dv_gain = v_after - v_before;
+        assert!(
+            dv_gain > 20.0 && dv_gain < 30.0,
+            "Expected ~25 m/s prograde speed gain using live burn frame, got {:.2} m/s",
+            dv_gain
         );
     }
 }

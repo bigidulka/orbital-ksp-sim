@@ -586,7 +586,7 @@ impl HangarState {
         if blueprint_changed {
             self.push_undo_snapshot(subtree.original_blueprint.clone());
         } else {
-            self.revision = self.revision.wrapping_add(1);
+            self.push_undo();
         }
         self.ensure_valid_selection();
 
@@ -634,10 +634,10 @@ impl HangarState {
             parts: vec![part],
             original_blueprint: self.blueprint.clone(),
         };
+        self.push_undo();
         let id = self.next_parked_id;
         self.next_parked_id = self.next_parked_id.wrapping_add(1).max(1);
         self.parked_subtrees.push(ParkedSubtree { id, subtree, world_pos });
-        self.revision = self.revision.wrapping_add(1);
         self.status_message = format!("Parked {} ghost #{id} in VAB.", def.name);
         Some(id)
     }
@@ -660,8 +660,8 @@ impl HangarState {
         let Some(idx) = self.parked_subtrees.iter().position(|p| p.id == parked_id) else {
             return false;
         };
+        self.push_undo();
         self.parked_subtrees.remove(idx);
-        self.revision = self.revision.wrapping_add(1);
         self.status_message = format!("Deleted parked ghost #{parked_id}.");
         true
     }

@@ -61,6 +61,8 @@ impl HangarState {
         // Assign smart default stage index (decouplers bump stage below them!)
         let stage_index = if new_def.is_decoupler() {
             parent_inst.stage_index.max(1)
+        } else if new_def.is_fairing() {
+            parent_inst.stage_index.max(1)
         } else if new_def.is_parachute() {
             0
         } else if parent_def.is_decoupler() {
@@ -117,7 +119,7 @@ impl HangarState {
         // Smart default stage index matching KSP staging conventions
         let stage_index = if new_def.is_parachute() {
             0
-        } else if new_def.is_decoupler() {
+        } else if new_def.is_decoupler() || new_def.is_fairing() {
             parent_inst.stage_index.max(1)
         } else if parent_def.is_decoupler() {
             parent_inst.stage_index + 1
@@ -514,15 +516,34 @@ impl HangarState {
         placed_parts[0].attach_mode = snap.attach_mode;
         placed_parts[0].local_offset = snap.local_offset;
         placed_parts[0].symmetry_count = sym;
-        for ax in 0..3 {
-            placed_parts[0].local_rotation_deg[ax] = wrap_angle_deg(
-                placed_parts[0].local_rotation_deg[ax] + self.held_rotation_deg[ax],
-            );
+        if self.held_rotation_deg != [0.0, 0.0, 0.0] {
+            let extra_quat = Self::euler_deg_to_quat(self.held_rotation_deg);
+            for (idx, p) in placed_parts.iter_mut().enumerate() {
+                if idx > 0 {
+                    let off = glam::Vec3::new(
+                        p.local_offset[0] as f32,
+                        p.local_offset[1] as f32,
+                        p.local_offset[2] as f32,
+                    );
+                    let rot_off = extra_quat * off;
+                    p.local_offset = [rot_off.x as f64, rot_off.y as f64, rot_off.z as f64];
+                }
+                let part_quat = Self::euler_deg_to_quat(p.local_rotation_deg);
+                let (ry, rx, rz) = (extra_quat * part_quat)
+                    .normalize()
+                    .to_euler(glam::EulerRot::YXZ);
+                p.local_rotation_deg = [
+                    wrap_angle_deg(rx.to_degrees()),
+                    wrap_angle_deg(ry.to_degrees()),
+                    wrap_angle_deg(rz.to_degrees()),
+                ];
+            }
         }
 
         self.push_undo_snapshot(subtree.original_blueprint.clone());
         self.blueprint.parts.extend(placed_parts);
         self.selected_uid = Some(placed_root_uid);
+        self.held_rotation_deg = [0.0, 0.0, 0.0];
 
         let part_label = catalog
             .part(&subtree.root_part_id)
@@ -580,6 +601,17 @@ impl HangarState {
         let target = &self.blueprint.parts[target_idx];
         if target.parent_uid.is_none() {
             return false;
+        }
+        if let Some(def) = catalog.part(&target.part_id) {
+            if def.is_decoupler() {
+                self.status_message = "Cannot make a decoupler the root part.".into();
+                return false;
+            }
+            if def.is_parachute() || def.is_fairing() {
+                self.status_message =
+                    "Cannot make a parachute or fairing the root part.".into();
+                return false;
+            }
         }
         if target.symmetry_count != 1 || target.attach_mode == AttachMode::Radial {
             self.status_message = "Re-root requires a 1× stack-attached part.".into();

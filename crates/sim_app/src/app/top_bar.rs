@@ -73,16 +73,33 @@ impl OrbitalSimApp {
                             .show_ui(ui, |ui| {
                                 for (key, bp) in &self.catalog.vessels {
                                     let selected = self.hangar.blueprint.name == bp.name;
-                                    if ui
-                                        .selectable_label(selected, key)
-                                        .on_hover_text(&bp.description)
-                                        .clicked()
-                                    {
-                                        preset_to_load = Some(key.clone());
+                                    let unlocked = self.career.mode != CareerMode::Career
+                                        || bp
+                                            .parts
+                                            .iter()
+                                            .all(|p| self.career.is_part_unlocked(&p.part_id));
+                                    if unlocked {
+                                        if ui
+                                            .selectable_label(selected, key)
+                                            .on_hover_text(&bp.description)
+                                            .clicked()
+                                        {
+                                            preset_to_load = Some(key.clone());
+                                        }
+                                    } else {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::SelectableLabel::new(false, key),
+                                        )
+                                        .on_disabled_hover_text("Requires Tech Tree unlock (SCI)");
                                     }
                                 }
                             });
                         if let Some(k) = preset_to_load {
+                            if let Some(sub) = self.dragging_subtree.take() {
+                                self.hangar.cancel_subtree_grab(sub);
+                            }
+                            self.hangar.reset_held_rotation();
                             self.hangar.load_preset(&k, &self.catalog);
                             self.hangar.save_slug = k;
                             self.dragging_part_id = None;
@@ -97,6 +114,10 @@ impl OrbitalSimApp {
                             .on_hover_text("Start blank rocket")
                             .clicked()
                         {
+                            if let Some(sub) = self.dragging_subtree.take() {
+                                self.hangar.cancel_subtree_grab(sub);
+                            }
+                            self.hangar.reset_held_rotation();
                             self.hangar.new_blank(&self.catalog);
                             self.dragging_part_id = None;
                             self.current_snap = None;
@@ -137,6 +158,10 @@ impl OrbitalSimApp {
                             .on_hover_text("Undo (Ctrl+Z)")
                             .clicked()
                         {
+                            if let Some(sub) = self.dragging_subtree.take() {
+                                self.hangar.cancel_subtree_grab(sub);
+                            }
+                            self.hangar.reset_held_rotation();
                             self.hangar.undo();
                             self.paw_anchor = None;
                             self.vab_pick_cache = None;
@@ -147,6 +172,10 @@ impl OrbitalSimApp {
                             .on_hover_text("Redo (Ctrl+Y)")
                             .clicked()
                         {
+                            if let Some(sub) = self.dragging_subtree.take() {
+                                self.hangar.cancel_subtree_grab(sub);
+                            }
+                            self.hangar.reset_held_rotation();
                             self.hangar.redo();
                             self.paw_anchor = None;
                             self.vab_pick_cache = None;

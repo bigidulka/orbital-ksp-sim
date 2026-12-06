@@ -293,77 +293,8 @@ impl SimWorld {
     }
 }
 
-#[inline]
-fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Deterministic surface terrain height (meters above sea level) at unit `body_fixed_dir` relative
-/// to the Space Center launchpad `pad_dir`:
-/// - Flat Space Center plateau within `0..1800 m` of `pad_dir` at `site_alt` (default 10 m)
-/// - Coastal ocean to the east (`0.0 m` sea level)
-/// - Gentle rolling hills inland to the west/north/south
-/// - On airless bodies (no atmosphere/launch site), smooth low-relief craters & mare plains.
+/// to the Space Center launchpad `pad_dir`. Delegates to [`crate::terrain::terrain_height_at`].
 pub fn terrain_height_at(body: &BodyDef, body_fixed_dir: DVec3, pad_dir: DVec3) -> f64 {
-    let dir = body_fixed_dir.normalize_or(DVec3::X);
-    let pad = pad_dir.normalize_or(DVec3::X);
-    let site_alt = body
-        .launch_site
-        .as_ref()
-        .map(|s| s.altitude_m)
-        .unwrap_or(0.0);
-
-    // Local tangent-plane East/North coordinates (meters) around `pad_dir`
-    let east_hat = DVec3::Y.cross(pad).normalize_or(DVec3::NEG_Z);
-    let north_hat = pad.cross(east_hat).normalize_or(DVec3::Y);
-    let cos_ang = dir.dot(pad).clamp(-1.0, 1.0);
-    let arc_dist_m = cos_ang.acos() * body.radius_m;
-
-    // Fast exact plateau return right around the launchpad (0..1800 m flat at site_alt)
-    if body.launch_site.is_some() && arc_dist_m <= 1800.0 {
-        return site_alt;
-    }
-
-    let tangent = dir - pad * cos_ang;
-    let tang_len = tangent.length();
-    let (e_m, n_m) = if tang_len > 1e-12 {
-        let dir_t = tangent / tang_len;
-        (dir_t.dot(east_hat) * arc_dist_m, dir_t.dot(north_hat) * arc_dist_m)
-    } else {
-        (0.0, 0.0)
-    };
-
-    if body.launch_site.is_none() {
-        // Airless moon/body: gentle deterministic sinusoidal crater/mare relief (always >= 0)
-        let h = 35.0
-            + 28.0 * (dir.x * 19.0 + dir.z * 13.0).sin() * (dir.y * 17.0).cos()
-            + 14.0 * (dir.x * 47.0 - dir.y * 31.0).sin();
-        return h.max(0.0);
-    }
-
-    // Winding coastline ~4.2 km east of the launchpad (matches planet_gfx.rs terrain layout)
-    let coast_e = 4200.0 + 850.0 * (n_m * 0.00024).sin() + 420.0 * (n_m * 0.00068 + 1.1).cos();
-    let inland_m = coast_e - e_m; // > 0 inland, < 0 ocean
-
-    // Eastern ocean clamps cleanly to 0.0 m sea level
-    if inland_m <= -60.0 {
-        return 0.0;
-    }
-
-    // Coastal rise from sea level beach to coastal plain at site_alt
-    let plain_h = smoothstep(-60.0, 1200.0, inland_m) * site_alt;
-
-    // Gentle deterministic rolling hills inland starting beyond the KSC apron
-    let hills_env = smoothstep(1800.0, 6500.0, arc_dist_m) * smoothstep(200.0, 3200.0, inland_m);
-    let hill_wave = 0.5
-        + 0.30 * (e_m * 0.00042 + 0.7).sin() * (n_m * 0.00037 - 0.4).cos()
-        + 0.20 * (e_m * 0.00091 - n_m * 0.00073).sin();
-    let rolling_hills = hills_env * hill_wave.max(0.0) * 260.0;
-
-    let raw_h = plain_h + rolling_hills;
-    // Smooth blend from the 1800 m flat Space Center plateau out into surrounding terrain
-    let flat_blend = 1.0 - smoothstep(1800.0, 2400.0, arc_dist_m);
-    let h = raw_h * (1.0 - flat_blend) + site_alt * flat_blend;
-    h.max(0.0)
+    crate::terrain::terrain_height_at(body, body_fixed_dir, pad_dir)
 }

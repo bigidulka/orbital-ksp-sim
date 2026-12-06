@@ -426,6 +426,7 @@ mod tests {
             orbit,
             launch_site: None,
             atmosphere: None,
+            terrain: None,
         }
     }
 

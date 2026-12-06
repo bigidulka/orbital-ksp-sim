@@ -44,6 +44,70 @@ lan_deg = 70.0
 arg_periapsis_deg = 15.0
 mean_anomaly_epoch_deg = 180.0
 
+[bodies.terrain]
+seed = 1011
+base_elevation_m = 650.0
+sea_level_m = 0.0
+min_elevation_m = 0.0
+max_elevation_m = 6800.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.34, 0.27, 0.23]
+highland_color = [0.50, 0.41, 0.35]
+rock_color = [0.24, 0.19, 0.17]
+polar_color = [0.46, 0.38, 0.34]
+polar_cap_lat = 89.5
+rock_slope_start = 0.38
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 4.5
+radius_min_frac = 0.18
+radius_max_frac = 0.46
+depth_m = 1600.0
+rim_height_m = 460.0
+rim_width = 0.36
+floor_flatness = -0.58
+smoothness = 0.16
+seed_offset = 1
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 18.0
+radius_min_frac = 0.16
+radius_max_frac = 0.42
+depth_m = 420.0
+rim_height_m = 130.0
+rim_width = 0.34
+floor_flatness = -0.52
+smoothness = 0.14
+seed_offset = 2
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 7.5
+octaves = 5
+lacunarity = 2.15
+gain = 0.52
+amplitude_m = 2100.0
+mask_frequency = 2.2
+mask_threshold = -0.15
+min_alt_m = 150.0
+max_alt_m = 6500.0
+
+[[bodies.terrain.scatters]]
+id = "pyros_obsidian"
+style = "obsidian"
+min_lod_level = 5
+density_per_km2 = 14.0
+scale_min_m = 0.9
+scale_max_m = 4.2
+min_alt_m = 0.0
+max_alt_m = 6500.0
+max_slope_deg = 38.0
+min_pad_dist_m = 0.0
+color_tint = [0.20, 0.16, 0.16]
+
 [[bodies]]
 id = "cythera"
 name = "Cythera"
@@ -85,6 +149,66 @@ layers = [
     { altitude_m = 80000.0, pressure_pa = 5.51,      density_kg_m3 = 0.000152, temperature_k = 190.00 },
     { altitude_m = 90000.0, pressure_pa = 0.0,       density_kg_m3 = 0.0,      temperature_k = 185.00 },
 ]
+
+[bodies.terrain]
+seed = 2022
+base_elevation_m = 320.0
+sea_level_m = 0.0
+min_elevation_m = 0.0
+max_elevation_m = 7600.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.38, 0.24, 0.48]
+highland_color = [0.56, 0.36, 0.66]
+rock_color = [0.28, 0.18, 0.36]
+polar_color = [0.64, 0.48, 0.72]
+polar_cap_lat = 86.0
+rock_slope_start = 0.42
+
+[[bodies.terrain.mods]]
+type = "continents"
+frequency = 2.1
+octaves = 5
+amplitude_m = 3200.0
+sea_bias = 0.06
+ocean_floor_depth_m = 1400.0
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 5.8
+octaves = 5
+lacunarity = 2.08
+gain = 0.50
+amplitude_m = 2800.0
+mask_frequency = 1.9
+mask_threshold = -0.05
+min_alt_m = 250.0
+max_alt_m = 7200.0
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 6.5
+radius_min_frac = 0.16
+radius_max_frac = 0.38
+depth_m = 480.0
+rim_height_m = 140.0
+rim_width = 0.35
+floor_flatness = -0.62
+smoothness = 0.24
+seed_offset = 7
+
+[[bodies.terrain.scatters]]
+id = "cythera_violet_basalt"
+style = "basalt"
+min_lod_level = 5
+density_per_km2 = 12.0
+scale_min_m = 1.0
+scale_max_m = 4.6
+min_alt_m = 10.0
+max_alt_m = 7200.0
+max_slope_deg = 34.0
+min_pad_dist_m = 0.0
+color_tint = [0.34, 0.22, 0.44]
 
 [[bodies]]
 id = "terran"
@@ -135,6 +259,67 @@ layers = [
     { altitude_m = 70000.0, pressure_pa = 0.0,       density_kg_m3 = 0.0,       temperature_k = 200.0 },
 ]
 
+[bodies.terrain]
+seed = 3033
+base_elevation_m = 40.0
+sea_level_m = 0.0
+min_elevation_m = -2200.0
+max_elevation_m = 6800.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.22, 0.50, 0.25]
+highland_color = [0.46, 0.44, 0.34]
+rock_color = [0.38, 0.37, 0.36]
+polar_color = [0.92, 0.95, 0.98]
+polar_cap_lat = 74.0
+rock_slope_start = 0.44
+
+[[bodies.terrain.mods]]
+type = "continents"
+frequency = 2.3
+octaves = 6
+amplitude_m = 1850.0
+sea_bias = 0.02
+ocean_floor_depth_m = 2100.0
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 6.2
+octaves = 5
+lacunarity = 2.1
+gain = 0.50
+amplitude_m = 3600.0
+mask_frequency = 2.1
+mask_threshold = 0.08
+min_alt_m = 220.0
+max_alt_m = 6400.0
+
+[[bodies.terrain.mods]]
+type = "polar_caps"
+start_lat = 76.0
+thickness_m = 420.0
+edge_noise_freq = 4.5
+edge_noise_amp = 4.0
+
+[[bodies.terrain.mods]]
+type = "flatten_site"
+radius_flat_m = 1800.0
+radius_blend_m = 2400.0
+coast_east_m = 4200.0
+
+[[bodies.terrain.scatters]]
+id = "terran_coastal_boulder"
+style = "boulder"
+min_lod_level = 5
+density_per_km2 = 10.0
+scale_min_m = 0.7
+scale_max_m = 3.2
+min_alt_m = 2.0
+max_alt_m = 4800.0
+max_slope_deg = 34.0
+min_pad_dist_m = 1900.0
+color_tint = [0.46, 0.45, 0.42]
+
 [[bodies]]
 id = "selene"
 name = "Selene"
@@ -155,6 +340,77 @@ lan_deg = 30.0
 arg_periapsis_deg = 0.0
 mean_anomaly_epoch_deg = 45.0
 
+[bodies.terrain]
+seed = 3101
+base_elevation_m = 1100.0
+sea_level_m = 0.0
+min_elevation_m = 0.0
+max_elevation_m = 5800.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.36, 0.37, 0.40]
+highland_color = [0.64, 0.64, 0.67]
+rock_color = [0.46, 0.46, 0.50]
+polar_color = [0.66, 0.67, 0.70]
+polar_cap_lat = 89.5
+rock_slope_start = 0.36
+
+[[bodies.terrain.mods]]
+type = "mare_basins"
+frequency = 1.9
+octaves = 4
+amplitude_m = 1650.0
+bias = 0.04
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 4.2
+radius_min_frac = 0.22
+radius_max_frac = 0.48
+depth_m = 1450.0
+rim_height_m = 420.0
+rim_width = 0.36
+floor_flatness = -0.60
+smoothness = 0.16
+seed_offset = 11
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 22.0
+radius_min_frac = 0.16
+radius_max_frac = 0.42
+depth_m = 320.0
+rim_height_m = 105.0
+rim_width = 0.34
+floor_flatness = -0.54
+smoothness = 0.15
+seed_offset = 29
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 8.0
+octaves = 4
+lacunarity = 2.1
+gain = 0.48
+amplitude_m = 950.0
+mask_frequency = 2.5
+mask_threshold = 0.12
+min_alt_m = 650.0
+max_alt_m = 5600.0
+
+[[bodies.terrain.scatters]]
+id = "selene_lunar_basalt"
+style = "basalt"
+min_lod_level = 5
+density_per_km2 = 16.0
+scale_min_m = 0.6
+scale_max_m = 3.8
+min_alt_m = 0.0
+max_alt_m = 5600.0
+max_slope_deg = 36.0
+min_pad_dist_m = 0.0
+color_tint = [0.48, 0.48, 0.52]
+
 [[bodies]]
 id = "glacies"
 name = "Glacies"
@@ -174,6 +430,53 @@ inclination_deg = 6.0
 lan_deg = 78.0
 arg_periapsis_deg = 38.0
 mean_anomaly_epoch_deg = 120.0
+
+[bodies.terrain]
+seed = 3202
+base_elevation_m = 0.0
+sea_level_m = 0.0
+min_elevation_m = 0.0
+max_elevation_m = 3200.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.56, 0.85, 0.78]
+highland_color = [0.45, 0.72, 0.66]
+rock_color = [0.36, 0.58, 0.55]
+polar_color = [0.76, 0.94, 0.90]
+polar_cap_lat = 78.0
+rock_slope_start = 0.48
+
+[[bodies.terrain.mods]]
+type = "mare_basins"
+frequency = 2.4
+octaves = 4
+amplitude_m = 1550.0
+bias = -0.18
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 5.4
+octaves = 4
+lacunarity = 2.0
+gain = 0.46
+amplitude_m = 1150.0
+mask_frequency = 2.2
+mask_threshold = 0.05
+min_alt_m = 220.0
+max_alt_m = 3000.0
+
+[[bodies.terrain.scatters]]
+id = "glacies_ice_crystal"
+style = "ice_crystal"
+min_lod_level = 5
+density_per_km2 = 12.0
+scale_min_m = 0.6
+scale_max_m = 2.8
+min_alt_m = 2.0
+max_alt_m = 3000.0
+max_slope_deg = 32.0
+min_pad_dist_m = 0.0
+color_tint = [0.68, 0.92, 0.86]
 
 [[bodies]]
 id = "ares"
@@ -215,6 +518,82 @@ layers = [
     { altitude_m = 50000.0, pressure_pa = 0.0,     density_kg_m3 = 0.0,      temperature_k = 160.00 },
 ]
 
+[bodies.terrain]
+seed = 4044
+base_elevation_m = 1600.0
+sea_level_m = 0.0
+min_elevation_m = 0.0
+max_elevation_m = 8200.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.60, 0.25, 0.15]
+highland_color = [0.78, 0.38, 0.22]
+rock_color = [0.46, 0.20, 0.14]
+polar_color = [0.94, 0.92, 0.90]
+polar_cap_lat = 71.0
+rock_slope_start = 0.36
+
+[[bodies.terrain.mods]]
+type = "mare_basins"
+frequency = 2.0
+octaves = 5
+amplitude_m = 2400.0
+bias = 0.06
+
+[[bodies.terrain.mods]]
+type = "canyons"
+frequency = 3.2
+octaves = 4
+band_center = 0.52
+band_half_width = 0.14
+depth_m = 2600.0
+mask_frequency = 1.6
+mask_threshold = -0.15
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 7.0
+radius_min_frac = 0.16
+radius_max_frac = 0.40
+depth_m = 950.0
+rim_height_m = 280.0
+rim_width = 0.35
+floor_flatness = -0.56
+smoothness = 0.18
+seed_offset = 41
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 6.4
+octaves = 4
+lacunarity = 2.05
+gain = 0.48
+amplitude_m = 1900.0
+mask_frequency = 2.0
+mask_threshold = 0.12
+min_alt_m = 1200.0
+max_alt_m = 7800.0
+
+[[bodies.terrain.mods]]
+type = "polar_caps"
+start_lat = 72.0
+thickness_m = 680.0
+edge_noise_freq = 4.2
+edge_noise_amp = 4.5
+
+[[bodies.terrain.scatters]]
+id = "ares_red_basalt"
+style = "basalt"
+min_lod_level = 5
+density_per_km2 = 15.0
+scale_min_m = 0.7
+scale_max_m = 3.6
+min_alt_m = 0.0
+max_alt_m = 7800.0
+max_slope_deg = 36.0
+min_pad_dist_m = 0.0
+color_tint = [0.54, 0.24, 0.16]
+
 [[bodies]]
 id = "deimos"
 name = "Deimos"
@@ -234,6 +613,65 @@ inclination_deg = 0.2
 lan_deg = 0.0
 arg_periapsis_deg = 0.0
 mean_anomaly_epoch_deg = 90.0
+
+[bodies.terrain]
+seed = 4105
+base_elevation_m = 800.0
+sea_level_m = 0.0
+min_elevation_m = 0.0
+max_elevation_m = 4800.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.34, 0.32, 0.30]
+highland_color = [0.46, 0.44, 0.41]
+rock_color = [0.25, 0.24, 0.23]
+polar_color = [0.45, 0.43, 0.40]
+polar_cap_lat = 89.5
+rock_slope_start = 0.34
+
+[[bodies.terrain.mods]]
+type = "mare_basins"
+frequency = 2.6
+octaves = 4
+amplitude_m = 1400.0
+bias = 0.02
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 5.0
+radius_min_frac = 0.20
+radius_max_frac = 0.46
+depth_m = 1150.0
+rim_height_m = 360.0
+rim_width = 0.38
+floor_flatness = -0.52
+smoothness = 0.16
+seed_offset = 53
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 7.2
+octaves = 4
+lacunarity = 2.12
+gain = 0.50
+amplitude_m = 1200.0
+mask_frequency = 2.3
+mask_threshold = -0.10
+min_alt_m = 100.0
+max_alt_m = 4500.0
+
+[[bodies.terrain.scatters]]
+id = "deimos_slate_boulder"
+style = "boulder"
+min_lod_level = 5
+density_per_km2 = 18.0
+scale_min_m = 0.8
+scale_max_m = 4.4
+min_alt_m = 0.0
+max_alt_m = 4600.0
+max_slope_deg = 40.0
+min_pad_dist_m = 0.0
+color_tint = [0.30, 0.29, 0.28]
 
 [[bodies]]
 id = "jovian"
@@ -317,6 +755,61 @@ layers = [
     { altitude_m = 50000.0, pressure_pa = 0.0,      density_kg_m3 = 0.0,      temperature_k = 195.00 },
 ]
 
+[bodies.terrain]
+seed = 5106
+base_elevation_m = -220.0
+sea_level_m = 0.0
+min_elevation_m = -3200.0
+max_elevation_m = 4800.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.68, 0.62, 0.44]
+highland_color = [0.46, 0.44, 0.36]
+rock_color = [0.28, 0.28, 0.30]
+polar_color = [0.88, 0.93, 0.97]
+polar_cap_lat = 75.0
+rock_slope_start = 0.40
+
+[[bodies.terrain.mods]]
+type = "continents"
+frequency = 3.1
+octaves = 5
+amplitude_m = 2150.0
+sea_bias = -0.14
+ocean_floor_depth_m = 2800.0
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 7.4
+octaves = 5
+lacunarity = 2.12
+gain = 0.52
+amplitude_m = 2400.0
+mask_frequency = 2.6
+mask_threshold = 0.05
+min_alt_m = 120.0
+max_alt_m = 4600.0
+
+[[bodies.terrain.mods]]
+type = "polar_caps"
+start_lat = 77.0
+thickness_m = 280.0
+edge_noise_freq = 4.0
+edge_noise_amp = 3.5
+
+[[bodies.terrain.scatters]]
+id = "thalassa_coastal_basalt"
+style = "basalt"
+min_lod_level = 5
+density_per_km2 = 11.0
+scale_min_m = 0.7
+scale_max_m = 3.4
+min_alt_m = 2.0
+max_alt_m = 4400.0
+max_slope_deg = 36.0
+min_pad_dist_m = 0.0
+color_tint = [0.32, 0.32, 0.34]
+
 [[bodies]]
 id = "cryon"
 name = "Cryon"
@@ -336,3 +829,62 @@ inclination_deg = 1.2
 lan_deg = 110.0
 arg_periapsis_deg = 25.0
 mean_anomaly_epoch_deg = 290.0
+
+[bodies.terrain]
+seed = 5207
+base_elevation_m = 1400.0
+sea_level_m = 0.0
+min_elevation_m = 0.0
+max_elevation_m = 7400.0
+
+[bodies.terrain.biomes]
+lowland_color = [0.62, 0.54, 0.38]
+highland_color = [0.80, 0.70, 0.50]
+rock_color = [0.48, 0.42, 0.32]
+polar_color = [0.92, 0.88, 0.78]
+polar_cap_lat = 76.0
+rock_slope_start = 0.40
+
+[[bodies.terrain.mods]]
+type = "mare_basins"
+frequency = 2.2
+octaves = 5
+amplitude_m = 2200.0
+bias = 0.05
+
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 5.4
+radius_min_frac = 0.18
+radius_max_frac = 0.44
+depth_m = 1400.0
+rim_height_m = 400.0
+rim_width = 0.36
+floor_flatness = -0.58
+smoothness = 0.17
+seed_offset = 71
+
+[[bodies.terrain.mods]]
+type = "ridged_mountains"
+frequency = 6.6
+octaves = 4
+lacunarity = 2.08
+gain = 0.50
+amplitude_m = 2100.0
+mask_frequency = 2.1
+mask_threshold = 0.08
+min_alt_m = 600.0
+max_alt_m = 7000.0
+
+[[bodies.terrain.scatters]]
+id = "cryon_golden_ice"
+style = "ice_crystal"
+min_lod_level = 5
+density_per_km2 = 13.0
+scale_min_m = 0.8
+scale_max_m = 3.9
+min_alt_m = 0.0
+max_alt_m = 7000.0
+max_slope_deg = 36.0
+min_pad_dist_m = 0.0
+color_tint = [0.82, 0.72, 0.52]

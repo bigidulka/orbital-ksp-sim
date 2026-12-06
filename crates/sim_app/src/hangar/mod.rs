@@ -143,8 +143,8 @@ pub struct HangarState {
     /// Semi-transparent detached subtrees hovering in mid-air inside the VAB sandbox.
     pub parked_subtrees: Vec<ParkedSubtree>,
     pub(super) next_parked_id: u64,
-    pub(super) undo_stack: Vec<VesselBlueprint>,
-    pub(super) redo_stack: Vec<VesselBlueprint>,
+    pub(super) undo_stack: Vec<(VesselBlueprint, Vec<ParkedSubtree>)>,
+    pub(super) redo_stack: Vec<(VesselBlueprint, Vec<ParkedSubtree>)>,
     pub(super) last_nudge_uid: Option<u64>,
     analysis_cache: Option<HangarAnalysisCache>,
 }
@@ -298,7 +298,16 @@ impl HangarState {
     }
 
     pub(super) fn push_undo_snapshot(&mut self, snapshot: VesselBlueprint) {
-        self.undo_stack.push(snapshot);
+        let parked = self.parked_subtrees.clone();
+        self.push_undo_entry(snapshot, parked);
+    }
+
+    pub(super) fn push_undo_entry(
+        &mut self,
+        snapshot: VesselBlueprint,
+        parked: Vec<ParkedSubtree>,
+    ) {
+        self.undo_stack.push((snapshot, parked));
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             let overflow = self.undo_stack.len() - MAX_UNDO_HISTORY;
             self.undo_stack.drain(0..overflow);
@@ -318,12 +327,14 @@ impl HangarState {
     }
 
     pub fn undo(&mut self) {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some((prev_bp, prev_parked)) = self.undo_stack.pop() else {
             self.status_message = "Nothing to undo.".into();
             return;
         };
-        self.redo_stack.push(self.blueprint.clone());
-        self.blueprint = prev;
+        self.redo_stack
+            .push((self.blueprint.clone(), self.parked_subtrees.clone()));
+        self.blueprint = prev_bp;
+        self.parked_subtrees = prev_parked;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
         self.last_nudge_uid = None;
@@ -335,15 +346,17 @@ impl HangarState {
     }
 
     pub fn redo(&mut self) {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some((next_bp, next_parked)) = self.redo_stack.pop() else {
             self.status_message = "Nothing to redo.".into();
             return;
         };
-        self.undo_stack.push(self.blueprint.clone());
+        self.undo_stack
+            .push((self.blueprint.clone(), self.parked_subtrees.clone()));
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
-        self.blueprint = next;
+        self.blueprint = next_bp;
+        self.parked_subtrees = next_parked;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
         self.last_nudge_uid = None;

@@ -680,6 +680,9 @@ pub fn plan_interplanetary_transfer(
     if !vessel_pos.is_finite()
         || !vessel_vel.is_finite()
         || !mission_time_s.is_finite()
+        || origin_body.parent_id.is_none()
+        || origin_body.parent_id != target_planet.parent_id
+        || origin_body.parent_id.as_deref() != Some(star_body.id.as_str())
         || origin_body.id == target_planet.id
         || star_body.mu_m3_s2 <= 0.0
         || origin_body.mu_m3_s2 <= 0.0
@@ -1472,6 +1475,47 @@ mod tests {
             outgoing_asym_c.dot(-terran_vel_win_c.normalize()) > 0.999,
             "Inner ejection asymptote should align with -v_terran, dot={}",
             outgoing_asym_c.dot(-terran_vel_win_c.normalize())
+        );
+    }
+
+    #[test]
+    fn plan_interplanetary_rejects_non_siblings() {
+        let catalog = load_test_catalog();
+        let sol = catalog.body("sol").expect("sol");
+        let terran = catalog.body("terran").expect("terran");
+        let selene = catalog.body("selene").expect("selene");
+        let ares = catalog.body("ares").expect("ares");
+
+        let r_p = terran.radius_m + 150_000.0;
+        let v_p = (terran.mu_m3_s2 / r_p).sqrt();
+        let pos = DVec3::new(r_p, 0.0, 0.0);
+        let vel = DVec3::new(0.0, 0.0, -v_p);
+
+        // Terran -> Selene (planet to its own moon) is NOT interplanetary around Sol
+        assert!(
+            plan_interplanetary_transfer(pos, vel, 0.0, terran, selene, sol, 201).is_none(),
+            "Must reject moon target from parent planet"
+        );
+        // Selene -> Ares (moon to another planet) is NOT sibling around Sol
+        let r_s = selene.radius_m + 40_000.0;
+        let v_s = (selene.mu_m3_s2 / r_s).sqrt();
+        assert!(
+            plan_interplanetary_transfer(
+                DVec3::new(r_s, 0.0, 0.0),
+                DVec3::new(0.0, 0.0, -v_s),
+                0.0,
+                selene,
+                ares,
+                sol,
+                202,
+            )
+            .is_none(),
+            "Must reject planet target from a moon"
+        );
+        // Passing wrong central star (terran instead of sol for terran->ares) must also reject
+        assert!(
+            plan_interplanetary_transfer(pos, vel, 0.0, terran, ares, terran, 203).is_none(),
+            "Must reject mismatched star_body"
         );
     }
 }

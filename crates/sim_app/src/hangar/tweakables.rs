@@ -199,6 +199,11 @@ impl HangarState {
 
             if def.is_parachute() {
                 new_stages.insert(p.uid, 0);
+            } else if def.is_fairing() {
+                // Fairings jettison in an intermediate stage (never stage 0 recovery and not
+                // lumped with bottom booster ignition when deeper stages exist).
+                let s = (depth + base_propulsion_stage).max(1);
+                new_stages.insert(p.uid, s);
             } else if depth == 0
                 && (def.has_command()
                     || def
@@ -217,6 +222,28 @@ impl HangarState {
                 max_core_stage = max_core_stage.max(s);
                 new_stages.insert(p.uid, s);
             }
+        }
+
+        // If any fairing ended up sharing the bottom-most liftoff stage with booster engines,
+        // shift bottom booster/lower stages up by +1 so the fairing keeps its own intermediate stage.
+        let has_fairing_on_liftoff = self.blueprint.parts.iter().any(|p| {
+            catalog.part(&p.part_id).is_some_and(|d| d.is_fairing())
+                && new_stages.get(&p.uid).copied() == Some(max_core_stage)
+        });
+        let has_engine_on_liftoff = self.blueprint.parts.iter().any(|p| {
+            !radial_decouplers.contains(&p.uid)
+                && !under_radial_decoupler.contains(&p.uid)
+                && catalog.part(&p.part_id).is_some_and(|d| d.is_engine())
+                && new_stages.get(&p.uid).copied() == Some(max_core_stage)
+        });
+        if has_fairing_on_liftoff && has_engine_on_liftoff {
+            for p in &self.blueprint.parts {
+                let is_fairing = catalog.part(&p.part_id).is_some_and(|d| d.is_fairing());
+                if !is_fairing && new_stages.get(&p.uid).copied() == Some(max_core_stage) {
+                    new_stages.insert(p.uid, max_core_stage + 1);
+                }
+            }
+            max_core_stage += 1;
         }
 
         // Pass 2: place radial strap-on boosters cleanly in the staging sequence:

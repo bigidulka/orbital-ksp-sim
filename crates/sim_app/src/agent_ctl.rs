@@ -408,7 +408,9 @@ impl OrbitalSimApp {
                     symmetry_count: if mode == AttachMode::Radial { self.hangar.symmetry_count.max(1) } else { 1 },
                     is_stack_node: mode != AttachMode::Radial,
                 };
-                self.hangar.attach_at_snap(part_id, &snap, &self.catalog); self.vab_pick_cache = None;
+                self.hangar.attach_at_snap(part_id, &snap, &self.catalog);
+                self.hangar.reset_held_rotation();
+                self.vab_pick_cache = None;
                 let uid = self.hangar.blueprint.parts.last().map(|p| p.uid).unwrap_or(0);
                 Ok(format!("{{\"ok\":true,\"uid\":{},\"message\":{}}}", uid, j_str(&self.hangar.status_message)))
             }
@@ -459,8 +461,18 @@ impl OrbitalSimApp {
                 if self.hangar.blueprint.parts.len() == before { return Err(self.hangar.status_message.clone()); }
                 self.vab_pick_cache = None; Ok(ok_msg(&self.hangar.status_message))
             }
-            "vab_undo" => { if !self.hangar.can_undo() { return Err("Nothing to undo".into()); } self.hangar.undo(); self.vab_pick_cache = None; Ok(ok_msg(&self.hangar.status_message)) }
-            "vab_redo" => { if !self.hangar.can_redo() { return Err("Nothing to redo".into()); } self.hangar.redo(); self.vab_pick_cache = None; Ok(ok_msg(&self.hangar.status_message)) }
+            "vab_undo" => {
+                if !self.hangar.can_undo() { return Err("Nothing to undo".into()); }
+                if let Some(sub) = self.dragging_subtree.take() { self.hangar.cancel_subtree_grab(sub); }
+                self.hangar.reset_held_rotation();
+                self.hangar.undo(); self.vab_pick_cache = None; Ok(ok_msg(&self.hangar.status_message))
+            }
+            "vab_redo" => {
+                if !self.hangar.can_redo() { return Err("Nothing to redo".into()); }
+                if let Some(sub) = self.dragging_subtree.take() { self.hangar.cancel_subtree_grab(sub); }
+                self.hangar.reset_held_rotation();
+                self.hangar.redo(); self.vab_pick_cache = None; Ok(ok_msg(&self.hangar.status_message))
+            }
             "vab_save_subasm" => {
                 if args.is_empty() { return Err("Usage: vab_save_subasm <name>".into()); }
                 let name = args.join(" ");
@@ -473,7 +485,9 @@ impl OrbitalSimApp {
                 if let Some(prev) = self.dragging_subtree.take() { self.hangar.cancel_subtree_grab(prev); }
                 let sub = self.hangar.load_subassembly(slug, &self.data_dir)?;
                 let count = sub.parts.len();
-                self.dragging_part_id = None; self.dragging_subtree = Some(sub); self.vab_pick_cache = None;
+                self.dragging_part_id = None; self.dragging_subtree = Some(sub);
+                self.hangar.reset_held_rotation();
+                self.vab_pick_cache = None;
                 Ok(format!("{{\"ok\":true,\"parts\":{},\"message\":{}}}", count, j_str(&format!("Loaded subassembly '{slug}'"))))
             }
             "launch" => { self.launch_current_vessel(); if self.world.is_none() { return Err(self.hangar.status_message.clone()); } Ok(ok_msg(&self.toast_message)) }
@@ -521,9 +535,16 @@ impl OrbitalSimApp {
 
         let world = self.world.as_mut().ok_or_else(|| format!("Command '{cmd}' requires active flight world (call `launch` first)"))?;
         match cmd {
-            "stage" => { world.trigger_stage(); Ok(ok_msg("Staged")) }
-            "throttle" => { let t = parse_f64(args, 0, "throttle")?.clamp(0.0, 1.0); world.vessel.throttle = t; Ok(format!("{{\"ok\":true,\"throttle\":{}}}", j_f64(t))) }
+            "stage" => {
+                if world.effective_warp_mode() == WarpMode::OnRails || world.warp_target_met_s.is_some() { world.reset_warp(); }
+                world.trigger_stage(); Ok(ok_msg("Staged"))
+            }
+            "throttle" => {
+                if world.effective_warp_mode() == WarpMode::OnRails || world.warp_target_met_s.is_some() { world.reset_warp(); }
+                let t = parse_f64(args, 0, "throttle")?.clamp(0.0, 1.0); world.vessel.throttle = t; Ok(format!("{{\"ok\":true,\"throttle\":{}}}", j_f64(t)))
+            }
             "sas" => {
+                if world.effective_warp_mode() == WarpMode::OnRails || world.warp_target_met_s.is_some() { world.reset_warp(); }
                 let mode = match args.first().ok_or("Usage: sas <off|hold|prograde|retrograde|radial|normal|maneuver>")?.to_ascii_lowercase().as_str() {
                     "off" => SasMode::Off, "hold" => SasMode::Hold, "prograde" => SasMode::Prograde, "retrograde" => SasMode::Retrograde,
                     "radial" | "radialout" | "radial_out" => SasMode::RadialOut, "normal" => SasMode::Normal, "maneuver" => SasMode::Maneuver,
@@ -543,6 +564,7 @@ impl OrbitalSimApp {
             }
             "attitude" => {
                 if args.len() < 3 { return Err("Usage: attitude <pitch_x> <roll_y> <yaw_z>".into()); }
+                if world.effective_warp_mode() == WarpMode::OnRails || world.warp_target_met_s.is_some() { world.reset_warp(); }
                 world.manual_attitude_input = DVec3::new(parse_f64(args, 0, "pitch_x")?.clamp(-1.0, 1.0), parse_f64(args, 1, "roll_y")?.clamp(-1.0, 1.0), parse_f64(args, 2, "yaw_z")?.clamp(-1.0, 1.0));
                 Ok(ok_msg("Manual attitude input set"))
             }
@@ -563,12 +585,29 @@ impl OrbitalSimApp {
                 let secs = parse_f64(args, 0, "seconds")?;
                 if !(0.0..=10_000_000.0).contains(&secs) { return Err("step <seconds> must be in 0..=10_000_000".into()); }
                 let (start_met, target_met, dt, mut steps) = (world.mission_time_s, world.mission_time_s + secs, world.fixed_dt.clamp(1.0 / 240.0, 1.0 / 30.0), 0usize);
-                while world.mission_time_s + 1e-6 < target_met && steps < 1_000_000 {
-                    let rem = target_met - world.mission_time_s;
-                    if world.effective_warp_mode() == WarpMode::OnRails {
-                        world.step_on_rails(rem.min(world.effective_warp_factor().max(10.0) * 0.5).max(dt));
-                    } else { world.step_physics_tick(rem.min(dt)); }
-                    steps += 1;
+                let mut mnv_refresh_accum = 0.0_f64;
+                if world.warp_target_met_s.is_some() {
+                    while world.warp_target_met_s.is_some() && world.mission_time_s + 1e-6 < target_met && steps < 1_000_000 {
+                        let prev_met = world.mission_time_s;
+                        world.step_frame(0.05);
+                        steps += 1;
+                        if (world.mission_time_s - prev_met).abs() <= 1e-12 { break; }
+                    }
+                } else {
+                    while world.mission_time_s + 1e-6 < target_met && steps < 1_000_000 {
+                        let prev_met = world.mission_time_s;
+                        let rem = target_met - prev_met;
+                        if world.effective_warp_mode() == WarpMode::OnRails {
+                            world.step_on_rails(rem.min(world.effective_warp_factor().max(10.0) * 0.5).max(dt));
+                        } else {
+                            world.step_physics_tick(rem.min(dt));
+                        }
+                        if world.maneuver_auto_execute {
+                            mnv_refresh_accum += (world.mission_time_s - prev_met).max(0.0);
+                            if mnv_refresh_accum >= 1.0 { mnv_refresh_accum = 0.0; world.refresh_maneuver_prediction(); }
+                        }
+                        steps += 1;
+                    }
                 }
                 world.orbit_points = world.orbit.sample_trajectory(192);
                 world.refresh_maneuver_prediction();
@@ -642,14 +681,21 @@ impl OrbitalSimApp {
         world.vessel.landed = false; world.vessel.splashed = false; world.vessel.throttle = 0.0;
         world.autopilot.enabled = false; world.maneuver_auto_execute = false; world.suicide_burn_enabled = false;
         world.warp_index = 0; world.warp_target_met_s = None; world.debris.clear();
+        world.aero_state = sim_core::AeroState::default();
+        for part in &mut world.vessel.parts {
+            if let Some(&cap) = part.capacities_m3.get("ec") {
+                if cap > 0.0 { part.resources_m3.insert("ec".to_string(), cap); }
+            }
+        }
         world.clear_maneuver_node(); world.sas.set_mode(SasMode::Hold, n);
         world.last_atmo = sample_atmosphere(body.atmosphere.as_ref(), pos.length() - body.radius_m);
         world.orbit = KeplerianElements::from_state(pos, vel, body.mu_m3_s2, body.radius_m);
         world.orbit_points = world.orbit.sample_trajectory(192);
+        world.step_frame(0.001);
         world.refresh_maneuver_prediction();
         self.map_cam = OrbitCamera::map_default(body.radius_m); self.map_focus_body_id = None;
         self.map_bg_orbit_cache = MapBgOrbitCache::default(); self.interplanetary_plan = None; self.fx_solver.reset();
-        if self.scene == AppScene::Hangar { self.scene = AppScene::Flight; }
+        self.scene = AppScene::Flight;
         self.refresh_flight_dv_cache();
         Ok(())
     }

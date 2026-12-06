@@ -276,7 +276,7 @@ impl SimWorld {
         sas.set_mode(SasMode::Hold, up_fixed);
         let universe = UniverseState::new_with_active(body_id.clone(), vessel.clone());
 
-        Ok(Self {
+        let mut world = Self {
             catalog,
             body_id,
             vessel,
@@ -333,7 +333,28 @@ impl SimWorld {
             cached_dv_mission_time_s: Cell::new(-1.0),
             cached_dv_part_count: Cell::new(usize::MAX),
             cached_dv_next_stage: Cell::new(None),
-        })
+        };
+        world.refresh_power_state();
+        Ok(world)
+    }
+
+    /// Recompute `power_state` immediately (zero-dt electrical snapshot) from the vessel's current
+    /// EC capacity, stored EC, solar deployment, and eclipse geometry.
+    pub fn refresh_power_state(&mut self) {
+        let sun_world = self.sun_direction_world();
+        let r_body = self.body().radius_m;
+        let sas_active =
+            self.sas.mode != SasMode::Off || self.autopilot.enabled || self.maneuver_auto_execute;
+        self.power_state = crate::electrical::step_electrical_system(
+            &mut self.vessel,
+            &self.catalog,
+            sun_world,
+            r_body,
+            sas_active,
+            0.0,
+            self.solar_deployed,
+            0.0,
+        );
     }
 
     /// Record a structured flight event (bounded to the most recent 32 events) and advance `event_seq`.
@@ -457,6 +478,7 @@ impl SimWorld {
         );
         self.orbit_points = self.orbit.sample_trajectory(192);
         self.clear_maneuver_node();
+        self.refresh_power_state();
         self.refresh_rendezvous();
         self.record_event(
             FlightEventKind::Stage,

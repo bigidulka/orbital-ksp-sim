@@ -21,6 +21,9 @@ thread_local! {
     /// `viewport.rs` (3D Map scene) and `flight_drawers.rs` (2D Map badges) — OPT-4!
     static MAP_HELIO_CACHE: RefCell<(f64, HashMap<String, DVec3>)> =
         RefCell::new((f64::NAN, HashMap::new()));
+    /// Pointer screen coordinate where a non-root VAB part was grabbed; re-snap is suppressed
+    /// until the cursor moves >= 12 px away so grabbed parts lift off cleanly with zero glue!
+    static VAB_GRAB_ORIGIN_PX: RefCell<Option<egui::Pos2>> = const { RefCell::new(None) };
 }
 
 /// Borrow cached heliocentric body positions for the current frame's `mission_time_s`,
@@ -375,43 +378,29 @@ impl OrbitalSimApp {
             self.hangar_cam.drag_orbit(delta.x, delta.y);
         }
 
-        // LMB drag on the Root Pod smoothly lifts/lowers the entire rocket (free space underneath!)
-        // LMB drag on empty VAB air still orbits the camera conveniently!
-        let root_uid = self
-            .hangar
-            .blueprint
-            .parts
-            .iter()
-            .find(|p| p.parent_uid.is_none())
-            .map(|p| p.uid);
-
-        if resp.drag_started_by(egui::PointerButton::Primary) && !holding_anything {
-            if self.hovered_uid.is_some() && self.hovered_uid == root_uid {
-                self.dragging_root_lift = true;
-                self.paw_anchor = None;
-            }
-        }
-        if resp.dragged_by(egui::PointerButton::Primary) && !holding_anything {
-            if self.dragging_root_lift {
-                let dy = -resp.drag_delta().y;
-                let lift_scale = (self.hangar_cam.distance * 0.0026).max(0.01);
-                self.hangar
-                    .move_root_vertical((dy * lift_scale) as f64, &self.catalog);
-                self.vab_pick_cache = None;
-            } else if self.hovered_uid.is_none() && self.hovered_parked_id.is_none() {
-                let delta = resp.drag_delta();
-                self.hangar_cam.drag_orbit(delta.x, delta.y);
-            }
-        }
-        if resp.drag_stopped_by(egui::PointerButton::Primary) {
-            self.dragging_root_lift = false;
-        }
-
-        // Cached ray-picking + live 3D cursor plane projection for free-floating ghosts
+        // 1. Cached ray-picking + live 3D cursor plane projection BEFORE drag_started_by
+        // so root-lift has 0-frame lag!
         let pointer_in_vp = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+        let suppress_resnap = if self.dragging_subtree.is_some() {
+            VAB_GRAB_ORIGIN_PX.with(|cell| {
+                if let Some(origin) = *cell.borrow() {
+                    if let Some(pos) = pointer_in_vp {
+                        if pos.distance(origin) < 12.0 {
+                            return true;
+                        }
+                    }
+                    *cell.borrow_mut() = None;
+                }
+                false
+            })
+        } else {
+            VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = None);
+            false
+        };
+
         if let Some(pos) = pointer_in_vp {
             let held_tag = if self.dragging_subtree.is_some() {
-                2
+                if suppress_resnap { 3 } else { 2 }
             } else if self.dragging_part_id.is_some() {
                 1
             } else {
@@ -445,14 +434,18 @@ impl OrbitalSimApp {
                 if let Some(ref sub) = self.dragging_subtree {
                     self.hovered_uid = None;
                     self.hovered_parked_id = None;
-                    self.current_snap = self.hangar.compute_snap_target_from_ray(
-                        &self.catalog,
-                        &sub.root_part_id,
-                        self.hangar.symmetry_count,
-                        self.angle_snap,
-                        ray_o,
-                        ray_d,
-                    );
+                    self.current_snap = if suppress_resnap {
+                        None
+                    } else {
+                        self.hangar.compute_snap_target_from_ray(
+                            &self.catalog,
+                            &sub.root_part_id,
+                            self.hangar.symmetry_count,
+                            self.angle_snap,
+                            ray_o,
+                            ray_d,
+                        )
+                    };
                 } else if let Some(ref pid) = self.dragging_part_id {
                     self.hovered_uid = None;
                     self.hovered_parked_id = None;
@@ -484,22 +477,58 @@ impl OrbitalSimApp {
             self.vab_pick_cache = None;
         }
 
+        // LMB drag on the Root Pod smoothly lifts/lowers the entire rocket (free space underneath!)
+        // LMB drag on empty VAB air still orbits the camera conveniently!
+        let root_uid = self
+            .hangar
+            .blueprint
+            .parts
+            .iter()
+            .find(|p| p.parent_uid.is_none())
+            .map(|p| p.uid);
+
+        if resp.drag_started_by(egui::PointerButton::Primary) && !holding_anything {
+            if self.hovered_uid.is_some() && self.hovered_uid == root_uid {
+                self.dragging_root_lift = true;
+                self.paw_anchor = None;
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) && !holding_anything {
+            if self.dragging_root_lift {
+                let dy = -resp.drag_delta().y;
+                let lift_scale = (self.hangar_cam.distance * 0.0026).max(0.01);
+                self.hangar
+                    .move_root_vertical((dy * lift_scale) as f64, &self.catalog);
+                self.vab_pick_cache = None;
+            } else if self.hovered_uid.is_none() && self.hovered_parked_id.is_none() {
+                let delta = resp.drag_delta();
+                self.hangar_cam.drag_orbit(delta.x, delta.y);
+            }
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            self.dragging_root_lift = false;
+        }
+
         // Left-click: KSP 1 direct sandbox manipulation!
         if resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(sub) = self.dragging_subtree.take() {
+                VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = None);
                 if let Some(snap) = self.current_snap.clone() {
                     if self.hangar.place_subtree_at_snap(&sub, &snap, &self.catalog) {
+                        self.hangar.reset_held_rotation();
                         self.current_snap = None;
                         self.vab_pick_cache = None;
                         self.audio.trigger(SoundEvent::AttachPart);
                     } else {
                         self.hangar.park_subtree(sub, self.cursor_plane_pos);
+                        self.hangar.reset_held_rotation();
                         self.vab_pick_cache = None;
                         self.audio.trigger(SoundEvent::UiClick);
                     }
                 } else {
                     // Click in open air -> PARK semi-transparent ghost right where you dropped it!
                     self.hangar.park_subtree(sub, self.cursor_plane_pos);
+                    self.hangar.reset_held_rotation();
                     self.current_snap = None;
                     self.vab_pick_cache = None;
                     self.audio.trigger(SoundEvent::UiClick);
@@ -511,6 +540,7 @@ impl OrbitalSimApp {
                     self.audio.trigger(SoundEvent::AttachPart);
                     if !shift_held {
                         self.dragging_part_id = None;
+                        self.hangar.reset_held_rotation();
                         self.current_snap = None;
                     }
                 } else {
@@ -523,6 +553,7 @@ impl OrbitalSimApp {
                     );
                     if !shift_held {
                         self.dragging_part_id = None;
+                        self.hangar.reset_held_rotation();
                     }
                     self.current_snap = None;
                     self.vab_pick_cache = None;
@@ -544,6 +575,8 @@ impl OrbitalSimApp {
                     // Direct LMB pick-up on any non-root part detaches it + its subtree smoothly!
                     if let Some(sub) = self.hangar.grab_subtree(hit_uid, &self.catalog) {
                         self.dragging_subtree = Some(sub);
+                        self.current_snap = None;
+                        VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = pointer_in_vp);
                         self.vab_pick_cache = None;
                         self.audio.trigger(SoundEvent::DetachPart);
                     }
@@ -557,18 +590,26 @@ impl OrbitalSimApp {
             }
         }
 
-        // Right-click: cancel held part/subtree OR open floating Part Action Window (PAW)
+        // Right-click: cancel held part/subtree, delete hovered parked ghost, OR open floating PAW
         if resp.clicked_by(egui::PointerButton::Secondary) {
             if let Some(sub) = self.dragging_subtree.take() {
+                VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = None);
                 self.hangar.cancel_subtree_grab(sub);
+                self.hangar.reset_held_rotation();
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::UiClick);
             } else if self.dragging_part_id.is_some() {
                 self.dragging_part_id = None;
+                self.hangar.reset_held_rotation();
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::UiClick);
+            } else if let Some(parked_id) = self.hovered_parked_id.take() {
+                self.hangar.delete_parked_subtree(parked_id);
+                self.paw_anchor = None;
+                self.vab_pick_cache = None;
+                self.audio.trigger(SoundEvent::DetachPart);
             } else if let Some(hit_uid) = self.hovered_uid {
                 self.hangar.selected_uid = Some(hit_uid);
                 if let Some(pos) = resp.interact_pointer_pos() {

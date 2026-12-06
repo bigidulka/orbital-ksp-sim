@@ -123,11 +123,16 @@ impl OrbitalSimApp {
             if let Some(sub) = self.dragging_subtree.take() {
                 self.hangar.cancel_subtree_grab(sub);
             }
+            self.hangar.reset_held_rotation();
             self.hangar.undo();
             self.paw_anchor = None;
             self.vab_pick_cache = None;
             self.audio.trigger(SoundEvent::UiClick);
         } else if redo_pressed && self.hangar.can_redo() {
+            if let Some(sub) = self.dragging_subtree.take() {
+                self.hangar.cancel_subtree_grab(sub);
+            }
+            self.hangar.reset_held_rotation();
             self.hangar.redo();
             self.paw_anchor = None;
             self.vab_pick_cache = None;
@@ -135,6 +140,7 @@ impl OrbitalSimApp {
         } else if del_pressed {
             if let Some(sub) = self.dragging_subtree.take() {
                 self.hangar.discard_subtree(sub);
+                self.hangar.reset_held_rotation();
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::DetachPart);
@@ -144,6 +150,7 @@ impl OrbitalSimApp {
                 self.audio.trigger(SoundEvent::DetachPart);
             } else if self.dragging_part_id.is_some() {
                 self.dragging_part_id = None;
+                self.hangar.reset_held_rotation();
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::DetachPart);
@@ -165,42 +172,45 @@ impl OrbitalSimApp {
             .fill(PANEL_BG)
             .stroke(Stroke::new(1.0_f32, BEZEL_DARK))
             .inner_margin(egui::Margin::same(5));
+        let holding_subtree = self.dragging_subtree.is_some();
+        let holding_any = holding_subtree || self.dragging_part_id.is_some();
+        let mut trash_drop_clicked = false;
 
         egui::SidePanel::left("ksp_vab_palette")
             .exact_width(238.0)
             .resizable(false)
             .frame(panel_frame)
             .show(ctx, |ui| {
+                if holding_subtree {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(120, 32, 24, 170))
+                        .stroke(Stroke::new(1.0_f32, KSP_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new("🗑 Drop here to trash").strong().size(10.5).color(TEXT_BRIGHT));
+                        });
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.hangar.search_query)
-                            .desired_width(198.0)
-                            .hint_text("Search parts..."),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut self.hangar.search_query).desired_width(198.0).hint_text("Search parts..."));
                     if !self.hangar.search_query.is_empty() && ui.small_button("×").clicked() {
                         self.hangar.search_query.clear();
                     }
                 });
                 ui.add_space(4.0);
 
-                let filtered_ids: Vec<String> = self
-                    .hangar
-                    .filtered_catalog_parts(&self.catalog)
-                    .into_iter()
-                    .map(|p| p.id.clone())
-                    .collect();
-
+                let filtered_ids: Vec<String> = self.hangar.filtered_catalog_parts(&self.catalog).into_iter().map(|p| p.id.clone()).collect();
                 let mut picked_part: Option<String> = None;
 
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-
                     ui.vertical(|ui| {
                         ui.set_width(34.0);
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
                         for cat in PartCategory::ALL {
-                            let active = self.hangar.search_query.trim().is_empty()
-                                && self.hangar.selected_category == cat;
+                            let active = self.hangar.search_query.trim().is_empty() && self.hangar.selected_category == cat;
                             if draw_category_icon_button(ui, cat, active).clicked() {
                                 self.hangar.selected_category = cat;
                                 self.hangar.search_query.clear();
@@ -211,65 +221,67 @@ impl OrbitalSimApp {
 
                     ui.vertical(|ui| {
                         ui.set_width(188.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("ksp_vab_tile_grid")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if filtered_ids.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("No matching parts")
-                                            .small()
-                                            .color(TEXT_MUTED),
-                                    );
-                                    return;
-                                }
-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                for row in filtered_ids.chunks(3) {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                        for pid in row {
-                                            if let Some(def) = self.catalog.part(pid) {
-                                                let unlocked = self.career.mode != CareerMode::Career
-                                                    || self.career.is_part_unlocked(pid);
-                                                let is_holding = self
-                                                    .dragging_part_id
-                                                    .as_deref()
-                                                    == Some(pid.as_str());
-                                                if unlocked {
-                                                    if draw_part_thumbnail(ui, def, 58.0, is_holding)
-                                                        .clicked()
-                                                    {
-                                                        picked_part = Some(pid.clone());
-                                                    }
-                                                } else {
-                                                    ui.add_enabled_ui(false, |ui| {
-                                                        draw_part_thumbnail(ui, def, 58.0, false)
-                                                            .on_disabled_hover_text(
-                                                                "Unlock in Tech Tree (SCI)",
-                                                            );
-                                                    });
+                        egui::ScrollArea::vertical().id_salt("ksp_vab_tile_grid").auto_shrink([false, false]).show(ui, |ui| {
+                            if filtered_ids.is_empty() {
+                                ui.label(egui::RichText::new("No matching parts").small().color(TEXT_MUTED));
+                                return;
+                            }
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for row in filtered_ids.chunks(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                    for pid in row {
+                                        if let Some(def) = self.catalog.part(pid) {
+                                            let unlocked = self.career.mode != CareerMode::Career || self.career.is_part_unlocked(pid);
+                                            let is_holding = self.dragging_part_id.as_deref() == Some(pid.as_str());
+                                            if unlocked {
+                                                if draw_part_thumbnail(ui, def, 58.0, is_holding).clicked() {
+                                                    picked_part = Some(pid.clone());
                                                 }
+                                            } else {
+                                                ui.add_enabled_ui(false, |ui| {
+                                                    draw_part_thumbnail(ui, def, 58.0, false).on_disabled_hover_text("Unlock in Tech Tree (SCI)");
+                                                });
                                             }
                                         }
-                                    });
-                                }
-                            });
+                                    }
+                                });
+                            }
+                        });
                     });
                 });
 
                 if let Some(pid) = picked_part {
+                    if let Some(sub) = self.dragging_subtree.take() {
+                        self.hangar.cancel_subtree_grab(sub);
+                    }
+                    self.hangar.reset_held_rotation();
                     if self.dragging_part_id.as_deref() == Some(pid.as_str()) {
                         self.dragging_part_id = None;
-                        self.current_snap = None;
                     } else {
                         self.dragging_part_id = Some(pid);
-                        self.current_snap = None;
                         self.paw_anchor = None;
                     }
+                    self.current_snap = None;
                     self.vab_pick_cache = None;
                     self.audio.trigger(SoundEvent::UiClick);
+                } else if holding_any {
+                    trash_drop_clicked = ui.input(|i| {
+                        i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| ui.max_rect().contains(p))
+                    });
                 }
             });
+        if trash_drop_clicked {
+            if let Some(sub) = self.dragging_subtree.take() {
+                self.hangar.discard_subtree(sub);
+            } else {
+                self.dragging_part_id = None;
+            }
+            self.hangar.reset_held_rotation();
+            self.current_snap = None;
+            self.vab_pick_cache = None;
+            self.audio.trigger(SoundEvent::DetachPart);
+        }
     }
 
     /// VAB overlays: right staging column, bottom dock, floating Engineer's Report, placement hint & PAW.
@@ -410,7 +422,7 @@ impl OrbitalSimApp {
 
         // 5. Right-Click Floating Part Action Window (PAW)
         if let Some(anchor) = self.paw_anchor {
-            match draw_part_action_window(ctx, anchor, &mut self.hangar, &self.catalog) {
+            match draw_part_action_window(ctx, anchor, &mut self.hangar, &self.catalog, &self.career) {
                 PawAction::None => {}
                 PawAction::Changed | PawAction::Duplicated => {
                     self.vab_pick_cache = None;
@@ -642,13 +654,8 @@ impl OrbitalSimApp {
         if let Some((prefix, is_subtree)) = held_label {
             let snap_status = match &self.current_snap {
                 Some(s) if s.is_stack_node => "SNAP: Stack Node",
-                Some(s) => {
-                    if s.symmetry_count > 1 {
-                        "SNAP: Radial Surface"
-                    } else {
-                        "SNAP: Surface"
-                    }
-                }
+                Some(s) if s.symmetry_count > 1 => "SNAP: Radial Surface",
+                Some(_) => "SNAP: Surface",
                 None => "Click air to park ghost · Aim at green node to snap",
             };
             let [rx, ry, rz] = self.hangar.held_rotation_deg;
@@ -662,29 +669,35 @@ impl OrbitalSimApp {
                 self.hangar.symmetry_count,
             );
             let center_x = viewport_rect.center().x;
+            let accent = if self.current_snap.is_some() { KSP_GREEN } else { KSP_AMBER };
             egui::Area::new(egui::Id::new("ksp_vab_placing_hint"))
-                .fixed_pos(Pos2::new(
-                    (center_x - 300.0).max(viewport_rect.left() + 8.0),
-                    44.0,
-                ))
+                .fixed_pos(Pos2::new((center_x - 300.0).max(viewport_rect.left() + 8.0), 44.0))
                 .interactable(false)
                 .show(ctx, |ui| {
-                    let accent = if self.current_snap.is_some() {
-                        KSP_GREEN
-                    } else {
-                        KSP_AMBER
-                    };
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 224))
                         .stroke(Stroke::new(1.2_f32, accent))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 4))
                         .show(ui, |ui| {
+                            ui.label(egui::RichText::new(hint_text).monospace().size(11.0).color(TEXT_BRIGHT));
+                        });
+                });
+        } else if let Some(pid) = self.hovered_parked_id {
+            let center_x = viewport_rect.center().x;
+            egui::Area::new(egui::Id::new("ksp_vab_parked_hint"))
+                .fixed_pos(Pos2::new((center_x - 190.0).max(viewport_rect.left() + 8.0), 44.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 224))
+                        .stroke(Stroke::new(1.2_f32, KSP_CYAN))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(hint_text)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(TEXT_BRIGHT),
+                                egui::RichText::new(format!("Parked Ghost #{pid} · [LMB] Pick up · [RMB / Del] Delete"))
+                                    .monospace().size(11.0).color(TEXT_BRIGHT),
                             );
                         });
                 });

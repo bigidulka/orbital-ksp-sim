@@ -270,12 +270,6 @@ impl SimWorld {
                 self.record_event(FlightEventKind::ManeuverComplete, "Maneuver burn complete!");
                 DVec3::ZERO
             } else {
-                let burn_dir = maneuver_dir_world.unwrap_or_else(|| {
-                    let (p_hat, n_hat, r_hat) =
-                        ManeuverNode::compute_burn_frame(self.vessel.pos, self.vessel.vel);
-                    (p_hat * prograde_dv_m_s + n_hat * normal_dv_m_s + r_hat * radial_dv_m_s)
-                        .normalize_or(DVec3::Y)
-                });
                 let max_accel = est_accel.max(0.5);
                 let vessel_mass_kg = self.vessel.mass_props.total_mass_kg;
                 let max_thrust_n = max_accel * vessel_mass_kg;
@@ -292,6 +286,19 @@ impl SimWorld {
                     0.0
                 };
                 let t_to_start = (burn_time_s - 0.5 * est_burn_s) - self.mission_time_s;
+                let burn_dir = if t_to_start <= 2.0 {
+                    let (p_hat, n_hat, r_hat) =
+                        ManeuverNode::compute_burn_frame(self.vessel.pos, self.vessel.vel);
+                    (p_hat * prograde_dv_m_s + n_hat * normal_dv_m_s + r_hat * radial_dv_m_s)
+                        .normalize_or(DVec3::Y)
+                } else {
+                    maneuver_dir_world.unwrap_or_else(|| {
+                        let (p_hat, n_hat, r_hat) =
+                            ManeuverNode::compute_burn_frame(self.vessel.pos, self.vessel.vel);
+                        (p_hat * prograde_dv_m_s + n_hat * normal_dv_m_s + r_hat * radial_dv_m_s)
+                            .normalize_or(DVec3::Y)
+                    })
+                };
                 let nose_w = (self.vessel.rot * DVec3::Y).normalize();
                 let align_cos = nose_w.dot(burn_dir).clamp(-1.0, 1.0);
 
@@ -386,6 +393,7 @@ impl SimWorld {
 
         // Track remaining Δv on active maneuver node during burn!
         let net_prop_force = thrust_world + rcs_force_world;
+        let mut completed_auto_maneuver = false;
         if net_prop_force.length_squared() > 1.0 {
             if let Some(node) = &mut self.maneuver_node {
                 if node.body_id == self.body_id {
@@ -403,14 +411,26 @@ impl SimWorld {
                             node.dv_prograde_m_s = 0.0;
                             node.dv_normal_m_s = 0.0;
                             node.dv_radial_m_s = 0.0;
+                            if self.maneuver_auto_execute {
+                                completed_auto_maneuver = true;
+                            }
                         } else {
                             node.dv_prograde_m_s = rem_vec.dot(p_hat);
                             node.dv_normal_m_s = rem_vec.dot(n_hat);
                             node.dv_radial_m_s = rem_vec.dot(r_hat);
+                            if self.maneuver_auto_execute && rem_vec.length() <= 0.6 {
+                                completed_auto_maneuver = true;
+                            }
                         }
                     }
                 }
             }
+        }
+        if completed_auto_maneuver {
+            self.vessel.throttle = 0.0;
+            self.maneuver_auto_execute = false;
+            self.clear_maneuver_node();
+            self.record_event(FlightEventKind::ManeuverComplete, "Maneuver burn complete!");
         }
 
         // 2b. Smooth parachute canopy inflation (drogue -> full canopy over ~2.5 s)

@@ -359,6 +359,10 @@ impl GravityTurnAutopilot {
             }
         }
 
+        let safe_min_alt = (atmo_max_alt_m + 5_000.0).max(15_000.0);
+        let target_eff = self.target_orbit_alt_m.max(safe_min_alt + 2_000.0);
+        let pe_target = (target_eff - 12_000.0).max(safe_min_alt);
+
         // Phase transitions
         match self.phase {
             AscentPhase::Standby => {
@@ -370,13 +374,13 @@ impl GravityTurnAutopilot {
                 }
             }
             AscentPhase::GravityTurn => {
-                if orbit.valid && orbit.apoapsis_alt_m >= self.target_orbit_alt_m {
+                if orbit.valid && orbit.apoapsis_alt_m >= target_eff {
                     self.phase = AscentPhase::CoastToApoapsis;
                 }
             }
             AscentPhase::CoastToApoapsis => {
                 // If atmospheric drag pulled apoapsis down while still inside atmosphere, give a gentle boost
-                if altitude_m < atmo_max_alt_m && orbit.apoapsis_alt_m < self.target_orbit_alt_m - 2_000.0 {
+                if altitude_m < atmo_max_alt_m && orbit.apoapsis_alt_m < target_eff - 2_000.0 {
                     self.phase = AscentPhase::GravityTurn;
                 } else if altitude_m > atmo_max_alt_m * 0.92 {
                     // Estimate circularization burn time
@@ -397,12 +401,10 @@ impl GravityTurnAutopilot {
                 }
             }
             AscentPhase::Circularize => {
-                let pe_ok = orbit.valid
-                    && orbit.periapsis_alt_m >= (self.target_orbit_alt_m - 12_000.0).max(115_000.0);
-                let ap_ok = orbit.valid && orbit.apoapsis_alt_m >= 115_000.0;
-                let ecc_ok = orbit.valid && orbit.eccentricity < 0.015;
-                if (pe_ok && ap_ok && ecc_ok)
-                    || (orbit.valid && orbit.periapsis_alt_m > 122_000.0 && orbit.eccentricity < 0.02)
+                if orbit.valid
+                    && !orbit.is_hyperbolic
+                    && orbit.periapsis_alt_m >= pe_target
+                    && (orbit.eccentricity < 0.02 || orbit.apoapsis_alt_m >= target_eff + 8_000.0)
                 {
                     self.phase = AscentPhase::OrbitAchieved;
                 }
@@ -428,7 +430,7 @@ impl GravityTurnAutopilot {
                 }
 
                 // Softly throttle down right as Apoapsis nears target to prevent overshoot
-                let ap_err = self.target_orbit_alt_m - orbit.apoapsis_alt_m;
+                let ap_err = target_eff - orbit.apoapsis_alt_m;
                 let thr = if ap_err < 12_000.0 {
                     (ap_err / 12_000.0).clamp(0.18, 1.0)
                 } else {
@@ -466,13 +468,18 @@ impl GravityTurnAutopilot {
                 let v_horiz = horiz_vel.length();
                 let dv_left = (v_circ - v_horiz).max(0.0);
 
-                // If we passed apoapsis or are close, burn proportional to remaining dV
-                let thr = if dv_left < 80.0 {
-                    (dv_left / 80.0).clamp(0.08, 1.0)
+                if orbit.valid && !orbit.is_hyperbolic && orbit.periapsis_alt_m >= safe_min_alt && dv_left < 2.0 {
+                    self.phase = AscentPhase::OrbitAchieved;
+                    (dir, 0.0)
                 } else {
-                    1.0
-                };
-                (dir, thr)
+                    // If we passed apoapsis or are close, burn proportional to remaining dV
+                    let thr = if dv_left < 80.0 {
+                        (dv_left / 80.0).clamp(0.08, 1.0)
+                    } else {
+                        1.0
+                    };
+                    (dir, thr)
+                }
             }
             AscentPhase::OrbitAchieved => {
                 let dir = if vel_orbit_world.length() > 10.0 {
@@ -487,5 +494,76 @@ impl GravityTurnAutopilot {
         cmd.torque_cmd_body = sas_pid.track_direction(rot_body_to_world, ang_vel_body, target_dir);
         cmd.desired_throttle = Some(throttle);
         cmd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::SimWorld;
+    use sim_data::GameCatalog;
+    use std::path::PathBuf;
+
+    fn test_data_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data")
+    }
+
+    #[test]
+    fn target_85km_circularizes_cleanly_without_hyperbolic_runaway() {
+        let catalog = GameCatalog::load_from_dir(test_data_dir()).expect("load catalog");
+        let starter = catalog
+            .vessels
+            .get("orbital_starter")
+            .expect("orbital_starter");
+        let mut world =
+            SimWorld::new_on_launchpad(catalog.clone(), starter).expect("new_on_launchpad");
+        world.autopilot.enabled = true;
+        world.autopilot.target_orbit_alt_m = 85_000.0;
+
+        let dt = 1.0 / 60.0;
+        let max_ticks = (900.0 / dt) as usize;
+        let mut achieved = false;
+        for _ in 0..max_ticks {
+            world.step_physics_tick(dt);
+            if world.autopilot.phase == AscentPhase::OrbitAchieved {
+                achieved = true;
+                break;
+            }
+        }
+
+        assert!(
+            achieved,
+            "85 km autopilot must exit Circularize into OrbitAchieved (phase={:?}, Ap={:.1}km, Pe={:.1}km, ecc={:.4})",
+            world.autopilot.phase,
+            world.orbit.apoapsis_alt_m / 1000.0,
+            world.orbit.periapsis_alt_m / 1000.0,
+            world.orbit.eccentricity
+        );
+        assert!(world.orbit.valid && !world.orbit.is_hyperbolic);
+        assert!(
+            world.orbit.periapsis_alt_m >= 75_000.0,
+            "85 km target orbit periapsis {:.1} km must clear atmosphere safely (>= 75 km)",
+            world.orbit.periapsis_alt_m / 1000.0
+        );
+        assert!(
+            world.orbit.apoapsis_alt_m < 140_000.0,
+            "85 km target orbit apoapsis {:.1} km should not run away",
+            world.orbit.apoapsis_alt_m / 1000.0
+        );
+        assert!(
+            world.orbit.eccentricity < 0.05,
+            "85 km orbit eccentricity {:.4} must stay low",
+            world.orbit.eccentricity
+        );
+        assert!(
+            world.vessel.throttle <= 1e-6,
+            "Throttle must cut to 0 on OrbitAchieved, got {}",
+            world.vessel.throttle
+        );
     }
 }

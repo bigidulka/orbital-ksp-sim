@@ -1508,6 +1508,7 @@ pub fn draw_part_action_window(
     anchor_pos: Pos2,
     hangar: &mut HangarState,
     catalog: &GameCatalog,
+    career: &sim_core::CareerState,
 ) -> PawAction {
     let Some(sel_uid) = hangar.selected_uid else {
         return PawAction::Closed;
@@ -1637,11 +1638,11 @@ pub fn draw_part_action_window(
                         }
                     });
 
-                    // 4. Swap Same-Category Part Dropdown
+                    // 4. Swap Same-Category Part Dropdown (filtered by Career tech unlocks!)
                     let same_cat: Vec<&PartDef> = catalog
                         .parts
                         .values()
-                        .filter(|p| p.category == category)
+                        .filter(|p| p.category == category && career.is_part_unlocked(&p.id))
                         .collect();
                     if same_cat.len() > 1 {
                         ui.horizontal(|ui| {

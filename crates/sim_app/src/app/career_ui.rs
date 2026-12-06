@@ -385,10 +385,34 @@ impl OrbitalSimApp {
                             ui.label(egui::RichText::new("No saved subassemblies yet.").small().color(TEXT_MUTED));
                         } else {
                             for (slug, name, count) in &saved_list {
-                                let btn = egui::Button::new(egui::RichText::new(format!("{name} ({count} parts)")).small().color(TEXT_BRIGHT))
-                                    .fill(TILE_BG).stroke(Stroke::new(1.0_f32, BEZEL_LIGHT)).min_size(Vec2::new(ui.available_width(), 24.0));
-                                if ui.add(btn).on_hover_text("Click to pick up subassembly onto cursor").clicked() {
-                                    load_slug = Some(slug.clone());
+                                let unlocked = self.career.mode != CareerMode::Career
+                                    || self
+                                        .hangar
+                                        .load_subassembly(slug, &self.data_dir)
+                                        .is_ok_and(|sub| {
+                                            sub.parts
+                                                .iter()
+                                                .all(|p| self.career.is_part_unlocked(&p.part_id))
+                                        });
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(format!("{name} ({count} parts)"))
+                                        .small()
+                                        .color(if unlocked { TEXT_BRIGHT } else { TEXT_MUTED }),
+                                )
+                                .fill(TILE_BG)
+                                .stroke(Stroke::new(1.0_f32, BEZEL_LIGHT))
+                                .min_size(Vec2::new(ui.available_width(), 24.0));
+                                if unlocked {
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text("Click to pick up subassembly onto cursor")
+                                        .clicked()
+                                    {
+                                        load_slug = Some(slug.clone());
+                                    }
+                                } else {
+                                    ui.add_enabled(false, btn)
+                                        .on_disabled_hover_text("Requires Tech Tree unlock (SCI)");
                                 }
                             }
                         }

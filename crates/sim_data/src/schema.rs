@@ -78,6 +78,243 @@ pub struct KeplerianInit {
     pub mean_anomaly_epoch_deg: f64,
 }
 
+/// Declarative biome color & slope/latitude palette for procedural planetary terrain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BiomePalette {
+    pub lowland_color: [f32; 3],
+    pub highland_color: [f32; 3],
+    pub rock_color: [f32; 3],
+    pub polar_color: [f32; 3],
+    pub polar_cap_lat: f64,
+    pub rock_slope_start: f64,
+}
+
+impl Default for BiomePalette {
+    fn default() -> Self {
+        Self {
+            lowland_color: [0.28, 0.46, 0.26],
+            highland_color: [0.48, 0.44, 0.38],
+            rock_color: [0.36, 0.35, 0.34],
+            polar_color: [0.92, 0.94, 0.96],
+            polar_cap_lat: 72.0,
+            rock_slope_start: 0.45,
+        }
+    }
+}
+
+/// Declarative surface scatter (boulders, ice crystals, coastal rocks) specification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScatterDef {
+    pub id: String,
+    pub style: String,
+    pub min_lod_level: u8,
+    pub density_per_km2: f32,
+    pub scale_min_m: f32,
+    pub scale_max_m: f32,
+    pub min_alt_m: f64,
+    pub max_alt_m: f64,
+    pub max_slope_deg: f32,
+    pub min_pad_dist_m: f64,
+    pub color_tint: [f32; 3],
+}
+
+impl Default for ScatterDef {
+    fn default() -> Self {
+        Self {
+            id: "boulder".to_string(),
+            style: "rock".to_string(),
+            min_lod_level: 5,
+            density_per_km2: 8.0,
+            scale_min_m: 0.8,
+            scale_max_m: 3.5,
+            min_alt_m: 1.0,
+            max_alt_m: 20_000.0,
+            max_slope_deg: 35.0,
+            min_pad_dist_m: 250.0,
+            color_tint: [0.5, 0.5, 0.5],
+        }
+    }
+}
+
+fn default_freq_2() -> f64 {
+    2.0
+}
+fn default_octaves_4() -> u8 {
+    4
+}
+fn default_lacunarity() -> f64 {
+    2.0
+}
+fn default_gain() -> f64 {
+    0.5
+}
+fn default_min_alt() -> f64 {
+    -1.0e9
+}
+fn default_max_alt() -> f64 {
+    1.0e9
+}
+fn default_crater_radius_min() -> f64 {
+    0.15
+}
+fn default_crater_radius_max() -> f64 {
+    0.42
+}
+fn default_crater_rim_width() -> f64 {
+    0.35
+}
+fn default_crater_floor() -> f64 {
+    -0.55
+}
+fn default_crater_smooth() -> f64 {
+    0.18
+}
+fn default_polar_lat() -> f64 {
+    75.0
+}
+fn default_flat_radius() -> f64 {
+    1800.0
+}
+fn default_blend_radius() -> f64 {
+    2400.0
+}
+fn default_coast_east() -> f64 {
+    4200.0
+}
+
+/// One declarative PQS terrain height modifier evaluated in stack order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TerrainMod {
+    Continents {
+        #[serde(default = "default_freq_2")]
+        frequency: f64,
+        #[serde(default = "default_octaves_4")]
+        octaves: u8,
+        #[serde(default)]
+        amplitude_m: f64,
+        #[serde(default)]
+        sea_bias: f64,
+        #[serde(default)]
+        ocean_floor_depth_m: f64,
+    },
+    MareBasins {
+        #[serde(default = "default_freq_2")]
+        frequency: f64,
+        #[serde(default = "default_octaves_4")]
+        octaves: u8,
+        #[serde(default)]
+        amplitude_m: f64,
+        #[serde(default)]
+        bias: f64,
+    },
+    Craters {
+        #[serde(default = "default_freq_2")]
+        cell_frequency: f64,
+        #[serde(default = "default_crater_radius_min")]
+        radius_min_frac: f64,
+        #[serde(default = "default_crater_radius_max")]
+        radius_max_frac: f64,
+        #[serde(default)]
+        depth_m: f64,
+        #[serde(default)]
+        rim_height_m: f64,
+        #[serde(default = "default_crater_rim_width")]
+        rim_width: f64,
+        #[serde(default = "default_crater_floor")]
+        floor_flatness: f64,
+        #[serde(default = "default_crater_smooth")]
+        smoothness: f64,
+        #[serde(default)]
+        seed_offset: u64,
+    },
+    RidgedMountains {
+        #[serde(default = "default_freq_2")]
+        frequency: f64,
+        #[serde(default = "default_octaves_4")]
+        octaves: u8,
+        #[serde(default = "default_lacunarity")]
+        lacunarity: f64,
+        #[serde(default = "default_gain")]
+        gain: f64,
+        #[serde(default)]
+        amplitude_m: f64,
+        #[serde(default = "default_freq_2")]
+        mask_frequency: f64,
+        #[serde(default)]
+        mask_threshold: f64,
+        #[serde(default = "default_min_alt")]
+        min_alt_m: f64,
+        #[serde(default = "default_max_alt")]
+        max_alt_m: f64,
+    },
+    Canyons {
+        #[serde(default = "default_freq_2")]
+        frequency: f64,
+        #[serde(default = "default_octaves_4")]
+        octaves: u8,
+        #[serde(default)]
+        band_center: f64,
+        #[serde(default)]
+        band_half_width: f64,
+        #[serde(default)]
+        depth_m: f64,
+        #[serde(default = "default_freq_2")]
+        mask_frequency: f64,
+        #[serde(default)]
+        mask_threshold: f64,
+    },
+    PolarCaps {
+        #[serde(default = "default_polar_lat")]
+        start_lat: f64,
+        #[serde(default)]
+        thickness_m: f64,
+        #[serde(default = "default_freq_2")]
+        edge_noise_freq: f64,
+        #[serde(default)]
+        edge_noise_amp: f64,
+    },
+    FlattenSite {
+        #[serde(default = "default_flat_radius")]
+        radius_flat_m: f64,
+        #[serde(default = "default_blend_radius")]
+        radius_blend_m: f64,
+        #[serde(default = "default_coast_east")]
+        coast_east_m: f64,
+    },
+}
+
+/// Complete declarative PQS terrain profile attached to a `BodyDef`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerrainProfile {
+    pub seed: u64,
+    pub base_elevation_m: f64,
+    pub sea_level_m: f64,
+    pub min_elevation_m: f64,
+    pub max_elevation_m: f64,
+    pub mods: Vec<TerrainMod>,
+    pub biomes: BiomePalette,
+    pub scatters: Vec<ScatterDef>,
+}
+
+impl Default for TerrainProfile {
+    fn default() -> Self {
+        Self {
+            seed: 1,
+            base_elevation_m: 0.0,
+            sea_level_m: 0.0,
+            min_elevation_m: 0.0,
+            max_elevation_m: 10_000.0,
+            mods: Vec::new(),
+            biomes: BiomePalette::default(),
+            scatters: Vec::new(),
+        }
+    }
+}
+
 /// Celestial body definition loaded from `data/bodies/*.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BodyDef {
@@ -100,6 +337,8 @@ pub struct BodyDef {
     pub orbit: Option<KeplerianInit>,
     pub launch_site: Option<LaunchSiteDef>,
     pub atmosphere: Option<AtmosphereDef>,
+    #[serde(default)]
+    pub terrain: Option<TerrainProfile>,
 }
 
 impl BodyDef {

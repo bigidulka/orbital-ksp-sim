@@ -184,6 +184,9 @@ impl SimWorld {
             maneuver_burn_time_s: m_time,
             maneuver_dv_rtn: m_dv,
             maneuver_body_id: m_body,
+            solar_deployed: self.solar_deployed,
+            use_nbody_integrator: self.use_nbody_integrator,
+            suicide_burn_enabled: self.suicide_burn_enabled,
         }
     }
 
@@ -261,10 +264,10 @@ impl SimWorld {
             next_maneuver_id: 2,
             encounter_check_accum_s: 0.0,
             universe,
-            solar_deployed: false,
+            solar_deployed: snap.solar_deployed,
             crossfeed_enabled: true,
-            use_nbody_integrator: false,
-            suicide_burn_enabled: false,
+            use_nbody_integrator: snap.use_nbody_integrator,
+            suicide_burn_enabled: snap.suicide_burn_enabled,
             action_groups: ActionGroupBank::default_aerospace(),
             power_state: PowerState {
                 powered: true,
@@ -287,7 +290,11 @@ impl SimWorld {
             cached_dv_part_count: std::cell::Cell::new(usize::MAX),
             cached_dv_next_stage: std::cell::Cell::new(None),
         };
+        if let Some(av) = world.universe.active_vessel_mut() {
+            av.solar_deployed = world.solar_deployed;
+        }
         world.orbit_points = world.orbit.sample_trajectory(192);
+        world.refresh_power_state();
         world.refresh_maneuver_prediction();
         world.record_event(
             FlightEventKind::Stage,
@@ -582,6 +589,9 @@ impl SimWorld {
         if let Some(root) = eva.parts.first_mut() {
             root.capacities_m3.insert("monoprop".to_string(), mono_vol_m3);
             root.resources_m3.insert("monoprop".to_string(), mono_vol_m3);
+            let ec_cap = root.capacities_m3.get("ec").copied().unwrap_or(0.0).max(50.0);
+            root.capacities_m3.insert("ec".to_string(), ec_cap);
+            root.resources_m3.insert("ec".to_string(), ec_cap);
         }
         let side_dir = if parent_landed {
             let up = parent_pos.normalize_or(DVec3::Y);
@@ -602,9 +612,13 @@ impl SimWorld {
         eva.rcs_enabled = true;
         eva.recompute_mass_properties(&self.catalog);
 
+        let parent_vessel_id = self.universe.active_vessel_id;
         self.sync_active_to_universe();
         let eva_id = self.universe.spawn_background_vessel(body_id, eva, false);
         self.switch_to_vessel(eva_id)?;
+        self.universe.target_vessel_id = Some(parent_vessel_id);
+        self.refresh_power_state();
+        self.refresh_rendezvous();
         self.record_event(
             FlightEventKind::Stage,
             format!("EVA started! Astronaut #{eva_id} ready (U + H/N/I/J/K/L jetpack)"),

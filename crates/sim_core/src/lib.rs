@@ -23,6 +23,7 @@ pub mod nbody;
 pub mod orbit;
 pub mod persistence;
 pub mod staging;
+pub mod terrain;
 pub mod universe;
 pub mod world;
 
@@ -55,6 +56,7 @@ pub use nbody::{
 pub use orbit::{KeplerianElements, OrbitPoint};
 pub use persistence::WorldSnapshot;
 pub use staging::{analyze_staging, StageDeltaV, VesselDeltaVSummary};
+pub use terrain::{terrain_sample_at, TerrainSample};
 pub use universe::{compute_rendezvous_info, RendezvousInfo, TrackedVessel, UniverseState};
 pub use world::{
     terrain_height_at, ExplosionRecord, FlightEvent, FlightEventKind, FlightTelemetry,

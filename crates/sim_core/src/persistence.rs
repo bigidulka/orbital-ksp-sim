@@ -86,6 +86,12 @@ pub struct WorldSnapshot {
     /// Optional celestial body id associated with the saved maneuver node.
     #[serde(default)]
     pub maneuver_body_id: Option<String>,
+    #[serde(default)]
+    pub solar_deployed: bool,
+    #[serde(default)]
+    pub use_nbody_integrator: bool,
+    #[serde(default)]
+    pub suicide_burn_enabled: bool,
 }
 
 impl WorldSnapshot {
@@ -326,6 +332,9 @@ mod tests {
             maneuver_burn_time_s: Some(980.0),
             maneuver_dv_rtn: [0.0, 845.5, -12.25],
             maneuver_body_id: Some("terran".to_string()),
+            solar_deployed: true,
+            use_nbody_integrator: true,
+            suicide_burn_enabled: true,
         }
     }
 
@@ -346,6 +355,55 @@ mod tests {
         assert_eq!(decoded.maneuver_burn_time_s, Some(980.0));
         assert!((decoded.maneuver_dv_rtn[1] - 845.5).abs() < 1e-9);
         assert_eq!(decoded.maneuver_body_id.as_deref(), Some("terran"));
+        assert!(decoded.solar_deployed);
+        assert!(decoded.use_nbody_integrator);
+        assert!(decoded.suicide_burn_enabled);
+    }
+
+    #[test]
+    fn quicksave_preserves_nbody_solar() {
+        let catalog = test_catalog();
+        let starter = catalog
+            .vessels
+            .get("orbital_starter")
+            .expect("orbital_starter");
+        let mut world = crate::world::SimWorld::new_on_launchpad(catalog.clone(), starter)
+            .expect("new_on_launchpad");
+
+        // Frame-0 battery must already be 100% before any physics tick!
+        assert!(
+            world.power_state.ec_capacity > 0.0
+                && (world.power_state.ec_stored - world.power_state.ec_capacity).abs() < 1e-6,
+            "Frame-0 battery must be 100%, got {}/{}",
+            world.power_state.ec_stored,
+            world.power_state.ec_capacity
+        );
+
+        world.solar_deployed = true;
+        world.use_nbody_integrator = true;
+        world.suicide_burn_enabled = true;
+
+        let encoded = world
+            .to_snapshot()
+            .to_toml_string()
+            .expect("serialize snapshot");
+        let decoded = WorldSnapshot::from_toml_str(&encoded).expect("deserialize snapshot");
+        let restored = crate::world::SimWorld::from_snapshot(catalog, decoded)
+            .expect("restore world from snapshot");
+
+        assert!(restored.solar_deployed, "solar_deployed must survive quicksave/quickload");
+        assert!(
+            restored.use_nbody_integrator,
+            "use_nbody_integrator must survive quicksave/quickload"
+        );
+        assert!(
+            restored.suicide_burn_enabled,
+            "suicide_burn_enabled must survive quicksave/quickload"
+        );
+        assert!(
+            restored.power_state.ec_capacity > 0.0
+                && (restored.power_state.ec_stored - restored.power_state.ec_capacity).abs() < 1e-6
+        );
     }
 
     #[test]

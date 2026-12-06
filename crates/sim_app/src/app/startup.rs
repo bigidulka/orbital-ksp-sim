@@ -87,6 +87,17 @@ impl OrbitalSimApp {
                     }
                 }
                 world.step_frame(dt);
+                // Top up all EC batteries to 100% and deploy solar panels in Orbit/Map/SolarMap
+                // so starting in orbit has ~100% battery and SAS/WASD never brown out!
+                for part in &mut world.vessel.parts {
+                    if let Some(&cap) = part.capacities_m3.get("ec") {
+                        if cap > 0.0 {
+                            part.resources_m3.insert("ec".to_string(), cap);
+                        }
+                    }
+                }
+                world.solar_deployed = true;
+                world.step_frame(0.001);
                 // Hand control back to SAS HOLD once the startup scene reaches stable orbit
                 // so the player can immediately steer with WASD or click any SAS mode!
                 world.autopilot.enabled = false;
@@ -148,6 +159,13 @@ impl OrbitalSimApp {
                         dt as f32,
                         &mut tmp_geo,
                     );
+                }
+                for part in &mut world.vessel.parts {
+                    if let Some(&cap) = part.capacities_m3.get("ec") {
+                        if cap > 0.0 {
+                            part.resources_m3.insert("ec".to_string(), cap);
+                        }
+                    }
                 }
                 world.step_frame(dt);
                 self.flight_cam.yaw = 0.65;

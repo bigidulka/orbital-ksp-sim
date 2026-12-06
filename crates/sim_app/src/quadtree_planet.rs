@@ -771,6 +771,7 @@ mod tests {
             orbit: None,
             launch_site: None,
             atmosphere: None,
+            terrain: None,
         }
     }
 
@@ -794,6 +795,7 @@ mod tests {
                 altitude_m: 10.0,
             }),
             atmosphere: None,
+            terrain: None,
         }
     }
 
