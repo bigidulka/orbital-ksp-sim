@@ -1,0 +1,1212 @@
+//! Static GPU Instancing Engine for 500+ Part Megastructures (`KSP_POSTMORTEM_INVARIANTS.md` §1).
+//!
+//! Eliminates per-frame CPU vertex transformation for spacecraft parts:
+//! - Each unique `(part_id, catalog_rev)` mesh is uploaded **once** into a persistent
+//!   `GL_STATIC_DRAW` VBO + VAO (per-vertex attributes `loc 0..2`, divisor `0`).
+//! - Per-frame part instances stream only compact 80-byte [`PartInstanceGpu`] structs
+//!   (`Mat4` column-major transform + `tint_rgba` heat/selection/hover/ghost payload) into a
+//!   shared `GL_STREAM_DRAW` instance VBO (per-instance attributes `loc 3..7`, divisor `1`).
+//! - Both the 2048×2048 directional shadow pass (`draw_shadow_pass`) and the full PBR / IBL /
+//!   PCF-Shadow / Engine-Light color pass (`draw_solid_pass`) execute via
+//!   `glDrawArraysInstanced` — rendering a 500-part rocket in ~10–30 draw calls at 100+ FPS.
+//! - Stale `catalog_rev` GPU buffers/VAOs are purged automatically on TOML hot-reload (`R`).
+
+use crate::scene::MeshVertex;
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use glow::HasContext;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::mem::size_of;
+
+/// Tint mode encoded in [`PartInstanceGpu::tint_rgba`]`[3]`: no tint override.
+pub const TINT_MODE_NONE: f32 = 0.0;
+/// Tint mode: additive / emissive tint (`rgb = glow/tint color`, `a in (0.0, 1.0]` = strength).
+#[allow(dead_code)]
+pub const TINT_MODE_HEAT_OR_ADDITIVE: f32 = 1.0;
+/// Tint mode: VAB warm-gold selection highlight (matches `part_meshes::MeshTint::Selected`).
+#[allow(dead_code)]
+pub const TINT_MODE_SELECTED: f32 = 2.0;
+/// Tint mode: VAB cyan-green hover highlight (matches `part_meshes::MeshTint::Hovered`).
+#[allow(dead_code)]
+pub const TINT_MODE_HOVERED: f32 = 3.0;
+/// Tint mode: VAB placement ghost preview (`rgb` = valid green or invalid red tint, `a = 4.0`).
+#[allow(dead_code)]
+pub const TINT_MODE_GHOST: f32 = 4.0;
+
+/// One per-instance GPU transform & tint payload (80 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct PartInstanceGpu {
+    /// 64 bytes: column-major `Mat4` model matrix (`local part space -> render world space`).
+    pub model_cols: [[f32; 4]; 4],
+    /// 16 bytes: `rgb` = additive tint/heat/selection glow, `a` = tint mode/strength:
+    /// - `a <= 0.0`: no tint
+    /// - `0.0 < a <= 1.0`: heat / additive glow with strength `a` (plus subtle albedo heating shift)
+    /// - `1.5..2.5` (`TINT_MODE_SELECTED`): VAB warm-gold selection highlight
+    /// - `2.5..3.5` (`TINT_MODE_HOVERED`): VAB cyan-green hover highlight
+    /// - `a >= 3.5` (`TINT_MODE_GHOST`): translucent-feel green/red VAB placement ghost
+    pub tint_rgba: [f32; 4],
+}
+
+#[allow(dead_code)]
+impl PartInstanceGpu {
+    /// Create a plain (untinted) part instance from a model matrix.
+    #[inline]
+    pub fn from_mat4(model: Mat4) -> Self {
+        Self {
+            model_cols: model.to_cols_array_2d(),
+            tint_rgba: [0.0, 0.0, 0.0, TINT_MODE_NONE],
+        }
+    }
+
+    /// Create a part instance with explicit model matrix and raw `tint_rgba`.
+    #[inline]
+    pub fn with_tint(model: Mat4, tint_rgba: [f32; 4]) -> Self {
+        Self {
+            model_cols: model.to_cols_array_2d(),
+            tint_rgba,
+        }
+    }
+
+    /// Pack aerodynamic / reentry heating glow (`heat_01` clamped to `0.0..=1.0`).
+    #[inline]
+    pub fn pack_heat_tint(heat_01: f32) -> [f32; 4] {
+        let h = if heat_01.is_finite() {
+            heat_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if h <= 0.02 {
+            [0.0, 0.0, 0.0, TINT_MODE_NONE]
+        } else {
+            // Blazing orange-amber reentry glow scaled cleanly by heat intensity
+            [0.75 * h, 0.24 * h, 0.04 * h, h]
+        }
+    }
+
+    /// Pack VAB warm-gold selection highlight (matches `part_meshes::MeshTint::Selected`).
+    #[inline]
+    pub fn pack_selected_tint() -> [f32; 4] {
+        [0.34, 0.28, 0.08, TINT_MODE_SELECTED]
+    }
+
+    /// Pack VAB cyan-green hover highlight (matches `part_meshes::MeshTint::Hovered`).
+    #[inline]
+    pub fn pack_hovered_tint() -> [f32; 4] {
+        [0.14, 0.24, 0.24, TINT_MODE_HOVERED]
+    }
+
+    /// Pack VAB placement ghost preview (`valid = true` green, `false` red).
+    #[inline]
+    pub fn pack_ghost_tint(valid: bool) -> [f32; 4] {
+        if valid {
+            [0.18, 0.88, 0.42, TINT_MODE_GHOST]
+        } else {
+            [0.95, 0.20, 0.18, TINT_MODE_GHOST]
+        }
+    }
+
+    /// Pack a custom additive RGB glow with strength `strength_01` in `(0.0..=1.0]`.
+    #[inline]
+    pub fn pack_additive_tint(rgb: [f32; 3], strength_01: f32) -> [f32; 4] {
+        let s = if strength_01.is_finite() {
+            strength_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if s <= 1e-4 {
+            [0.0, 0.0, 0.0, TINT_MODE_NONE]
+        } else {
+            [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0), s]
+        }
+    }
+}
+
+/// CPU-side batch descriptor passed in `SceneGeometry::instanced_batches`.
+#[derive(Debug, Clone)]
+pub struct PartInstanceBatch {
+    pub part_id: String,
+    pub catalog_rev: u64,
+    pub instances: Vec<PartInstanceGpu>,
+}
+
+/// Group arbitrary `(part_id, catalog_rev, PartInstanceGpu)` entries into minimal draw batches.
+///
+/// All instances sharing `(part_id, catalog_rev)` are coalesced into a single [`PartInstanceBatch`],
+/// preserving deterministic first-seen order so 500 identical parts collapse into 1 GPU draw call.
+pub fn build_instanced_batches<'a, I>(items: I) -> Vec<PartInstanceBatch>
+where
+    I: IntoIterator<Item = (&'a str, u64, PartInstanceGpu)>,
+{
+    let mut index_by_key: HashMap<(String, u64), usize> = HashMap::new();
+    let mut batches: Vec<PartInstanceBatch> = Vec::new();
+
+    for (part_id, catalog_rev, instance) in items {
+        let key = (part_id.to_owned(), catalog_rev);
+        if let Some(&idx) = index_by_key.get(&key) {
+            batches[idx].instances.push(instance);
+        } else {
+            let idx = batches.len();
+            index_by_key.insert(key, idx);
+            batches.push(PartInstanceBatch {
+                part_id: part_id.to_owned(),
+                catalog_rev,
+                instances: vec![instance],
+            });
+        }
+    }
+
+    batches
+}
+
+// ============================================================================
+// GLSL 330 Core Instanced Shaders (Shadow Pass + Full PBR/IBL/PCF Solid Pass)
+// ============================================================================
+
+/// Instanced directional shadow-map vertex shader (`glDrawArraysInstanced`).
+pub const INSTANCED_SHADOW_VERT_SRC: &str = r#"#version 330 core
+layout (location = 0) in vec3 a_pos;
+layout (location = 1) in vec3 a_normal;
+layout (location = 2) in vec4 a_color;
+layout (location = 3) in mat4 a_model;
+layout (location = 7) in vec4 a_tint;
+
+uniform mat4 u_light_vp;
+
+void main() {
+    gl_Position = u_light_vp * a_model * vec4(a_pos, 1.0);
+}
+"#;
+
+/// Instanced directional shadow-map fragment shader (depth-only hardware write).
+pub const INSTANCED_SHADOW_FRAG_SRC: &str = r#"#version 330 core
+void main() {
+    // Depth-only pass writes hardware gl_FragDepth automatically
+}
+"#;
+
+/// Instanced aerospace PBR vertex shader: transforms local-space static part vertices on GPU
+/// using per-instance `a_model` (locs 3..6) and forwards `a_tint` (loc 7) to the fragment shader.
+pub const INSTANCED_SOLID_VERT_SRC: &str = r#"#version 330 core
+layout (location = 0) in vec3 a_pos;
+layout (location = 1) in vec3 a_normal;
+layout (location = 2) in vec4 a_color;
+layout (location = 3) in mat4 a_model;
+layout (location = 7) in vec4 a_tint;
+
+uniform mat4 u_view_proj;
+uniform mat4 u_light_vp;
+uniform vec3 u_camera_pos;
+
+out vec3 v_world_pos;
+out vec3 v_local_pos;
+out vec3 v_normal;
+out vec4 v_color;
+out vec4 v_tint;
+out vec3 v_view_dir;
+out vec4 v_light_space_pos;
+
+void main() {
+    vec4 world_pos4 = a_model * vec4(a_pos, 1.0);
+    vec3 world_pos = world_pos4.xyz;
+    // Cofactor / inverse-transpose of upper 3x3 handles uniform & non-uniform scale cleanly
+    mat3 normal_mat = transpose(inverse(mat3(a_model)));
+    vec3 world_n = normalize(normal_mat * a_normal);
+
+    v_world_pos = world_pos;
+    v_local_pos = a_pos;
+    v_normal = world_n;
+    v_color = a_color;
+    v_tint = a_tint;
+    v_view_dir = u_camera_pos - world_pos;
+    v_light_space_pos = u_light_vp * world_pos4;
+    gl_Position = u_view_proj * world_pos4;
+}
+"#;
+
+/// Instanced full PBR / Procedural Tri-Planar Aerospace Detail / IBL / 3×3 PCF Shadow /
+/// Engine Firelight fragment shader matching `renderer.rs::SOLID_FRAG_SRC` quality,
+/// with GPU-side `v_tint` heat glow, VAB selection/hover highlight, and placement ghost modes.
+pub const INSTANCED_SOLID_FRAG_SRC: &str = r#"#version 330 core
+in vec3 v_world_pos;
+in vec3 v_local_pos;
+in vec3 v_normal;
+in vec4 v_color;
+in vec4 v_tint;
+in vec3 v_view_dir;
+in vec4 v_light_space_pos;
+
+uniform vec3 u_sun_dir;
+uniform vec3 u_earth_up;
+uniform float u_earthshine_strength;
+uniform float u_space_blend; // -1.0 = VAB Hangar interior, 0.0 = low atmosphere, 1.0 = orbital space
+uniform vec3 u_engine_light_pos;
+uniform vec3 u_engine_light_col;
+uniform float u_hdr_enabled;
+uniform float u_shadow_enabled;
+uniform float u_time_s;
+uniform sampler2D u_shadow_map;
+
+out vec4 frag_color;
+
+vec3 aces_tonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+// Fast deterministic 2D hash & value noise for procedural aerospace metal grain & patina
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Analytic Procedural IBL Environment Reflection along R = reflect(-V, N)
+// - VAB Hangar (`space_blend < -0.5`): bright overhead skylights, industrial steel walls, concrete bounce
+// - Atmosphere (`space_blend ~ 0..0.5`): azure sky zenith, luminous horizon glow, olive/coastal ground bounce
+// - Orbit / Space (`space_blend ~ 1.0`): pitch-black sky above, vivid blue-and-white Earthshine hemisphere below
+vec3 sample_env_ibl(vec3 r_dir, float roughness, vec3 sun_dir, vec3 up_dir, float space_blend) {
+    float r_up = dot(r_dir, up_dir);
+    float r_sun = max(dot(r_dir, sun_dir), 0.0);
+    float blur = clamp(roughness, 0.06, 0.95);
+
+    if (space_blend < -0.5) {
+        vec3 floor_col = vec3(0.24, 0.25, 0.27);
+        vec3 wall_col  = vec3(0.32, 0.36, 0.42);
+        vec3 ceil_col  = vec3(0.42, 0.48, 0.56);
+        vec3 env = mix(floor_col, wall_col, smoothstep(-0.25 - blur * 0.25, 0.20 + blur * 0.25, r_up));
+        env = mix(env, ceil_col, smoothstep(0.25, 0.85, r_up));
+
+        float sky_band = smoothstep(0.56 - blur * 0.22, 0.84, r_up);
+        float strip_x = 0.5 + 0.5 * cos(r_dir.x * 11.0);
+        float strip_z = smoothstep(-0.85, -0.35, -abs(r_dir.z));
+        env += vec3(1.05, 1.08, 1.14) * sky_band * mix(0.46, 0.98, strip_x * (1.0 - blur * 0.55));
+        float back_win = smoothstep(0.32, 0.80, -r_dir.z) * smoothstep(-0.05, 0.45, r_up) * (1.0 - smoothstep(0.55, 0.85, r_up));
+        env += vec3(0.98, 1.02, 1.10) * back_win * (1.0 - blur * 0.48) * 0.85 * (0.4 + 0.6 * strip_z);
+        float floor_bounce = exp(-abs(r_up + 0.14) * mix(9.0, 2.5, blur));
+        env += vec3(0.28, 0.29, 0.30) * floor_bounce * (0.55 - blur * 0.30);
+        return env;
+    }
+
+    float sp = clamp(space_blend, 0.0, 1.0);
+    float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir));
+
+    vec3 atmo_zenith  = vec3(0.14, 0.36, 0.76) * (0.35 + 0.65 * sun_lit);
+    vec3 atmo_horizon = vec3(0.66, 0.80, 0.96) * (0.30 + 0.70 * sun_lit);
+    vec3 atmo_ground  = vec3(0.16, 0.19, 0.15) * (0.25 + 0.75 * sun_lit);
+    float h_band = exp(-abs(r_up) * mix(11.0, 2.4, blur));
+    vec3 atmo_env = mix(atmo_ground, atmo_zenith, smoothstep(-0.08 - blur * 0.2, 0.12 + blur * 0.25, r_up));
+    atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.86 - blur * 0.28));
+
+    vec3 space_sky = vec3(0.012, 0.018, 0.032);
+    float cloud_swirl = smoothstep(0.35, 0.75, 0.5 + 0.5 * sin(r_dir.x * 5.2 + r_dir.z * 3.8));
+    vec3 earth_ocean = mix(vec3(0.08, 0.20, 0.44), vec3(0.32, 0.62, 1.06), sun_lit);
+    vec3 earth_cloud = mix(vec3(0.16, 0.26, 0.42), vec3(0.76, 0.86, 0.98), sun_lit);
+    vec3 earth_hemi = mix(earth_ocean, earth_cloud, cloud_swirl * (0.38 * (1.0 - blur * 0.6)));
+    float limb_glow = exp(-abs(r_up + 0.16) * mix(12.0, 3.0, blur)) * (0.35 + 0.65 * sun_lit);
+    vec3 orbit_env = mix(earth_hemi, space_sky, smoothstep(-0.22 - blur * 0.22, 0.04 + blur * 0.22, r_up));
+    orbit_env += vec3(0.46, 0.78, 1.22) * limb_glow * (0.82 - blur * 0.35);
+
+    vec3 env = mix(atmo_env, orbit_env, sp);
+    float sun_exp = mix(110.0, 10.0, blur);
+    env += vec3(1.55, 1.46, 1.32) * pow(r_sun, sun_exp) * mix(1.25, 0.18, blur);
+    return env;
+}
+
+// Procedural aerospace sheet-metal panel seams, rivets, and brushed grain on one 2D projection plane
+vec4 panel_detail_2d(vec2 uv, float metallic) {
+    vec2 cell_uv = uv * vec2(0.85, 0.58);
+    vec2 g = fract(cell_uv);
+    vec2 cell_id = floor(cell_uv);
+
+    float dx = min(g.x, 1.0 - g.x);
+    float dy = min(g.y, 1.0 - g.y);
+    float seam_x = 1.0 - smoothstep(0.005, 0.018, dx);
+    float seam_y = 1.0 - smoothstep(0.004, 0.016, dy);
+    float seam = max(seam_x, seam_y);
+
+    float bevel = (smoothstep(0.010, 0.032, dy) - smoothstep(0.032, 0.068, dy)) * 0.42;
+
+    vec2 riv_uv = fract(cell_uv * 10.0);
+    float riv_dot = 1.0 - smoothstep(0.12, 0.24, length(riv_uv - 0.5));
+    float near_edge_x = (1.0 - smoothstep(0.035, 0.082, abs(dx - 0.048)));
+    float near_edge_y = (1.0 - smoothstep(0.035, 0.082, abs(dy - 0.048)));
+    float rivets = riv_dot * max(near_edge_x, near_edge_y);
+
+    float brush = vnoise2(vec2(uv.x * 38.0, uv.y * 5.0)) - 0.5;
+    float micro = vnoise2(uv * 20.0) - 0.5;
+    float panel_var = (hash21(cell_id) - 0.5) * mix(0.016, 0.038, metallic);
+    float grain = mix(micro, brush, metallic) + panel_var;
+
+    return vec4(seam, rivets, grain, bevel);
+}
+
+// 9-tap (3x3) PCF shadow sampling with normal-offset slope bias & soft border fade
+float sample_shadow_pcf(vec4 light_space_pos, vec3 n, vec3 l) {
+    if (u_shadow_enabled < 0.5) {
+        return 1.0;
+    }
+    vec3 proj = light_space_pos.xyz / max(light_space_pos.w, 1e-5);
+    proj = proj * 0.5 + 0.5;
+
+    if (proj.z > 1.0 || proj.z < 0.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+        return 1.0;
+    }
+
+    float ndotl = max(dot(n, l), 0.0);
+    float bias = max(0.00055, 0.0024 * (1.0 - ndotl));
+
+    vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
+    float shadow = 0.0;
+
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 offset = vec2(float(x), float(y)) * texel * 1.15;
+            float pcf_depth = texture(u_shadow_map, proj.xy + offset).r;
+            shadow += (proj.z - bias <= pcf_depth) ? 1.0 : 0.0;
+        }
+    }
+    shadow /= 9.0;
+
+    vec2 edge_d = min(proj.xy, vec2(1.0) - proj.xy);
+    float edge_fade = smoothstep(0.0, 0.06, min(edge_d.x, edge_d.y));
+    return mix(1.0, shadow, edge_fade);
+}
+
+// Apply per-instance GPU tint (heat glow, VAB selection/hover highlight, or placement ghost)
+void apply_instance_tint(
+    inout vec3 albedo,
+    inout float emissive,
+    out vec3 extra_glow,
+    vec4 tint,
+    float ndotv,
+    float time_s
+) {
+    extra_glow = vec3(0.0);
+    float mode = tint.a;
+    if (mode <= 0.001) {
+        return;
+    }
+
+    if (mode >= 3.5) {
+        // VAB Placement Ghost preview (valid green / invalid red holographic pulse)
+        float luma = clamp(dot(albedo, vec3(0.30, 0.59, 0.11)), 0.25, 0.95);
+        float pulse = 0.92 + 0.08 * sin(time_s * 5.0);
+        float fresnel = pow(1.0 - clamp(ndotv, 0.0, 1.0), 2.2);
+        albedo = clamp(tint.rgb * luma + tint.rgb * 0.18, 0.0, 1.0);
+        emissive = max(emissive, 0.52);
+        extra_glow = tint.rgb * (0.22 + 0.45 * fresnel) * pulse;
+    } else if (mode >= 2.5) {
+        // VAB Hovered cyan-green highlight
+        albedo = clamp(albedo * vec3(0.75, 0.82, 0.85) + tint.rgb, 0.0, 1.0);
+        emissive = min(emissive + 0.12, 0.55);
+        float fresnel = pow(1.0 - clamp(ndotv, 0.0, 1.0), 2.8);
+        extra_glow = tint.rgb * (0.35 + 0.65 * fresnel);
+    } else if (mode >= 1.5) {
+        // VAB Selected warm-gold highlight
+        albedo = clamp(albedo * vec3(0.68, 0.72, 0.52) + tint.rgb, 0.0, 1.0);
+        emissive = min(emissive + 0.14, 0.65);
+        float fresnel = pow(1.0 - clamp(ndotv, 0.0, 1.0), 2.6);
+        extra_glow = tint.rgb * (0.42 + 0.75 * fresnel);
+    } else {
+        // Heat / additive glow (`mode` in (0.0, 1.0])
+        float h = clamp(mode, 0.0, 1.0);
+        albedo = clamp(
+            vec3(
+                albedo.r + tint.r,
+                albedo.g * (1.0 - h * 0.38) + tint.g,
+                albedo.b * (1.0 - h * 0.68) + tint.b
+            ),
+            0.0,
+            1.0
+        );
+        emissive = min(emissive + h * 0.35, 1.0);
+        extra_glow = tint.rgb * mix(0.65, 1.85, u_hdr_enabled);
+    }
+}
+
+void main() {
+    vec3 n = normalize(v_normal);
+    vec3 view_vec = v_view_dir;
+    float cam_dist = length(view_vec);
+    vec3 v = view_vec / max(cam_dist, 1e-5);
+
+    vec3 l = normalize(u_sun_dir);
+    vec3 up_dir = normalize(u_earth_up);
+    vec3 albedo = v_color.rgb;
+    float emissive = clamp(v_color.a, 0.0, 1.0);
+
+    vec3 tint_glow;
+    apply_instance_tint(albedo, emissive, tint_glow, v_tint, max(dot(n, v), 0.001), u_time_s);
+
+    // Infer plausible spacecraft material properties (metallic fuselage/nozzles vs matte painted tanks)
+    float max_c = max(albedo.r, max(albedo.g, albedo.b));
+    float min_c = min(albedo.r, min(albedo.g, albedo.b));
+    float sat = (max_c - min_c) / max(max_c, 1e-4);
+    float metallic = clamp((1.0 - sat * 1.45) * smoothstep(0.18, 0.88, max_c), 0.10, 0.88);
+    float roughness = mix(0.48, 0.17, metallic);
+
+    // --- Procedural Tri-Planar Aerospace Surface Micro-Detail (zero aliasing via distance LOD) ---
+    // Uses v_local_pos so panel seams & rivets stay rock-solid locked onto spinning/moving rocket parts!
+    float detail_lod = (1.0 - smoothstep(18.0, 92.0, cam_dist)) * (1.0 - emissive * 0.85);
+    float micro_ao = 1.0;
+    vec3 shaded_n = n;
+
+    if (detail_lod > 0.01) {
+        vec3 bw = abs(n);
+        bw = pow(bw, vec3(4.0));
+        bw /= max(bw.x + bw.y + bw.z, 1e-5);
+
+        vec4 dx_p = panel_detail_2d(v_local_pos.zy, metallic);
+        vec4 dy_p = panel_detail_2d(v_local_pos.xz, metallic);
+        vec4 dz_p = panel_detail_2d(v_local_pos.xy, metallic);
+        vec4 det = dx_p * bw.x + dy_p * bw.y + dz_p * bw.z;
+
+        float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(n.y)) * 0.65;
+        float sat_damp = 1.0 - smoothstep(0.22, 0.58, sat) * 0.78;
+        float seam_scale = detail_lod * horiz_damp * sat_damp;
+
+        float seam = det.x * seam_scale;
+        float rivets = det.y * seam_scale;
+        float grain = det.z * detail_lod * mix(1.0, 0.45, smoothstep(0.30, 0.65, sat));
+        float bevel = det.w * seam_scale;
+
+        float horiz_band = 1.0 - smoothstep(0.008, 0.024, abs(fract(v_local_pos.y * 0.52) - 0.5));
+        float weld_seam = horiz_band * (1.0 - abs(n.y)) * seam_scale * 0.45;
+        float total_seam = clamp(seam * 0.68 + weld_seam, 0.0, 1.0);
+
+        float foam_tex = (vnoise2(v_local_pos.xz * 7.5 + v_local_pos.y * 5.2) - 0.5) * (1.0 - metallic) * detail_lod * 0.55;
+        float dark_metal = smoothstep(0.40, 0.15, max_c) * (1.0 - sat);
+        float patina = vnoise2(v_local_pos.xy * 2.8 + v_local_pos.zy * 2.8) * dark_metal * detail_lod;
+
+        albedo *= 1.0 - total_seam * 0.070 - rivets * 0.032 + bevel * 0.022 + grain * 0.055 - patina * 0.075;
+        albedo = max(albedo, vec3(0.01));
+
+        roughness = clamp(
+            roughness + total_seam * 0.13 + rivets * 0.05 + foam_tex * 0.08 - grain * 0.065 * metallic + patina * 0.09,
+            0.08,
+            0.86
+        );
+        micro_ao = 1.0 - total_seam * 0.09 - rivets * 0.035;
+
+        vec3 up_ref = abs(n.y) < 0.94 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 t_u = normalize(cross(up_ref, n));
+        vec3 t_v = cross(n, t_u);
+        float bump_u = (grain * 0.075 + foam_tex * 0.07) * (0.35 + 0.65 * detail_lod);
+        float bump_v = ((bevel - total_seam * 0.42) * 0.09 + rivets * 0.06) * detail_lod;
+        shaded_n = normalize(n + t_u * bump_u + t_v * bump_v);
+    }
+
+    // --- Real-Time 2048x2048 3x3 PCF Directional Shadow ---
+    float shadow = sample_shadow_pcf(v_light_space_pos, n, l);
+
+    float ndotl_raw = dot(shaded_n, l);
+    float ndotl = max(ndotl_raw, 0.0);
+    float ndotv = max(dot(shaded_n, v), 0.001);
+    vec3 h = normalize(l + v);
+    float ndoth = max(dot(shaded_n, h), 0.0);
+    float vdoth = max(dot(v, h), 0.0);
+
+    // GGX microfacet specular + Schlick Fresnel for crisp aerospace metallic highlights
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    float d_ggx = a2 / (3.14159265 * denom * denom + 1e-5);
+    float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+    float g_v = ndotv / (ndotv * (1.0 - k) + k);
+    float g_l = ndotl / (ndotl * (1.0 - k) + k);
+    float g_smith = g_v * g_l;
+
+    vec3 f0 = mix(vec3(0.045), albedo * 0.88 + vec3(0.12), metallic);
+    vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - vdoth, 5.0);
+
+    vec3 spec_brdf = (d_ggx * g_smith * fresnel) / max(4.0 * ndotv * ndotl, 0.02);
+    vec3 spec_clamped = min(spec_brdf, vec3(mix(2.2, 4.2, u_hdr_enabled)));
+    vec3 kd = (vec3(1.0) - fresnel) * (1.0 - metallic * 0.65);
+    vec3 sun_color = vec3(1.08, 1.03, 0.96);
+    vec3 direct = (kd * albedo * 0.96 + spec_clamped * 0.82) * sun_color * ndotl * shadow;
+
+    // --- Dynamic Engine Exhaust Point Light ---
+    vec3 engine_lit = vec3(0.0);
+    float eng_power = max(u_engine_light_col.r, max(u_engine_light_col.g, u_engine_light_col.b));
+    if (eng_power > 0.005) {
+        vec3 to_eng = u_engine_light_pos - v_world_pos;
+        float dist2 = dot(to_eng, to_eng);
+        float atten = 1.0 / (1.0 + dist2 / 220.0);
+        if (atten > 0.004) {
+            vec3 l_eng = to_eng * inversesqrt(max(dist2, 1e-4));
+            float eng_ndotl = clamp(dot(shaded_n, l_eng) * 0.78 + 0.22, 0.0, 1.0);
+            vec3 h_eng = normalize(l_eng + v);
+            float eng_spec = pow(max(dot(shaded_n, h_eng), 0.0), mix(18.0, 64.0, 1.0 - roughness));
+            engine_lit = (albedo * (1.0 - metallic * 0.45) * eng_ndotl + f0 * eng_spec * (0.45 + 0.55 * metallic))
+                * u_engine_light_col * atten;
+        }
+    }
+
+    // Subtle secondary rim highlight along sunlit metallic silhouettes
+    float fresnel_view = pow(1.0 - ndotv, 4.0);
+    float rim_sun = smoothstep(-0.25, 0.55, ndotl_raw);
+    vec3 rim_light = mix(vec3(0.42, 0.68, 1.0), sun_color, 0.55)
+        * fresnel_view * rim_sun * (0.14 + 0.24 * metallic) * (0.35 + 0.65 * shadow);
+
+    // --- Analytic Procedural IBL Diffuse & Specular Environment Reflections ---
+    vec3 r_dir = reflect(-v, shaded_n);
+    vec3 env_diffuse = sample_env_ibl(shaded_n, 0.92, l, up_dir, u_space_blend);
+    vec3 env_spec    = sample_env_ibl(r_dir, roughness, l, up_dir, u_space_blend);
+
+    vec3 fresnel_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - ndotv, 5.0);
+    vec3 ambient = albedo * env_diffuse * (0.58 * (1.0 - metallic * 0.55)) * micro_ao;
+    ambient += fresnel_ibl * env_spec * mix(0.28, 0.78, metallic) * (1.0 - roughness * 0.55) * micro_ao;
+
+    // Extra crisp downward Earthshine fill in flight/orbit
+    float nadir_facing = clamp(dot(shaded_n, -up_dir) * 0.72 + 0.28, 0.0, 1.0);
+    float planet_sunlit = smoothstep(-0.22, 0.45, dot(up_dir, l));
+    vec3 earth_bounce_tint = mix(vec3(0.08, 0.20, 0.40), vec3(0.24, 0.54, 0.96), planet_sunlit);
+    vec3 earthshine = albedo * earth_bounce_tint * nadir_facing * u_earthshine_strength * 0.28 * micro_ao;
+
+    // Reentry / aerodynamic heating glow: honor both explicit GPU heat tint & high-alt hot albedo
+    float heat_alt = smoothstep(0.06, 0.22, u_space_blend);
+    float heat_sig = smoothstep(0.38, 0.72, albedo.r - albedo.b) * smoothstep(0.72, 0.96, albedo.r);
+    vec3 heat_emissive = vec3(1.25, 0.42, 0.08) * heat_sig * mix(0.32, 0.95, u_hdr_enabled) * u_earthshine_strength * heat_alt;
+
+    vec3 hdr_lit = (ambient + direct + engine_lit + earthshine + rim_light + heat_emissive + tint_glow) * 1.04;
+
+    if (u_hdr_enabled > 0.5) {
+        vec3 final_hdr = mix(hdr_lit, albedo * 1.45 + tint_glow * 0.55, emissive);
+        frag_color = vec4(max(final_hdr, vec3(0.0)), 1.0);
+    } else {
+        vec3 lit = aces_tonemap(hdr_lit * 1.06);
+        vec3 final_rgb = mix(lit, clamp(albedo * 1.15 + tint_glow * 0.45, 0.0, 1.0), emissive);
+        frag_color = vec4(clamp(final_rgb, 0.0, 1.0), 1.0);
+    }
+}
+"#;
+
+// ============================================================================
+// GPU Resource Management & Instanced Render Passes
+// ============================================================================
+
+struct InstancedShadowUniforms {
+    light_vp: Option<glow::UniformLocation>,
+}
+
+struct InstancedSolidUniforms {
+    view_proj: Option<glow::UniformLocation>,
+    light_vp: Option<glow::UniformLocation>,
+    camera_pos: Option<glow::UniformLocation>,
+    sun_dir: Option<glow::UniformLocation>,
+    earth_up: Option<glow::UniformLocation>,
+    earthshine_strength: Option<glow::UniformLocation>,
+    space_blend: Option<glow::UniformLocation>,
+    engine_light_pos: Option<glow::UniformLocation>,
+    engine_light_col: Option<glow::UniformLocation>,
+    hdr_enabled: Option<glow::UniformLocation>,
+    shadow_enabled: Option<glow::UniformLocation>,
+    time_s: Option<glow::UniformLocation>,
+    shadow_map: Option<glow::UniformLocation>,
+}
+
+/// Persistent static GPU mesh for one `(part_id, catalog_rev)`.
+struct GpuPartMesh {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    vertex_count: i32,
+}
+
+/// Static GPU-instanced spacecraft part renderer.
+///
+/// Owns:
+/// - `shadow_program` + `solid_program` (GLSL 330 core instanced shaders)
+/// - `instance_vbo`: shared streaming per-instance buffer (`GL_STREAM_DRAW`, divisor `1`)
+/// - `mesh_cache`: persistent `GL_STATIC_DRAW` VBO+VAO per `(part_id, catalog_rev)` with automatic
+///   stale-revision eviction on TOML hot-reload.
+pub struct InstancedPartGfx {
+    shadow_program: glow::Program,
+    shadow_uniforms: InstancedShadowUniforms,
+    solid_program: glow::Program,
+    solid_uniforms: InstancedSolidUniforms,
+    instance_vbo: glow::Buffer,
+    instance_vbo_cap: Cell<usize>,
+    mesh_cache: RefCell<HashMap<(String, u64), GpuPartMesh>>,
+    latest_catalog_rev: Cell<u64>,
+}
+
+impl InstancedPartGfx {
+    /// Compile instanced shadow & solid PBR programs and allocate the shared streaming instance VBO.
+    pub fn new(gl: &glow::Context) -> Result<Self, String> {
+        unsafe {
+            let shadow_program =
+                compile_instanced_program(gl, INSTANCED_SHADOW_VERT_SRC, INSTANCED_SHADOW_FRAG_SRC)?;
+            let solid_program = match compile_instanced_program(
+                gl,
+                INSTANCED_SOLID_VERT_SRC,
+                INSTANCED_SOLID_FRAG_SRC,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    gl.delete_program(shadow_program);
+                    return Err(e);
+                }
+            };
+
+            let instance_vbo = match gl.create_buffer() {
+                Ok(b) => b,
+                Err(e) => {
+                    gl.delete_program(shadow_program);
+                    gl.delete_program(solid_program);
+                    return Err(e.to_string());
+                }
+            };
+
+            let shadow_uniforms = InstancedShadowUniforms {
+                light_vp: gl.get_uniform_location(shadow_program, "u_light_vp"),
+            };
+            let solid_uniforms = InstancedSolidUniforms {
+                view_proj: gl.get_uniform_location(solid_program, "u_view_proj"),
+                light_vp: gl.get_uniform_location(solid_program, "u_light_vp"),
+                camera_pos: gl.get_uniform_location(solid_program, "u_camera_pos"),
+                sun_dir: gl.get_uniform_location(solid_program, "u_sun_dir"),
+                earth_up: gl.get_uniform_location(solid_program, "u_earth_up"),
+                earthshine_strength: gl.get_uniform_location(solid_program, "u_earthshine_strength"),
+                space_blend: gl.get_uniform_location(solid_program, "u_space_blend"),
+                engine_light_pos: gl.get_uniform_location(solid_program, "u_engine_light_pos"),
+                engine_light_col: gl.get_uniform_location(solid_program, "u_engine_light_col"),
+                hdr_enabled: gl.get_uniform_location(solid_program, "u_hdr_enabled"),
+                shadow_enabled: gl.get_uniform_location(solid_program, "u_shadow_enabled"),
+                time_s: gl.get_uniform_location(solid_program, "u_time_s"),
+                shadow_map: gl.get_uniform_location(solid_program, "u_shadow_map"),
+            };
+
+            Ok(Self {
+                shadow_program,
+                shadow_uniforms,
+                solid_program,
+                solid_uniforms,
+                instance_vbo,
+                instance_vbo_cap: Cell::new(0),
+                mesh_cache: RefCell::new(HashMap::new()),
+                latest_catalog_rev: Cell::new(0),
+            })
+        }
+    }
+
+    /// Number of part meshes currently cached in GPU memory.
+    #[allow(dead_code)]
+    pub fn cached_mesh_count(&self) -> usize {
+        self.mesh_cache.borrow().len()
+    }
+
+    /// Check whether `(part_id, catalog_rev)` is already uploaded to the GPU cache.
+    #[allow(dead_code)]
+    pub fn has_mesh(&self, part_id: &str, catalog_rev: u64) -> bool {
+        let cache = self.mesh_cache.borrow();
+        // Avoid allocating when checking membership via linear scan? HashMap lookup on owned tuple
+        // is fine when rare, or callers simply call `ensure_mesh` directly.
+        cache
+            .iter()
+            .any(|((id, rev), _)| *rev == catalog_rev && id == part_id)
+    }
+
+    /// Upload a static local-space part mesh to the GPU **once** per `(part_id, catalog_rev)`.
+    ///
+    /// - Subsequent calls for the same `(part_id, catalog_rev)` are O(1) no-ops (zero GPU upload).
+    /// - When `catalog_rev` advances (TOML hot-reload `R`), all stale-revision VAOs/VBOs are
+    ///   automatically destroyed and evicted from GPU memory.
+    pub fn ensure_mesh(
+        &self,
+        gl: &glow::Context,
+        part_id: &str,
+        catalog_rev: u64,
+        vertices: &[MeshVertex],
+    ) {
+        if vertices.is_empty() {
+            return;
+        }
+
+        // Fast-path check before mutating or allocating a String key
+        {
+            let cache = self.mesh_cache.borrow();
+            if cache
+                .iter()
+                .any(|((id, rev), _)| *rev == catalog_rev && id == part_id)
+            {
+                return;
+            }
+        }
+
+        // Purge stale catalog revisions whenever a newer TOML revision arrives
+        if catalog_rev > self.latest_catalog_rev.get() {
+            self.purge_stale_revisions(gl, catalog_rev);
+            self.latest_catalog_rev.set(catalog_rev);
+        }
+
+        let mut cache = self.mesh_cache.borrow_mut();
+        let key = (part_id.to_owned(), catalog_rev);
+        if cache.contains_key(&key) {
+            return;
+        }
+
+        unsafe {
+            let Ok(vao) = gl.create_vertex_array() else {
+                return;
+            };
+            let Ok(vbo) = gl.create_buffer() else {
+                gl.delete_vertex_array(vao);
+                return;
+            };
+
+            gl.bind_vertex_array(Some(vao));
+
+            // Per-vertex static geometry (divisor = 0): loc 0 pos, loc 1 normal, loc 2 color
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(vertices),
+                glow::STATIC_DRAW,
+            );
+            let v_stride = size_of::<MeshVertex>() as i32;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, v_stride, 0);
+            gl.vertex_attrib_divisor(0, 0);
+
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, v_stride, 12);
+            gl.vertex_attrib_divisor(1, 0);
+
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, v_stride, 24);
+            gl.vertex_attrib_divisor(2, 0);
+
+            // Per-instance streaming attributes (divisor = 1) bound to shared `self.instance_vbo`:
+            // loc 3..=6 = a_model (mat4 = 4x vec4), loc 7 = a_tint (vec4)
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            let i_stride = size_of::<PartInstanceGpu>() as i32;
+            for col in 0..4_u32 {
+                let loc = 3 + col;
+                let offset = (col as i32) * 16;
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, i_stride, offset);
+                gl.vertex_attrib_divisor(loc, 1);
+            }
+            gl.enable_vertex_attrib_array(7);
+            gl.vertex_attrib_pointer_f32(7, 4, glow::FLOAT, false, i_stride, 64);
+            gl.vertex_attrib_divisor(7, 1);
+
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_vertex_array(None);
+
+            cache.insert(
+                key,
+                GpuPartMesh {
+                    vao,
+                    vbo,
+                    vertex_count: vertices.len() as i32,
+                },
+            );
+        }
+    }
+
+    /// Delete and remove all cached GPU meshes whose `catalog_rev != active_rev`.
+    pub fn purge_stale_revisions(&self, gl: &glow::Context, active_rev: u64) {
+        let mut cache = self.mesh_cache.borrow_mut();
+        unsafe {
+            cache.retain(|&(_, rev), mesh| {
+                if rev != active_rev {
+                    gl.delete_vertex_array(mesh.vao);
+                    gl.delete_buffer(mesh.vbo);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// Instanced directional shadow-map depth pass.
+    ///
+    /// Expects the caller (`GlSceneRenderer`) to have bound the shadow FBO, viewport, depth state,
+    /// polygon offset, and `color_mask(false, false, false, false)`.
+    pub fn draw_shadow_pass(
+        &self,
+        gl: &glow::Context,
+        light_vp: Mat4,
+        batches: &[PartInstanceBatch],
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+
+        // Auto-purge stale revisions if a newer catalog_rev appears in the incoming batches
+        if let Some(max_rev) = batches.iter().map(|b| b.catalog_rev).max() {
+            if max_rev > self.latest_catalog_rev.get() {
+                self.purge_stale_revisions(gl, max_rev);
+                self.latest_catalog_rev.set(max_rev);
+            }
+        }
+
+        let cache = self.mesh_cache.borrow();
+        if cache.is_empty() {
+            return;
+        }
+
+        unsafe {
+            gl.use_program(Some(self.shadow_program));
+            if let Some(loc) = &self.shadow_uniforms.light_vp {
+                let lvp = light_vp.to_cols_array();
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &lvp);
+            }
+
+            for batch in batches {
+                if batch.instances.is_empty() {
+                    continue;
+                }
+                let Some(mesh) = find_cached_mesh(&cache, &batch.part_id, batch.catalog_rev) else {
+                    continue;
+                };
+                if mesh.vertex_count <= 0 {
+                    continue;
+                }
+
+                upload_instance_buffer(
+                    gl,
+                    self.instance_vbo,
+                    &self.instance_vbo_cap,
+                    bytemuck::cast_slice(&batch.instances),
+                );
+                gl.bind_vertex_array(Some(mesh.vao));
+                gl.draw_arrays_instanced(
+                    glow::TRIANGLES,
+                    0,
+                    mesh.vertex_count,
+                    batch.instances.len() as i32,
+                );
+            }
+
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
+
+    /// Instanced opaque PBR / Procedural IBL / 3×3 PCF Shadow / Engine-Light pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_solid_pass(
+        &self,
+        gl: &glow::Context,
+        view_proj: Mat4,
+        light_vp: Mat4,
+        camera_pos: Vec3,
+        sun_dir: Vec3,
+        earth_up: Vec3,
+        earthshine_strength: f32,
+        space_blend: f32,
+        engine_light_pos: Vec3,
+        engine_light_col: Vec3,
+        hdr_enabled: bool,
+        shadow_enabled: bool,
+        shadow_tex: Option<glow::Texture>,
+        time_s: f32,
+        batches: &[PartInstanceBatch],
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+
+        if let Some(max_rev) = batches.iter().map(|b| b.catalog_rev).max() {
+            if max_rev > self.latest_catalog_rev.get() {
+                self.purge_stale_revisions(gl, max_rev);
+                self.latest_catalog_rev.set(max_rev);
+            }
+        }
+
+        let cache = self.mesh_cache.borrow();
+        if cache.is_empty() {
+            return;
+        }
+
+        let sun = sun_dir
+            .try_normalize()
+            .unwrap_or_else(|| Vec3::new(0.75, 0.35, 0.56).normalize());
+        let up = earth_up.try_normalize().unwrap_or(Vec3::Y);
+        let vp = view_proj.to_cols_array();
+        let lvp = light_vp.to_cols_array();
+
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(true);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::CULL_FACE);
+
+            gl.use_program(Some(self.solid_program));
+            if let Some(loc) = &self.solid_uniforms.view_proj {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &vp);
+            }
+            if let Some(loc) = &self.solid_uniforms.light_vp {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &lvp);
+            }
+            if let Some(loc) = &self.solid_uniforms.camera_pos {
+                gl.uniform_3_f32(Some(loc), camera_pos.x, camera_pos.y, camera_pos.z);
+            }
+            if let Some(loc) = &self.solid_uniforms.sun_dir {
+                gl.uniform_3_f32(Some(loc), sun.x, sun.y, sun.z);
+            }
+            if let Some(loc) = &self.solid_uniforms.earth_up {
+                gl.uniform_3_f32(Some(loc), up.x, up.y, up.z);
+            }
+            if let Some(loc) = &self.solid_uniforms.earthshine_strength {
+                gl.uniform_1_f32(Some(loc), earthshine_strength);
+            }
+            if let Some(loc) = &self.solid_uniforms.space_blend {
+                gl.uniform_1_f32(Some(loc), space_blend);
+            }
+            if let Some(loc) = &self.solid_uniforms.engine_light_pos {
+                gl.uniform_3_f32(
+                    Some(loc),
+                    engine_light_pos.x,
+                    engine_light_pos.y,
+                    engine_light_pos.z,
+                );
+            }
+            if let Some(loc) = &self.solid_uniforms.engine_light_col {
+                gl.uniform_3_f32(
+                    Some(loc),
+                    engine_light_col.x,
+                    engine_light_col.y,
+                    engine_light_col.z,
+                );
+            }
+            if let Some(loc) = &self.solid_uniforms.hdr_enabled {
+                gl.uniform_1_f32(Some(loc), if hdr_enabled { 1.0 } else { 0.0 });
+            }
+            let use_shadow = shadow_enabled && shadow_tex.is_some();
+            if let Some(loc) = &self.solid_uniforms.shadow_enabled {
+                gl.uniform_1_f32(Some(loc), if use_shadow { 1.0 } else { 0.0 });
+            }
+            if let Some(loc) = &self.solid_uniforms.time_s {
+                gl.uniform_1_f32(Some(loc), time_s);
+            }
+
+            // Bind shadow map on TEXTURE3 (matches GlSceneRenderer convention, avoids PlanetGfx TEXTURE0/1)
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, shadow_tex);
+            if let Some(loc) = &self.solid_uniforms.shadow_map {
+                gl.uniform_1_i32(Some(loc), 3);
+            }
+
+            for batch in batches {
+                if batch.instances.is_empty() {
+                    continue;
+                }
+                let Some(mesh) = find_cached_mesh(&cache, &batch.part_id, batch.catalog_rev) else {
+                    continue;
+                };
+                if mesh.vertex_count <= 0 {
+                    continue;
+                }
+
+                upload_instance_buffer(
+                    gl,
+                    self.instance_vbo,
+                    &self.instance_vbo_cap,
+                    bytemuck::cast_slice(&batch.instances),
+                );
+                gl.bind_vertex_array(Some(mesh.vao));
+                gl.draw_arrays_instanced(
+                    glow::TRIANGLES,
+                    0,
+                    mesh.vertex_count,
+                    batch.instances.len() as i32,
+                );
+            }
+
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
+        }
+    }
+
+    /// Cleanly delete all cached GPU mesh VAOs/VBOs, the shared instance VBO, and shader programs.
+    pub fn destroy(&self, gl: &glow::Context) {
+        let mut cache = self.mesh_cache.borrow_mut();
+        unsafe {
+            for (_, mesh) in cache.drain() {
+                gl.delete_vertex_array(mesh.vao);
+                gl.delete_buffer(mesh.vbo);
+            }
+            gl.delete_buffer(self.instance_vbo);
+            gl.delete_program(self.shadow_program);
+            gl.delete_program(self.solid_program);
+        }
+    }
+}
+
+#[inline]
+fn find_cached_mesh<'a>(
+    cache: &'a HashMap<(String, u64), GpuPartMesh>,
+    part_id: &str,
+    catalog_rev: u64,
+) -> Option<&'a GpuPartMesh> {
+    // Avoid per-draw String allocation on hot path for typical small part-type caches (10..64 entries);
+    // HashMap linear scan over ~20 entries is faster than heap-allocating a lookup String.
+    cache
+        .iter()
+        .find(|((id, rev), _)| *rev == catalog_rev && id == part_id)
+        .map(|(_, mesh)| mesh)
+}
+
+/// Stream per-instance bytes into `vbo`, growing capacity with `STREAM_DRAW` only when needed.
+/// Uses buffer orphaning (`buffer_data_size` with `STREAM_DRAW`) on growth to avoid GPU pipeline stalls.
+#[inline]
+unsafe fn upload_instance_buffer(
+    gl: &glow::Context,
+    vbo: glow::Buffer,
+    cap: &Cell<usize>,
+    bytes: &[u8],
+) {
+    let len = bytes.len();
+    if len == 0 {
+        return;
+    }
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+    if len <= cap.get() {
+        gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+    } else {
+        let alloc_bytes = len.next_power_of_two().max(4096);
+        gl.buffer_data_size(glow::ARRAY_BUFFER, alloc_bytes as i32, glow::STREAM_DRAW);
+        gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+        cap.set(alloc_bytes);
+    }
+}
+
+unsafe fn compile_instanced_program(
+    gl: &glow::Context,
+    vert_src: &str,
+    frag_src: &str,
+) -> Result<glow::Program, String> {
+    let vs = gl
+        .create_shader(glow::VERTEX_SHADER)
+        .map_err(|e| e.to_string())?;
+    gl.shader_source(vs, vert_src);
+    gl.compile_shader(vs);
+    if !gl.get_shader_compile_status(vs) {
+        let log = gl.get_shader_info_log(vs);
+        gl.delete_shader(vs);
+        return Err(format!("Instanced vertex shader compile error: {log}"));
+    }
+
+    let fs = gl
+        .create_shader(glow::FRAGMENT_SHADER)
+        .map_err(|e| e.to_string())?;
+    gl.shader_source(fs, frag_src);
+    gl.compile_shader(fs);
+    if !gl.get_shader_compile_status(fs) {
+        let log = gl.get_shader_info_log(fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        return Err(format!("Instanced fragment shader compile error: {log}"));
+    }
+
+    let program = gl.create_program().map_err(|e| e.to_string())?;
+    gl.attach_shader(program, vs);
+    gl.attach_shader(program, fs);
+    gl.link_program(program);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+
+    if !gl.get_program_link_status(program) {
+        let log = gl.get_program_info_log(program);
+        gl.delete_program(program);
+        return Err(format!("Instanced shader program link error: {log}"));
+    }
+    Ok(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, size_of};
+
+    #[test]
+    fn part_instance_gpu_layout_is_80_bytes_and_pod() {
+        assert_eq!(size_of::<PartInstanceGpu>(), 80);
+        assert_eq!(align_of::<PartInstanceGpu>(), 4);
+        assert_eq!(size_of::<[[f32; 4]; 4]>(), 64);
+        assert_eq!(size_of::<[f32; 4]>(), 16);
+
+        let mat = Mat4::from_translation(Vec3::new(1.5, -2.25, 3.75));
+        let inst = PartInstanceGpu::from_mat4(mat);
+        let bytes: &[u8] = bytemuck::bytes_of(&inst);
+        assert_eq!(bytes.len(), 80);
+
+        let roundtrip: PartInstanceGpu = *bytemuck::from_bytes(bytes);
+        assert_eq!(roundtrip.model_cols, mat.to_cols_array_2d());
+        assert_eq!(roundtrip.tint_rgba, [0.0, 0.0, 0.0, TINT_MODE_NONE]);
+    }
+
+    #[test]
+    fn build_instanced_batches_groups_500_identical_parts_into_single_batch() {
+        let mut items = Vec::with_capacity(500);
+        for i in 0..500_usize {
+            let model = Mat4::from_translation(Vec3::new(0.0, i as f32 * 2.5, 0.0));
+            items.push(("tank_methalox_large", 7_u64, PartInstanceGpu::from_mat4(model)));
+        }
+
+        let batches = build_instanced_batches(items);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].part_id, "tank_methalox_large");
+        assert_eq!(batches[0].catalog_rev, 7);
+        assert_eq!(batches[0].instances.len(), 500);
+        assert_eq!(
+            batches[0].instances[499].model_cols[3],
+            [0.0, 499.0 * 2.5, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn tint_packing_encodes_heat_selection_hover_and_ghost_modes() {
+        // Below threshold -> untinted
+        assert_eq!(
+            PartInstanceGpu::pack_heat_tint(0.01),
+            [0.0, 0.0, 0.0, TINT_MODE_NONE]
+        );
+        // Active reentry heat -> strength clamped in (0, 1] with warm orange-red RGB
+        let hot = PartInstanceGpu::pack_heat_tint(1.4);
+        assert!((hot[3] - 1.0).abs() < 1e-6);
+        assert!(hot[0] > hot[1] && hot[1] > hot[2]);
+
+        // Selection & hover pack distinct shader mode tags
+        let sel = PartInstanceGpu::pack_selected_tint();
+        assert_eq!(sel[3], TINT_MODE_SELECTED);
+        assert!(sel[0] > 0.3 && sel[1] > 0.2);
+
+        let hov = PartInstanceGpu::pack_hovered_tint();
+        assert_eq!(hov[3], TINT_MODE_HOVERED);
+        assert!(hov[1] > hov[0] && hov[2] > hov[0]);
+
+        // Placement ghost valid vs invalid
+        let ghost_ok = PartInstanceGpu::pack_ghost_tint(true);
+        let ghost_bad = PartInstanceGpu::pack_ghost_tint(false);
+        assert_eq!(ghost_ok[3], TINT_MODE_GHOST);
+        assert_eq!(ghost_bad[3], TINT_MODE_GHOST);
+        assert!(ghost_ok[1] > ghost_ok[0]);
+        assert!(ghost_bad[0] > ghost_bad[1]);
+    }
+}

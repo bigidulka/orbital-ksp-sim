@@ -5,8 +5,10 @@ use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 use std::mem::size_of;
 
-const EARTH_TEX_W: i32 = 2048;
-const EARTH_TEX_H: i32 = 1024;
+const EARTH_TEX_W: i32 = 4096;
+const EARTH_TEX_H: i32 = 2048;
+const SPHERE_LON_SEGS: usize = 128;
+const SPHERE_LAT_SEGS: usize = 64;
 const CLIPMAP_SECTORS: usize = 64;
 const CLIPMAP_RINGS: usize = 42;
 const CLIPMAP_MAX_ALT_M: f32 = 75_000.0;
@@ -330,7 +332,7 @@ void main() {
 }
 "#;
 
-/// Fullscreen triangle vertex shader for one-time startup baking of 2048x1024 Earth textures.
+/// Fullscreen triangle vertex shader for one-time startup baking of 4096x2048 Earth textures.
 const EARTH_BAKE_VERT_SRC: &str = r#"#version 330 core
 out vec2 v_uv;
 
@@ -346,7 +348,7 @@ void main() {
 }
 "#;
 
-/// One-time startup GPU bake shader generating two 2048x1024 equirectangular RGBA8 maps:
+/// One-time startup GPU bake shader generating two 4096x2048 equirectangular RGBA8 maps:
 /// - out_albedo (attachment 0): RGB = continents/biomes/bathymetry/mountains/polar ice, A = land_mask
 /// - out_aux    (attachment 1): R = cloud density, G = night city lights, B = elevation 0..1, A = ocean roughness
 const EARTH_BAKE_FRAG_SRC: &str = r#"#version 330 core
@@ -633,8 +635,10 @@ void main() {
 }
 "#;
 
-/// Ultra-fast Earth fragment shader: samples the two pre-baked 2048x1024 GPU textures
-/// (zero 3D Simplex noise per pixel -> 5-10x faster on Intel iGPU!).
+/// High-resolution Earth fragment shader: samples the two pre-baked 4096x2048 anisotropic GPU
+/// textures and overlays distance-adaptive 2-octave spherical procedural micro-detail when viewing
+/// Earth up close from LEO (100–400 km) so continents, coastlines, and cumulus cloud tops stay
+/// tack-sharp instead of showing magnified texels.
 const EARTH_FRAG_SRC: &str = r#"#version 330 core
 in vec3 v_local_dir;
 in vec3 v_world_normal;
@@ -647,6 +651,7 @@ uniform vec3 u_sun_dir;
 uniform float u_time_s;
 uniform mat3 u_body_basis;
 uniform float u_atmo_strength;
+uniform float u_radius;
 
 out vec4 frag_color;
 
@@ -659,14 +664,60 @@ vec2 dir_to_equirect(vec3 d) {
     return vec2(u, v);
 }
 
+// Fast branchless 3D value noise for LEO proximity detail (land ridges + wispy cumulus cloud tops)
+float hash31(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    float nxy0 = mix(nx00, nx10, f.y);
+    float nxy1 = mix(nx01, nx11, f.y);
+    return mix(nxy0, nxy1, f.z);
+}
+
+// 2 fast octaves of crisp spherical high-frequency noise (zero seam at poles or prime meridian)
+float fbm2_detail(vec3 p) {
+    float n1 = vnoise3(p);
+    float n2 = vnoise3(p * 2.13 + vec3(13.7, -9.2, 5.4));
+    return n1 * 0.62 + n2 * 0.38;
+}
+
 void main() {
     vec3 local_n = normalize(v_local_dir);
     vec3 world_n = normalize(v_world_normal);
-    vec3 view_dir = normalize(u_camera_pos - v_world_pos);
+    vec3 to_cam = u_camera_pos - v_world_pos;
+    float cam_dist = length(to_cam);
+    vec3 view_dir = to_cam / max(cam_dist, 1e-4);
     vec3 sun_dir = normalize(u_sun_dir);
 
     float ndotl = dot(world_n, sun_dir);
     float ndotv = max(dot(world_n, view_dir), 0.0);
+
+    // Distance-adaptive LEO proximity weight: 0 in distant Map view -> 1 in 100-400 km low orbit!
+    float prox_w = smoothstep(2.2, 0.25, cam_dist / max(u_radius, 1.0));
+    // Pixel-footprint anti-aliasing guard so procedural micro-detail never shimmers at grazing limbs
+    float dir_fw = max(length(fwidth(local_n)), 1e-5);
+    float aa_detail = 1.0 - smoothstep(0.0045, 0.016, dir_fw);
+    float detail_w = prox_w * aa_detail;
 
     // Equirectangular UV lookup with seamless horizontal wrap (prevent derivative spike across atan seam)
     vec2 uv = dir_to_equirect(local_n);
@@ -683,17 +734,45 @@ void main() {
     float elev_01 = aux_s.b;
     float wave_rough = max(aux_s.a, 0.10);
 
-    // Subtle elevation bump normal from pre-baked elevation gradient (2 extra fast texture taps on sunlit land)
+    // Local tangent basis for elevation & close-orbit micro-relief normals
+    vec3 t_up = abs(local_n.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t_e = normalize(cross(t_up, local_n));
+    vec3 t_n = cross(local_n, t_e);
+
+    // Distance-adaptive procedural land/coastline detail overlay in LEO (kills blurred magnified texels!)
+    float detail_land_grad_e = 0.0;
+    float detail_land_grad_n = 0.0;
+    if (detail_w > 0.01 && land_mask > 0.04) {
+        float dl_c = fbm2_detail(local_n * 92.0 + vec3(4.1, -2.7, 8.3));
+        float dl_fine = vnoise3(local_n * 245.0 - vec3(6.3, 1.9, -4.8));
+        float ridge = 1.0 - abs(dl_c * 2.0 - 1.0);
+        float mtn_factor = smoothstep(0.46, 0.78, elev_01);
+        // Subtle coastline micro-variation where land meets shallow reefs
+        float coast_band = land_mask * (1.0 - land_mask) * 4.0;
+        float land_mod = ((dl_c - 0.5) * 0.24 + (dl_fine - 0.5) * 0.14 + (ridge - 0.5) * 0.18 * mtn_factor)
+                       * detail_w * land_mask;
+        surface_albedo *= clamp(1.0 + land_mod, 0.72, 1.32);
+        // Crisp rocky ridge & coastline micro-relief
+        float eps = 0.0018;
+        float dl_e = fbm2_detail(normalize(local_n + t_e * eps) * 92.0 + vec3(4.1, -2.7, 8.3));
+        float dl_n = fbm2_detail(normalize(local_n + t_n * eps) * 92.0 + vec3(4.1, -2.7, 8.3));
+        float relief_amp = detail_w * land_mask * (0.28 + 0.55 * mtn_factor + 0.25 * coast_band);
+        detail_land_grad_e = (dl_c - dl_e) * relief_amp;
+        detail_land_grad_n = (dl_c - dl_n) * relief_amp;
+    }
+
+    // Subtle elevation bump normal from pre-baked 4096x2048 elevation gradient + LEO micro-relief
     vec3 shaded_n = world_n;
     if (land_mask > 0.15 && ndotl > -0.15) {
-        vec2 texel = vec2(1.0 / 2048.0, 1.0 / 1024.0);
+        vec2 texel = vec2(1.0 / 4096.0, 1.0 / 2048.0);
         float e_r = textureGrad(u_aux_tex, vec2(uv.x + texel.x, uv.y), duv_dx, duv_dy).b;
         float e_u = textureGrad(u_aux_tex, vec2(uv.x, clamp(uv.y + texel.y, 0.001, 0.999)), duv_dx, duv_dy).b;
-        vec3 t_up = abs(local_n.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        vec3 t_e = normalize(cross(t_up, local_n));
-        vec3 t_n = cross(local_n, t_e);
-        float bump_scale = land_mask * (1.0 + 2.1 * smoothstep(0.48, 0.78, elev_01));
-        vec3 local_bumped = normalize(local_n + (t_e * (elev_01 - e_r) + t_n * (elev_01 - e_u)) * bump_scale);
+        float bump_scale = land_mask * (1.1 + 2.4 * smoothstep(0.48, 0.78, elev_01));
+        vec3 local_bumped = normalize(
+            local_n
+            + t_e * ((elev_01 - e_r) * bump_scale + detail_land_grad_e)
+            + t_n * ((elev_01 - e_u) * bump_scale + detail_land_grad_n)
+        );
         shaded_n = normalize(u_body_basis * local_bumped);
     }
 
@@ -701,6 +780,26 @@ void main() {
     float cloud_shift = u_time_s * 0.0022;
     vec2 cloud_uv = vec2(uv.x + cloud_shift, uv.y);
     float clouds = u_atmo_strength * textureGrad(u_aux_tex, cloud_uv, duv_dx, duv_dy).r;
+
+    // Distance-adaptive procedural wispy cumulus cloud-top detail in LEO (100-400 km)!
+    float cloud_top_relief = 0.0;
+    if (detail_w > 0.01 && u_atmo_strength > 0.1 && clouds > 0.015) {
+        // Rotate local_n by the exact same longitudinal drift as cloud_uv so detail stays locked to cloud fronts!
+        float drift_rad = -cloud_shift * 6.28318530718;
+        float cd = cos(drift_rad);
+        float sd = sin(drift_rad);
+        vec3 cloud_dir = vec3(local_n.x * cd - local_n.z * sd, local_n.y, local_n.x * sd + local_n.z * cd);
+
+        float dc_macro = fbm2_detail(cloud_dir * 78.0 + vec3(-3.5, 6.2, 2.8));
+        float dc_wisp  = vnoise3(cloud_dir * 215.0 + vec3(dc_macro * 1.4, -dc_macro * 1.1, 4.7));
+        float detail_cloud = dc_macro * 0.62 + dc_wisp * 0.38;
+
+        // Carve feathery cumulus edges and crisp bright billowing cloud tops without blurring macro fronts
+        float edge_env = smoothstep(0.02, 0.36, clouds) * (1.0 - smoothstep(0.72, 0.98, clouds) * 0.55);
+        float eroded = clouds + (detail_cloud - 0.50) * 0.46 * edge_env * detail_w;
+        clouds = clamp(smoothstep(0.04, 0.94, eroded), 0.0, 1.0);
+        cloud_top_relief = (detail_cloud - 0.48) * 0.24 * detail_w * smoothstep(0.18, 0.78, clouds);
+    }
 
     float cloud_shadow = 0.0;
     if (u_atmo_strength > 0.5 && ndotl > -0.05) {
@@ -744,7 +843,7 @@ void main() {
     // Composite Animated Clouds (calibrated below 0.90 so clouds look crisp white without blowing out bloom)
     float cloud_lit = smoothstep(-0.18, 0.88, ndotl);
     vec3 cloud_albedo = mix(vec3(0.86, 0.89, 0.93), vec3(1.0, 0.52, 0.24), twilight * 0.82);
-    vec3 cloud_col = cloud_albedo * (0.012 + 0.96 * cloud_lit) + city_glow * 0.12;
+    vec3 cloud_col = cloud_albedo * (0.012 + (0.96 + cloud_top_relief) * cloud_lit) + city_glow * 0.12;
     vec3 composite = mix(lit_surface + city_glow, cloud_col, clouds * 0.92);
 
     // Atmospheric Rayleigh Horizon / Sharper Orbital Limb Scattering
@@ -1536,11 +1635,11 @@ impl PlanetGfx {
             // 1. Empty VAO for fullscreen sky dome & texture bake triangles
             let sky_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
 
-            // 2. Startup GPU Texture Baking: 2048x1024 RGBA8 earth_albedo_tex + earth_aux_tex
+            // 2. Startup GPU Texture Baking: 4096x2048 RGBA8 earth_albedo_tex + earth_aux_tex (8x anisotropic)
             let (earth_albedo_tex, earth_aux_tex) = bake_earth_textures(gl, sky_vao)?;
 
             // 3. Static high-tessellation unit sphere VAO/VBO/EBO (128x64 = 16,384 tris, built ONCE)
-            let (sphere_verts, sphere_indices) = build_unit_sphere(128, 64);
+            let (sphere_verts, sphere_indices) = build_unit_sphere(SPHERE_LON_SEGS, SPHERE_LAT_SEGS);
             let sphere_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
             let sphere_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
             let sphere_ebo = gl.create_buffer().map_err(|e| e.to_string())?;
@@ -2030,7 +2129,8 @@ impl PlanetGfx {
     }
 }
 
-/// Bake the two 2048x1024 RGBA8 equirectangular Earth textures ONCE on the GPU via an offscreen FBO.
+/// Bake the two 4096x2048 RGBA8 equirectangular Earth textures ONCE on the GPU via an offscreen FBO.
+/// Enables hardware anisotropic filtering (up to 8x) when supported by the GL driver.
 /// Saves and restores previous FBO binding, viewport, and scissor/depth/blend state cleanly!
 unsafe fn bake_earth_textures(
     gl: &glow::Context,
@@ -2046,6 +2146,22 @@ unsafe fn bake_earth_textures(
     let prev_depth = gl.is_enabled(glow::DEPTH_TEST);
     let prev_blend = gl.is_enabled(glow::BLEND);
     let prev_cull = gl.is_enabled(glow::CULL_FACE);
+
+    let aniso_level = {
+        let exts = gl.supported_extensions();
+        if exts.contains("GL_EXT_texture_filter_anisotropic")
+            || exts.contains("GL_ARB_texture_filter_anisotropic")
+        {
+            let max_aniso = gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+            if max_aniso.is_finite() && max_aniso > 1.0 {
+                Some(max_aniso.clamp(1.0, 8.0))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
 
     let create_rgba8_tex = || -> Result<glow::Texture, String> {
         let tex = gl.create_texture().map_err(|e| e.to_string())?;
@@ -2077,6 +2193,9 @@ unsafe fn bake_earth_textures(
             glow::TEXTURE_WRAP_T,
             glow::CLAMP_TO_EDGE as i32,
         );
+        if let Some(aniso) = aniso_level {
+            gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, aniso);
+        }
         Ok(tex)
     };
 

@@ -105,6 +105,7 @@ pub struct OrbitalSimApp {
     ascent_helper_user_toggled: bool,
     show_telemetry_card: bool,
     show_maneuver_planner: bool,
+    show_fleet_docking: bool,
     target_orbit_alt_m: f64,
     last_event_seq: u64,
     mission_summary_open: bool,
@@ -172,6 +173,7 @@ impl OrbitalSimApp {
             ascent_helper_user_toggled: false,
             show_telemetry_card: false,
             show_maneuver_planner: false,
+            show_fleet_docking: false,
             target_orbit_alt_m: 135_000.0,
             last_event_seq: 0,
             mission_summary_open: false,
@@ -1814,6 +1816,30 @@ impl OrbitalSimApp {
                                 world.toggle_rcs();
                                 ui_clicked = true;
                             }
+                            if draw_toolbar_icon(
+                                ui,
+                                "SOL",
+                                world.solar_deployed,
+                                KSP_AMBER,
+                                "Deploy / Retract Solar Arrays (charges EC in sunlight, zero in eclipse)",
+                            )
+                            .clicked()
+                            {
+                                world.toggle_solar_panels();
+                                ui_clicked = true;
+                            }
+                            if draw_toolbar_icon(
+                                ui,
+                                "DCK",
+                                self.show_fleet_docking || telem.tracked_vessel_count > 1,
+                                KSP_GREEN,
+                                "Fleet, Rendezvous & Docking Control",
+                            )
+                            .clicked()
+                            {
+                                self.show_fleet_docking = !self.show_fleet_docking;
+                                ui_clicked = true;
+                            }
                             if telem.has_landing_legs {
                                 if draw_toolbar_icon(
                                     ui,
@@ -2171,6 +2197,152 @@ impl OrbitalSimApp {
                                         ui_clicked = true;
                                     }
                                 });
+                            }
+                        });
+                });
+        }
+
+        // 6c. Persistent Multi-Vessel Fleet, Solar Power & Rendezvous/Docking Drawer
+        if self.show_fleet_docking {
+            egui::Area::new(egui::Id::new("ksp_fleet_docking_card"))
+                .anchor(
+                    Align2::LEFT_TOP,
+                    Vec2::new(102.0, 82.0),
+                )
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL_BG)
+                        .stroke(Stroke::new(1.2_f32, KSP_GREEN))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(254.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(
+                                    egui::RichText::new("FLEET · POWER · DOCKING")
+                                        .color(KSP_GREEN),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        self.show_fleet_docking = false;
+                                        ui_clicked = true;
+                                    }
+                                });
+                            });
+                            ui.separator();
+
+                            // Electrical power / Earth eclipse status
+                            let pw = telem.power;
+                            let ec_pct = if pw.ec_capacity > 1e-3 {
+                                (pw.ec_stored / pw.ec_capacity * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                100.0
+                            };
+                            let sun_lbl = if pw.in_eclipse { "ECLIPSE" } else { "SUNLIT" };
+                            let sun_col = if pw.in_eclipse { KSP_AMBER } else { KSP_CYAN };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "EC {:4.0}% ({:+.1} W)",
+                                        ec_pct, pw.ec_net_w
+                                    ))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(if pw.powered { TEXT_BRIGHT } else { KSP_RED }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(sun_lbl)
+                                        .monospace()
+                                        .strong()
+                                        .size(9.5)
+                                        .color(sun_col),
+                                );
+                            });
+                            ui.separator();
+
+                            // Spawn LEO target station for instant Rendezvous & Docking practice
+                            if ui.button("+ Spawn LEO Station (135 km)").clicked() {
+                                let _ = world.spawn_leo_station(135_000.0, 0.03);
+                                ui_clicked = true;
+                            }
+
+                            // Tracked vessels list (switch control or target!)
+                            let active_id = world.universe.active_vessel_id;
+                            let target_id = world.universe.target_vessel_id;
+                            let vessel_rows: Vec<(u64, String, String, bool)> = world
+                                .universe
+                                .vessels
+                                .iter()
+                                .map(|v| (v.id, v.vessel.name.clone(), v.body_id.clone(), v.is_booster))
+                                .collect();
+                            let mut switch_req: Option<u64> = None;
+                            let mut target_req: Option<Option<u64>> = None;
+                            for (vid, vname, b_id, is_b) in vessel_rows {
+                                let is_act = vid == active_id;
+                                let is_tgt = target_id == Some(vid);
+                                ui.horizontal(|ui| {
+                                    let tag = if is_act {
+                                        "*"
+                                    } else if is_b {
+                                        "B"
+                                    } else {
+                                        "O"
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!("[{tag}] {vname} ({b_id})"))
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(if is_act { KSP_GREEN } else { TEXT_BRIGHT }),
+                                    );
+                                    if !is_act {
+                                        if ui.small_button("Fly").clicked() {
+                                            switch_req = Some(vid);
+                                        }
+                                        if ui
+                                            .selectable_label(is_tgt, "Tgt")
+                                            .clicked()
+                                        {
+                                            target_req = Some(if is_tgt { None } else { Some(vid) });
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(vid) = switch_req {
+                                let _ = world.switch_to_vessel(vid);
+                                ui_clicked = true;
+                            }
+                            if let Some(t) = target_req {
+                                world.universe.target_vessel_id = t;
+                                ui_clicked = true;
+                            }
+
+                            // Rendezvous readout + physical Docking button
+                            if let Some(rdv) = telem.rendezvous {
+                                ui.separator();
+                                ui.monospace(
+                                    egui::RichText::new(format!(
+                                        "Dist: {:7.1} m  RelV: {:5.2} m/s\nClose:{:7.1} m  T-{:.0}s",
+                                        rdv.current_distance_m,
+                                        rdv.relative_speed_m_s,
+                                        rdv.closest_approach_m,
+                                        rdv.time_to_closest_s
+                                    ))
+                                    .size(9.8)
+                                    .color(KSP_CYAN),
+                                );
+                                let dock_btn = egui::Button::new(
+                                    egui::RichText::new(if rdv.docking_ready {
+                                        "MAGNETIC DOCK NOW"
+                                    } else {
+                                        "Dock (<25m & <2m/s)"
+                                    })
+                                    .strong()
+                                    .size(10.0),
+                                );
+                                if ui.add_enabled(rdv.docking_ready, dock_btn).clicked() {
+                                    let _ = world.try_dock_with_target();
+                                    ui_clicked = true;
+                                }
                             }
                         });
                 });
@@ -2866,12 +3038,18 @@ impl eframe::App for OrbitalSimApp {
                     };
 
                 let renderer_arc = self.gl_renderer.clone();
+                let catalog_arc = self.catalog.clone();
                 let cb = egui::PaintCallback {
                     rect,
                     callback: Arc::new(eframe::egui_glow::CallbackFn::new(
                         move |_info, painter| {
                             if let Ok(guard) = renderer_arc.lock() {
                                 if let Some(renderer) = guard.as_ref() {
+                                    renderer.prepare_instanced_meshes(
+                                        painter.gl(),
+                                        &scene_geo,
+                                        &catalog_arc,
+                                    );
                                     renderer.paint_with_planet(
                                         painter.gl(),
                                         &scene_geo,

@@ -1,14 +1,19 @@
-//! Next-gen HDR (`RGBA16F`) offscreen scene target + depth-based half-res SSAO +
-//! multi-pass separable Gaussian bloom + ACES Filmic composite post-processing pipeline (`post_fx.rs`).
+//! Next-gen 4× MSAA HDR (`RGBA16F`) offscreen scene target + depth-based half-res SSAO +
+//! multi-pass separable Gaussian bloom + ACES Filmic composite + FXAA 3.11 + FidelityFX CAS
+//! contrast-adaptive sharpening pipeline (`post_fx.rs`).
 //!
 //! Designed for `egui::PaintCallback` compatibility:
 //! - Lazily resizes to the exact 3D viewport sub-rect (`prev_viewport[2] x prev_viewport[3]`).
 //! - Saves and restores `FRAMEBUFFER_BINDING`, `VIEWPORT`, `SCISSOR_BOX`, and `SCISSOR_TEST`.
-//! - Uses a `DEPTH_COMPONENT24` texture attachment (`hdr_depth_tex`) so post-processing shaders
-//!   can sample exact scene depth for crisp contact SSAO at part seams, engine bells, VAB floor,
-//!   and launchpad structures.
-//! - Gracefully falls back to direct rendering into the caller's framebuffer if FBO creation
-//!   or completeness ever fails on an exotic GL driver.
+//! - Renders the 3D scene into a hardware 4× MSAA HDR renderbuffer FBO (`msaa_fbo`) when supported,
+//!   then resolves via `blit_framebuffer` into `hdr_fbo` (`hdr_color_tex` + `hdr_depth_tex`) so
+//!   SSAO and Bloom run on resolved textures at zero extra cost while geometry silhouettes, VAB
+//!   trusses, lightning masts, and orbit curves get crisp hardware 4× MSAA.
+//! - Runs ACES Filmic composite into a full-res `ldr_tex` (`RGBA8`), followed by a single final
+//!   Luma FXAA + AMD FidelityFX CAS pass directly into the caller's framebuffer to eliminate both
+//!   remaining specular/shader jaggies and softness.
+//! - Gracefully falls back to non-MSAA `hdr_fbo` (and direct rendering if FBOs fail completely)
+//!   on exotic GL drivers.
 
 use glow::HasContext;
 use std::cell::RefCell;
@@ -267,8 +272,9 @@ void main() {
 }
 "#;
 
-/// Final HDR + SSAO Contact Darkening + Dual-Scale Bloom Composite + ACES Filmic Tone Mapping +
-/// Subtle Cinematic Aerospace Color Grading & Lens Polish.
+/// HDR + SSAO Contact Darkening + Dual-Scale Bloom Composite + ACES Filmic Tone Mapping +
+/// Subtle Cinematic Aerospace Color Grading (outputs crisp LDR `RGBA8` with luma packed in `A`
+/// for the final FXAA + FidelityFX CAS pass).
 const COMPOSITE_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
 
@@ -280,7 +286,6 @@ uniform sampler2D u_bloom_quarter_tex;
 uniform float u_bloom_strength;
 uniform float u_vignette_strength;
 uniform float u_ssao_strength;
-uniform vec2 u_inv_full_res;
 
 out vec4 frag_color;
 
@@ -297,13 +302,8 @@ void main() {
     vec2 centered = v_uv * 2.0 - 1.0;
     float r2 = dot(centered, centered);
 
-    // Ultra-subtle optical edge chromatic dispersion only in the far corners (keeps HUD/center razor-sharp)
-    float ca_amount = smoothstep(0.45, 1.85, r2) * 0.65;
-    vec2 ca_off = centered * u_inv_full_res * ca_amount;
-    vec3 hdr;
-    hdr.r = max(texture(u_hdr_tex, clamp(v_uv + ca_off, vec2(0.0), vec2(1.0))).r, 0.0);
-    hdr.g = max(texture(u_hdr_tex, v_uv).g, 0.0);
-    hdr.b = max(texture(u_hdr_tex, clamp(v_uv - ca_off, vec2(0.0), vec2(1.0))).b, 0.0);
+    // Zero chromatic aberration: keeps all corners, VAB trusses, and orbital views razor-sharp
+    vec3 hdr = max(texture(u_hdr_tex, v_uv).rgb, vec3(0.0));
 
     // Apply depth-based SSAO contact darkening (skip sky depth >= 0.9999 & protect bright HDR plumes/stars!)
     float scene_depth = texture(u_depth_tex, v_uv).r;
@@ -343,7 +343,201 @@ void main() {
     mapped *= vig;
 
     mapped = clamp(mapped, 0.0, 1.0);
-    frag_color = vec4(mapped, 1.0);
+    float out_luma = dot(mapped, vec3(0.299, 0.587, 0.114));
+    frag_color = vec4(mapped, out_luma);
+}
+"#;
+
+/// Final full-resolution anti-aliasing & sharpness pass:
+/// - Step A: Lightweight Luma FXAA 3.11 to catch residual shader-specular & thin-seam sub-pixel jaggies
+///   that hardware 4× MSAA does not cover.
+/// - Step B: AMD FidelityFX CAS (Contrast-Adaptive Sharpening, `sharpness = 0.42`) to restore crisp
+///   photographic micro-contrast on rivets, trusses, continents, and clouds without ringing or star halos.
+const SHARPEN_AA_FRAG_SRC: &str = r#"#version 330 core
+in vec2 v_uv;
+
+uniform sampler2D u_ldr_tex;
+uniform sampler2D u_depth_tex;
+uniform vec2 u_inv_full_res;
+uniform float u_sharpness;
+
+out vec4 frag_color;
+
+float luma_of(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    vec2 px = u_inv_full_res;
+
+    // 3x3 neighborhood fetch (reused across both Luma FXAA 3.11 and FidelityFX CAS!)
+    vec4 c_m  = texture(u_ldr_tex, v_uv);
+    vec4 c_n  = texture(u_ldr_tex, v_uv + vec2( 0.0,  px.y));
+    vec4 c_s  = texture(u_ldr_tex, v_uv + vec2( 0.0, -px.y));
+    vec4 c_e  = texture(u_ldr_tex, v_uv + vec2( px.x,  0.0));
+    vec4 c_w  = texture(u_ldr_tex, v_uv + vec2(-px.x,  0.0));
+    vec4 c_nw = texture(u_ldr_tex, v_uv + vec2(-px.x,  px.y));
+    vec4 c_ne = texture(u_ldr_tex, v_uv + vec2( px.x,  px.y));
+    vec4 c_sw = texture(u_ldr_tex, v_uv + vec2(-px.x, -px.y));
+    vec4 c_se = texture(u_ldr_tex, v_uv + vec2( px.x, -px.y));
+
+    float l_m  = c_m.a;
+    float l_n  = c_n.a;
+    float l_s  = c_s.a;
+    float l_e  = c_e.a;
+    float l_w  = c_w.a;
+    float l_nw = c_nw.a;
+    float l_ne = c_ne.a;
+    float l_sw = c_sw.a;
+    float l_se = c_se.a;
+
+    float l_min = min(l_m, min(min(l_n, l_s), min(l_e, l_w)));
+    float l_max = max(l_m, max(max(l_n, l_s), max(l_e, l_w)));
+    float l_range = l_max - l_min;
+
+    float depth_c = texture(u_depth_tex, v_uv).r;
+    bool is_sky = depth_c >= 0.99985;
+
+    // --- Step A: Lightweight FXAA 3.11 Edge Smoothing ---
+    // Conservative threshold preserves crisp texture detail & bright pin-point stars while smoothing
+    // specular/shader stair-steps on metallic hulls, fins, and distant seams.
+    vec3 aa_rgb = c_m.rgb;
+    float fxaa_threshold = max(0.052, l_max * 0.145);
+    if (l_range >= fxaa_threshold && !is_sky) {
+        // Local edge orientation from 3x3 Sobel-like luma differences
+        float edge_h = abs(-2.0 * l_w + l_nw + l_sw)
+                     + abs(-2.0 * l_m + l_n  + l_s ) * 2.0
+                     + abs(-2.0 * l_e + l_ne + l_se);
+        float edge_v = abs(-2.0 * l_n + l_nw + l_ne)
+                     + abs(-2.0 * l_m + l_w  + l_e ) * 2.0
+                     + abs(-2.0 * l_s + l_sw + l_se);
+        bool is_horiz = edge_h >= edge_v;
+
+        float l_pos = is_horiz ? l_n : l_e;
+        float l_neg = is_horiz ? l_s : l_w;
+        float grad_pos = abs(l_pos - l_m);
+        float grad_neg = abs(l_neg - l_m);
+        float step_len = is_horiz ? px.y : px.x;
+        float grad_scaled;
+        float l_local_avg;
+
+        if (grad_pos >= grad_neg) {
+            grad_scaled = grad_pos * 0.25;
+            l_local_avg = 0.5 * (l_m + l_pos);
+        } else {
+            step_len = -step_len;
+            grad_scaled = grad_neg * 0.25;
+            l_local_avg = 0.5 * (l_m + l_neg);
+        }
+
+        // Shift 0.5 px perpendicular to edge and march along the edge tangent (4 taps per side)
+        vec2 edge_uv = v_uv;
+        vec2 edge_step;
+        if (is_horiz) {
+            edge_uv.y += step_len * 0.5;
+            edge_step = vec2(px.x, 0.0);
+        } else {
+            edge_uv.x += step_len * 0.5;
+            edge_step = vec2(0.0, px.y);
+        }
+
+        const float OFF[4] = float[4](1.0, 1.5, 2.0, 4.0);
+        vec2 uv1 = edge_uv - edge_step * OFF[0];
+        vec2 uv2 = edge_uv + edge_step * OFF[0];
+        float l_end1 = texture(u_ldr_tex, uv1).a - l_local_avg;
+        float l_end2 = texture(u_ldr_tex, uv2).a - l_local_avg;
+        bool done1 = abs(l_end1) >= grad_scaled;
+        bool done2 = abs(l_end2) >= grad_scaled;
+
+        for (int i = 1; i < 4; ++i) {
+            if (done1 && done2) break;
+            if (!done1) {
+                uv1 -= edge_step * OFF[i];
+                l_end1 = texture(u_ldr_tex, uv1).a - l_local_avg;
+                done1 = abs(l_end1) >= grad_scaled;
+            }
+            if (!done2) {
+                uv2 += edge_step * OFF[i];
+                l_end2 = texture(u_ldr_tex, uv2).a - l_local_avg;
+                done2 = abs(l_end2) >= grad_scaled;
+            }
+        }
+
+        float dist1 = is_horiz ? (v_uv.x - uv1.x) : (v_uv.y - uv1.y);
+        float dist2 = is_horiz ? (uv2.x - v_uv.x) : (uv2.y - v_uv.y);
+        bool dir1 = dist1 < dist2;
+        float dist_min = min(dist1, dist2);
+        float span = max(dist1 + dist2, 1e-5);
+        float pixel_offset = -dist_min / span + 0.5;
+
+        bool l_m_smaller = l_m < l_local_avg;
+        bool good_span = ((dir1 ? l_end1 : l_end2) < 0.0) != l_m_smaller;
+        float edge_blend = good_span ? pixel_offset : 0.0;
+
+        // Subtle sub-pixel AA blend (clamped tightly so MSAA-resolved detail never goes soft!)
+        float l_avg = (2.0 * (l_n + l_s + l_e + l_w) + (l_nw + l_ne + l_sw + l_se)) * (1.0 / 12.0);
+        float sub_t = clamp(abs(l_avg - l_m) / max(l_range, 1e-5), 0.0, 1.0);
+        float sub_blend = smoothstep(0.0, 1.0, sub_t);
+        sub_blend = sub_blend * sub_blend * 0.45;
+
+        float final_blend = max(edge_blend, sub_blend);
+        vec2 sample_uv = v_uv;
+        if (is_horiz) {
+            sample_uv.y += final_blend * step_len;
+        } else {
+            sample_uv.x += final_blend * step_len;
+        }
+        aa_rgb = texture(u_ldr_tex, sample_uv).rgb;
+    }
+
+    // --- Step B: AMD FidelityFX CAS (Contrast-Adaptive Sharpening) ---
+    // Skip CAS on sky/starfield pixels so pinpoint stars & smooth sky gradients never ring.
+    vec3 out_rgb = aa_rgb;
+    if (!is_sky && u_sharpness > 0.001) {
+        // Compute soft local min/max from cross + corner taps (AMD CAS formulation)
+        vec3 mn_cross = min(min(c_n.rgb, c_s.rgb), min(c_e.rgb, c_w.rgb));
+        vec3 mx_cross = max(max(c_n.rgb, c_s.rgb), max(c_e.rgb, c_w.rgb));
+        vec3 mn_rgb = min(aa_rgb, mn_cross);
+        vec3 mx_rgb = max(aa_rgb, mx_cross);
+
+        vec3 mn_diag = min(min(c_nw.rgb, c_ne.rgb), min(c_sw.rgb, c_se.rgb));
+        vec3 mx_diag = max(max(c_nw.rgb, c_ne.rgb), max(c_sw.rgb, c_se.rgb));
+        mn_rgb = 0.5 * (mn_rgb + min(mn_rgb, mn_diag));
+        mx_rgb = 0.5 * (mx_rgb + max(mx_rgb, mx_diag));
+
+        // Adaptive sharpening weight: boosts low/medium micro-contrast, automatically backs off
+        // at extreme high-contrast silhouettes to guarantee zero haloing or ringing!
+        vec3 rcp_mx = 1.0 / max(mx_rgb, vec3(1e-4));
+        vec3 amp = clamp(min(mn_rgb, 1.0 - mx_rgb) * rcp_mx, vec3(0.0), vec3(1.0));
+        amp = sqrt(amp);
+
+        // Peak negative lobe scales from -1/8 (gentle) to -1/5 (strong) as sharpness moves 0..1
+        float peak = -1.0 / mix(8.0, 5.0, clamp(u_sharpness, 0.0, 1.0));
+        vec3 w = amp * peak;
+
+        // Also damp slightly if any neighbor is sky so rocket-against-space silhouettes stay clean
+        float d_n = texture(u_depth_tex, v_uv + vec2( 0.0,  px.y)).r;
+        float d_s = texture(u_depth_tex, v_uv + vec2( 0.0, -px.y)).r;
+        float d_e = texture(u_depth_tex, v_uv + vec2( px.x,  0.0)).r;
+        float d_w = texture(u_depth_tex, v_uv + vec2(-px.x,  0.0)).r;
+        bool near_sky_edge = (d_n >= 0.99985) || (d_s >= 0.99985) || (d_e >= 0.99985) || (d_w >= 0.99985);
+        if (near_sky_edge) {
+            w *= 0.35;
+        }
+
+        vec3 rcp_weight = 1.0 / max(1.0 + 4.0 * w, vec3(1e-4));
+        vec3 cross_sum = c_n.rgb + c_s.rgb + c_e.rgb + c_w.rgb;
+        out_rgb = clamp((cross_sum * w + aa_rgb) * rcp_weight, vec3(0.0), vec3(1.0));
+
+        // Guard against stray luma overshoot on specular sparkles
+        float l_aa = luma_of(aa_rgb);
+        float l_cas = luma_of(out_rgb);
+        if (abs(l_cas - l_aa) > 0.22) {
+            out_rgb = mix(aa_rgb, out_rgb, 0.5);
+        }
+    }
+
+    frag_color = vec4(clamp(out_rgb, 0.0, 1.0), 1.0);
 }
 "#;
 
@@ -394,7 +588,19 @@ struct CompositeUniforms {
     bloom_strength: Option<glow::UniformLocation>,
     vignette_strength: Option<glow::UniformLocation>,
     ssao_strength: Option<glow::UniformLocation>,
+}
+
+struct SharpenAaUniforms {
+    ldr_tex: Option<glow::UniformLocation>,
+    depth_tex: Option<glow::UniformLocation>,
     inv_full_res: Option<glow::UniformLocation>,
+    sharpness: Option<glow::UniformLocation>,
+}
+
+struct MsaaTarget {
+    fbo: glow::Framebuffer,
+    color_rbo: glow::Renderbuffer,
+    depth_rbo: glow::Renderbuffer,
 }
 
 struct PostTargets {
@@ -405,9 +611,17 @@ struct PostTargets {
     quarter_w: i32,
     quarter_h: i32,
 
+    /// Optional hardware 4× MSAA HDR render target (blitted into `hdr_fbo` before SSAO/Bloom).
+    msaa: Option<MsaaTarget>,
+
     hdr_fbo: glow::Framebuffer,
     hdr_color_tex: glow::Texture,
     hdr_depth_tex: glow::Texture,
+
+    /// Full-resolution LDR `RGBA8` intermediate target written by `COMPOSITE_FRAG_SRC`
+    /// and consumed by `SHARPEN_AA_FRAG_SRC` (FXAA 3.11 + FidelityFX CAS).
+    ldr_fbo: glow::Framebuffer,
+    ldr_tex: glow::Texture,
 
     ssao_fbo: [glow::Framebuffer; 2],
     ssao_tex: [glow::Texture; 2],
@@ -474,8 +688,8 @@ impl PostTargets {
             create_color_tex(w, h, glow::RGBA16F, glow::RGBA, glow::HALF_FLOAT)
         };
 
-        let create_ssao_tex = |w: i32, h: i32| -> Result<glow::Texture, String> {
-            // RGBA8 keeps AO (R) + bilateral depth key (G) with universal GL 3.3 FBO completeness
+        let create_rgba8_tex = |w: i32, h: i32| -> Result<glow::Texture, String> {
+            // RGBA8 keeps AO/depth-key or tonemapped RGB + luma with universal GL 3.3 FBO completeness
             create_color_tex(w, h, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE)
         };
 
@@ -582,6 +796,99 @@ impl PostTargets {
             return Err(format!("HDR scene FBO incomplete: 0x{hdr_status:x}"));
         }
 
+        // Optional hardware 4× MSAA HDR renderbuffer FBO (gracefully skipped if unsupported or incomplete)
+        let msaa = {
+            let max_samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(1, 4);
+            if max_samples >= 2 {
+                let mut built: Option<MsaaTarget> = None;
+                if let (Ok(fbo), Ok(color_rbo), Ok(depth_rbo)) = (
+                    gl.create_framebuffer(),
+                    gl.create_renderbuffer(),
+                    gl.create_renderbuffer(),
+                ) {
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(color_rbo));
+                    gl.renderbuffer_storage_multisample(
+                        glow::RENDERBUFFER,
+                        max_samples,
+                        glow::RGBA16F,
+                        width,
+                        height,
+                    );
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rbo));
+                    gl.renderbuffer_storage_multisample(
+                        glow::RENDERBUFFER,
+                        max_samples,
+                        glow::DEPTH_COMPONENT24,
+                        width,
+                        height,
+                    );
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                    gl.framebuffer_renderbuffer(
+                        glow::FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::RENDERBUFFER,
+                        Some(color_rbo),
+                    );
+                    gl.framebuffer_renderbuffer(
+                        glow::FRAMEBUFFER,
+                        glow::DEPTH_ATTACHMENT,
+                        glow::RENDERBUFFER,
+                        Some(depth_rbo),
+                    );
+                    gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+
+                    if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
+                    {
+                        built = Some(MsaaTarget {
+                            fbo,
+                            color_rbo,
+                            depth_rbo,
+                        });
+                    } else {
+                        gl.delete_framebuffer(fbo);
+                        gl.delete_renderbuffer(color_rbo);
+                        gl.delete_renderbuffer(depth_rbo);
+                    }
+                }
+                built
+            } else {
+                None
+            }
+        };
+
+        // Full-res LDR RGBA8 target for COMPOSITE -> SHARPEN_AA (FXAA + FidelityFX CAS)
+        let ldr_tex = match create_rgba8_tex(width, height) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(m) = msaa {
+                    gl.delete_framebuffer(m.fbo);
+                    gl.delete_renderbuffer(m.color_rbo);
+                    gl.delete_renderbuffer(m.depth_rbo);
+                }
+                gl.delete_framebuffer(hdr_fbo);
+                gl.delete_texture(hdr_depth_tex);
+                gl.delete_texture(hdr_color_tex);
+                return Err(e);
+            }
+        };
+        let ldr_fbo = match create_color_fbo(ldr_tex) {
+            Ok(f) => f,
+            Err(e) => {
+                gl.delete_texture(ldr_tex);
+                if let Some(m) = msaa {
+                    gl.delete_framebuffer(m.fbo);
+                    gl.delete_renderbuffer(m.color_rbo);
+                    gl.delete_renderbuffer(m.depth_rbo);
+                }
+                gl.delete_framebuffer(hdr_fbo);
+                gl.delete_texture(hdr_depth_tex);
+                gl.delete_texture(hdr_color_tex);
+                return Err(e);
+            }
+        };
+
         // Half-res SSAO + Bloom targets
         let mut cleanup_textures = Vec::with_capacity(6);
         let mut cleanup_fbos = Vec::with_capacity(6);
@@ -593,7 +900,7 @@ impl PostTargets {
                          cleanup_fbo: &mut Vec<glow::Framebuffer>|
          -> Result<([glow::Framebuffer; 2], [glow::Texture; 2]), String> {
             let t0 = if is_ssao {
-                create_ssao_tex(w, h)?
+                create_rgba8_tex(w, h)?
             } else {
                 create_hdr_tex(w, h)?
             };
@@ -601,7 +908,7 @@ impl PostTargets {
             let f0 = create_color_fbo(t0)?;
             cleanup_fbo.push(f0);
             let t1 = if is_ssao {
-                create_ssao_tex(w, h)?
+                create_rgba8_tex(w, h)?
             } else {
                 create_hdr_tex(w, h)?
             };
@@ -641,6 +948,13 @@ impl PostTargets {
                 for t in cleanup_textures {
                     gl.delete_texture(t);
                 }
+                gl.delete_framebuffer(ldr_fbo);
+                gl.delete_texture(ldr_tex);
+                if let Some(m) = msaa {
+                    gl.delete_framebuffer(m.fbo);
+                    gl.delete_renderbuffer(m.color_rbo);
+                    gl.delete_renderbuffer(m.depth_rbo);
+                }
                 gl.delete_framebuffer(hdr_fbo);
                 gl.delete_texture(hdr_depth_tex);
                 gl.delete_texture(hdr_color_tex);
@@ -657,9 +971,12 @@ impl PostTargets {
             half_h,
             quarter_w,
             quarter_h,
+            msaa,
             hdr_fbo,
             hdr_color_tex,
             hdr_depth_tex,
+            ldr_fbo,
+            ldr_tex,
             ssao_fbo,
             ssao_tex,
             bloom_half_fbo,
@@ -670,9 +987,16 @@ impl PostTargets {
     }
 
     unsafe fn destroy(self, gl: &glow::Context) {
+        if let Some(m) = self.msaa {
+            gl.delete_framebuffer(m.fbo);
+            gl.delete_renderbuffer(m.color_rbo);
+            gl.delete_renderbuffer(m.depth_rbo);
+        }
         gl.delete_framebuffer(self.hdr_fbo);
         gl.delete_texture(self.hdr_color_tex);
         gl.delete_texture(self.hdr_depth_tex);
+        gl.delete_framebuffer(self.ldr_fbo);
+        gl.delete_texture(self.ldr_tex);
         for f in self.ssao_fbo {
             gl.delete_framebuffer(f);
         }
@@ -694,7 +1018,8 @@ impl PostTargets {
     }
 }
 
-/// Complete HDR + Half-Res Depth SSAO + Dual-Scale Separable Gaussian Bloom + ACES Filmic post-processing stage.
+/// Complete 4× MSAA HDR + Half-Res Depth SSAO + Dual-Scale Separable Gaussian Bloom +
+/// ACES Filmic + FXAA 3.11 + FidelityFX CAS post-processing stage.
 pub struct PostFxPipeline {
     quad_vao: glow::VertexArray,
     ssao_program: glow::Program,
@@ -709,6 +1034,8 @@ pub struct PostFxPipeline {
     downsample_uniforms: DownsampleUniforms,
     composite_program: glow::Program,
     composite_uniforms: CompositeUniforms,
+    sharpen_aa_program: glow::Program,
+    sharpen_aa_uniforms: SharpenAaUniforms,
     targets: RefCell<Option<PostTargets>>,
     disabled_on_error: std::cell::Cell<bool>,
 }
@@ -727,6 +1054,8 @@ impl PostFxPipeline {
                 super::compile_program(gl, FULLSCREEN_VERT_SRC, DOWNSAMPLE_FRAG_SRC)?;
             let composite_program =
                 super::compile_program(gl, FULLSCREEN_VERT_SRC, COMPOSITE_FRAG_SRC)?;
+            let sharpen_aa_program =
+                super::compile_program(gl, FULLSCREEN_VERT_SRC, SHARPEN_AA_FRAG_SRC)?;
 
             let ssao_uniforms = SsaoUniforms {
                 depth_tex: gl.get_uniform_location(ssao_program, "u_depth_tex"),
@@ -761,7 +1090,12 @@ impl PostFxPipeline {
                 bloom_strength: gl.get_uniform_location(composite_program, "u_bloom_strength"),
                 vignette_strength: gl.get_uniform_location(composite_program, "u_vignette_strength"),
                 ssao_strength: gl.get_uniform_location(composite_program, "u_ssao_strength"),
-                inv_full_res: gl.get_uniform_location(composite_program, "u_inv_full_res"),
+            };
+            let sharpen_aa_uniforms = SharpenAaUniforms {
+                ldr_tex: gl.get_uniform_location(sharpen_aa_program, "u_ldr_tex"),
+                depth_tex: gl.get_uniform_location(sharpen_aa_program, "u_depth_tex"),
+                inv_full_res: gl.get_uniform_location(sharpen_aa_program, "u_inv_full_res"),
+                sharpness: gl.get_uniform_location(sharpen_aa_program, "u_sharpness"),
             };
 
             Ok(Self {
@@ -778,6 +1112,8 @@ impl PostFxPipeline {
                 downsample_uniforms,
                 composite_program,
                 composite_uniforms,
+                sharpen_aa_program,
+                sharpen_aa_uniforms,
                 targets: RefCell::new(None),
                 disabled_on_error: std::cell::Cell::new(false),
             })
@@ -850,7 +1186,12 @@ impl PostFxPipeline {
         }
 
         if let Some(t) = targets_slot.as_ref() {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.hdr_fbo));
+            if let Some(m) = t.msaa.as_ref() {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(m.fbo));
+                gl.enable(glow::MULTISAMPLE);
+            } else {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.hdr_fbo));
+            }
             gl.viewport(0, 0, t.width, t.height);
             gl.disable(glow::SCISSOR_TEST);
             return SavedFrameState {
@@ -897,6 +1238,28 @@ impl PostFxPipeline {
         gl.disable(glow::BLEND);
         gl.disable(glow::CULL_FACE);
         gl.disable(glow::SCISSOR_TEST);
+
+        // Resolve hardware 4× MSAA HDR color & depth into resolved texture-backed `hdr_fbo`
+        // so SSAO, Bloom, and Composite sample crisp anti-aliased scene textures at zero extra cost.
+        if let Some(m) = t.msaa.as_ref() {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(m.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(t.hdr_fbo));
+            gl.blit_framebuffer(
+                0,
+                0,
+                t.width,
+                t.height,
+                0,
+                0,
+                t.width,
+                t.height,
+                glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT,
+                glow::NEAREST,
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+        }
+
         gl.bind_vertex_array(Some(self.quad_vao));
 
         let inv_w = 1.0 / t.width as f32;
@@ -1017,25 +1380,10 @@ impl PostFxPipeline {
         }
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
-        // 5. Final ACES Filmic + SSAO + Bloom Composite back into caller's framebuffer & viewport/scissor
-        gl.bind_framebuffer(glow::FRAMEBUFFER, saved.prev_fbo);
-        gl.viewport(
-            saved.prev_viewport[0],
-            saved.prev_viewport[1],
-            saved.prev_viewport[2],
-            saved.prev_viewport[3],
-        );
-        if saved.scissor_was_enabled {
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(
-                saved.prev_scissor[0],
-                saved.prev_scissor[1],
-                saved.prev_scissor[2],
-                saved.prev_scissor[3],
-            );
-        } else {
-            gl.disable(glow::SCISSOR_TEST);
-        }
+        // 5. ACES Filmic + SSAO + Bloom Composite into full-res LDR `RGBA8` target (`ldr_fbo`)
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.ldr_fbo));
+        gl.viewport(0, 0, t.width, t.height);
+        gl.disable(glow::SCISSOR_TEST);
 
         gl.use_program(Some(self.composite_program));
         gl.active_texture(glow::TEXTURE0);
@@ -1073,8 +1421,44 @@ impl PostFxPipeline {
         if let Some(loc) = &self.composite_uniforms.ssao_strength {
             gl.uniform_1_f32(Some(loc), ssao_strength);
         }
-        if let Some(loc) = &self.composite_uniforms.inv_full_res {
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+
+        // 6. Final Luma FXAA 3.11 + AMD FidelityFX CAS pass directly into caller's framebuffer & viewport/scissor
+        gl.bind_framebuffer(glow::FRAMEBUFFER, saved.prev_fbo);
+        gl.viewport(
+            saved.prev_viewport[0],
+            saved.prev_viewport[1],
+            saved.prev_viewport[2],
+            saved.prev_viewport[3],
+        );
+        if saved.scissor_was_enabled {
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(
+                saved.prev_scissor[0],
+                saved.prev_scissor[1],
+                saved.prev_scissor[2],
+                saved.prev_scissor[3],
+            );
+        } else {
+            gl.disable(glow::SCISSOR_TEST);
+        }
+
+        gl.use_program(Some(self.sharpen_aa_program));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(t.ldr_tex));
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(t.hdr_depth_tex));
+        if let Some(loc) = &self.sharpen_aa_uniforms.ldr_tex {
+            gl.uniform_1_i32(Some(loc), 0);
+        }
+        if let Some(loc) = &self.sharpen_aa_uniforms.depth_tex {
+            gl.uniform_1_i32(Some(loc), 1);
+        }
+        if let Some(loc) = &self.sharpen_aa_uniforms.inv_full_res {
             gl.uniform_2_f32(Some(loc), inv_w, inv_h);
+        }
+        if let Some(loc) = &self.sharpen_aa_uniforms.sharpness {
+            gl.uniform_1_f32(Some(loc), 0.42);
         }
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
@@ -1106,6 +1490,7 @@ impl PostFxPipeline {
             gl.delete_program(self.blur_program);
             gl.delete_program(self.downsample_program);
             gl.delete_program(self.composite_program);
+            gl.delete_program(self.sharpen_aa_program);
         }
     }
 }

@@ -15,10 +15,12 @@ pub mod aero;
 pub mod atmosphere;
 pub mod autopilot;
 pub mod craft;
+pub mod electrical;
 pub mod maneuver;
 pub mod orbit;
 pub mod persistence;
 pub mod staging;
+pub mod universe;
 pub mod world;
 
 pub const G0: f64 = 9.80665;
@@ -29,6 +31,10 @@ pub use aero::{AeroForces, AeroState};
 pub use atmosphere::{sample_atmosphere, AtmoSample};
 pub use autopilot::{AscentPhase, AutopilotMode, ControlCommand, GravityTurnAutopilot, SasMode, SasPid};
 pub use craft::{DebrisBody, MassProperties, RuntimePart, Vessel};
+pub use electrical::{
+    is_in_planet_shadow, step_asparagus_crossfeed, step_electrical_system, transfer_propellant,
+    PowerState,
+};
 pub use maneuver::{
     body_soi_radius_m, create_lunar_transfer_node, predict_maneuver, predict_soi_encounter,
     ManeuverNode, ManeuverPrediction, SoiEncounter,
@@ -36,6 +42,7 @@ pub use maneuver::{
 pub use orbit::{KeplerianElements, OrbitPoint};
 pub use persistence::WorldSnapshot;
 pub use staging::{analyze_staging, StageDeltaV, VesselDeltaVSummary};
+pub use universe::{compute_rendezvous_info, RendezvousInfo, TrackedVessel, UniverseState};
 pub use world::{
     terrain_height_at, ExplosionRecord, FlightEvent, FlightEventKind, FlightTelemetry,
     MissionStats, SimWorld, WarpMode,

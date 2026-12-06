@@ -2,6 +2,7 @@
 pub mod part_meshes;
 
 use self::part_meshes::{get_or_build_part_mesh, stamp_cached_mesh, MeshTint};
+use crate::instanced_gfx::{PartInstanceBatch, PartInstanceGpu};
 use crate::particles_gfx::{
     generate_ascent_cloud_particles, generate_explosion_particles,
     generate_launchpad_smoke_particles, generate_mach_vapor_particles, SoftParticle,
@@ -34,6 +35,7 @@ pub struct LineVertex {
 #[derive(Debug, Default, Clone)]
 pub struct SceneGeometry {
     pub solid_vertices: Vec<MeshVertex>,
+    pub instanced_batches: Vec<PartInstanceBatch>,
     pub additive_vertices: Vec<MeshVertex>,
     pub line_vertices: Vec<LineVertex>,
     pub particles: Vec<SoftParticle>,
@@ -675,6 +677,51 @@ pub fn build_flight_scene(
         );
     }
 
+    // 4b. Other persistent vessels in the same SOI (target stations, reusable boosters within 25 km!)
+    let mut bg_inst_items: Vec<(&str, u64, PartInstanceGpu)> = Vec::new();
+    for bg in world.background_vessels_same_body() {
+        let rel_w = bg.vessel.pos - world.vessel.pos;
+        if rel_w.length() > 25_000.0 {
+            continue;
+        }
+        let rel_l = (world_to_local * rel_w).as_vec3();
+        let rot_l = (glam::DQuat::from_mat3(&world_to_local) * bg.vessel.rot).as_quat();
+        let com_s = -bg.vessel.mass_props.com_body.as_vec3();
+        let bg_mat = Mat4::from_translation(rel_l) * Mat4::from_quat(rot_l) * Mat4::from_translation(com_s);
+        for p in &bg.vessel.parts {
+            let sym = p.symmetry_count.max(1) as usize;
+            let base_p = p.vessel_pos.as_vec3();
+            let rad_r = (base_p.x * base_p.x + base_p.z * base_p.z).sqrt();
+            let base_a = base_p.z.atan2(base_p.x);
+            for k in 0..sym {
+                let a = if sym > 1 { base_a + TAU * (k as f32) / (sym as f32) } else { 0.0 };
+                let pos = if sym > 1 && rad_r > 1e-3 {
+                    Vec3::new(rad_r * a.cos(), base_p.y, rad_r * a.sin())
+                } else {
+                    base_p
+                };
+                let pm = bg_mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-a);
+                bg_inst_items.push((p.part_id.as_str(), rev, PartInstanceGpu::from_mat4(pm)));
+            }
+        }
+    }
+    if !bg_inst_items.is_empty() {
+        geo.instanced_batches = crate::instanced_gfx::build_instanced_batches(bg_inst_items);
+    }
+
+    // 4c. Deployed Solar Array Wings flanking the command pod when `world.solar_deployed`!
+    if world.solar_deployed && !world.vessel.destroyed {
+        let pod_y = (world.vessel.mass_props.top_extent_m as f32) * 0.45;
+        let solar_blue = [0.06, 0.16, 0.42, 0.06];
+        let solar_frame = [0.68, 0.72, 0.78, 0.0];
+        for &sx in &[-1.0_f32, 1.0] {
+            let wing_m = vessel_mat * Mat4::from_translation(Vec3::new(sx * 2.35, pod_y, 0.0));
+            push_box(&mut geo.solid_vertices, wing_m, Vec3::new(3.2, 0.05, 1.05), solar_blue);
+            let strut_m = vessel_mat * Mat4::from_translation(Vec3::new(sx * 0.75, pod_y, 0.0));
+            push_box(&mut geo.solid_vertices, strut_m, Vec3::new(0.85, 0.09, 0.12), solar_frame);
+        }
+    }
+
     geo
 }
 
@@ -781,6 +828,33 @@ pub fn build_map_scene(
     let v_pos_km = (world.vessel.pos / KM).as_vec3();
     let marker_r = (camera.distance * 0.013).clamp(12.0, 220.0);
     push_uv_sphere(&mut geo.solid_vertices, v_pos_km, marker_r, 12, 8, [0.30, 1.0, 0.48, 0.95]);
+
+    // Other persistent vessels (stations, reusable boosters) + their orbits on the 3D Map!
+    for bg in world.background_vessels_same_body() {
+        let is_target = world.universe.target_vessel_id == Some(bg.id);
+        let col = if is_target {
+            [1.0, 0.85, 0.18, 0.98]
+        } else {
+            [0.72, 0.78, 0.86, 0.85]
+        };
+        let bg_km = (bg.vessel.pos / KM).as_vec3();
+        push_uv_sphere(&mut geo.solid_vertices, bg_km, marker_r * 0.88, 10, 6, col);
+        let bg_orb = sim_core::KeplerianElements::from_state(
+            bg.vessel.pos,
+            bg.vessel.vel,
+            body.mu_m3_s2,
+            body.radius_m,
+        );
+        if bg_orb.valid {
+            let pts = bg_orb.sample_trajectory(96);
+            let line_col = if is_target {
+                [1.0, 0.85, 0.22, 0.72]
+            } else {
+                [0.55, 0.62, 0.72, 0.45]
+            };
+            append_orbit_curve(&mut geo.line_vertices, &pts, KM, line_col);
+        }
+    }
 
     // Ap (cyan) and Pe (amber) node markers on the ellipse
     if let Some(ap) = world.orbit.apoapsis_pos() {

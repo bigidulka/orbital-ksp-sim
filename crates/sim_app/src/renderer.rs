@@ -5,8 +5,11 @@ mod post_fx;
 
 pub use planet_gfx::{PlanetGfx, PlanetRenderParams};
 
+use crate::instanced_gfx::InstancedPartGfx;
 use crate::particles_gfx::ParticleGfx;
+use crate::scene::part_meshes::get_or_build_part_mesh;
 use crate::scene::{LineVertex, MeshVertex, SceneGeometry};
+use sim_data::GameCatalog;
 use glam::{Mat4, Vec3};
 use glow::HasContext;
 use post_fx::PostFxPipeline;
@@ -576,6 +579,7 @@ impl ShadowMap {
 /// - GPU-accelerated photorealistic procedural 3D Earth, local terrain clipmap, Rayleigh/Mie atmosphere & starfield
 pub struct GlSceneRenderer {
     planet_gfx: PlanetGfx,
+    instanced_gfx: InstancedPartGfx,
     particles_gfx: ParticleGfx,
     post_fx: PostFxPipeline,
     shadow_map: Option<ShadowMap>,
@@ -596,6 +600,7 @@ impl GlSceneRenderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let planet_gfx = PlanetGfx::new(gl)?;
+            let instanced_gfx = InstancedPartGfx::new(gl)?;
             let particles_gfx = ParticleGfx::new(gl)?;
             let post_fx = PostFxPipeline::new(gl)?;
             let shadow_map = ShadowMap::new(gl).ok();
@@ -648,6 +653,7 @@ impl GlSceneRenderer {
 
             Ok(Self {
                 planet_gfx,
+                instanced_gfx,
                 particles_gfx,
                 post_fx,
                 shadow_map,
@@ -699,6 +705,32 @@ impl GlSceneRenderer {
         planet: &PlanetRenderParams,
     ) {
         self.paint_with_planet(gl, geom, planet);
+    }
+
+    /// Upload any uncached static GPU VBOs needed by `scene.instanced_batches` (called once per `(part_id, rev)`).
+    pub fn prepare_instanced_meshes(
+        &self,
+        gl: &glow::Context,
+        scene: &SceneGeometry,
+        catalog: &GameCatalog,
+    ) {
+        if scene.instanced_batches.is_empty() {
+            return;
+        }
+        self.instanced_gfx.purge_stale_revisions(gl, catalog.revision);
+        for batch in &scene.instanced_batches {
+            if !self.instanced_gfx.has_mesh(&batch.part_id, batch.catalog_rev) {
+                if let Some(def) = catalog.part(&batch.part_id) {
+                    let cached = get_or_build_part_mesh(def, batch.catalog_rev);
+                    self.instanced_gfx.ensure_mesh(
+                        gl,
+                        &batch.part_id,
+                        batch.catalog_rev,
+                        &cached.vertices,
+                    );
+                }
+            }
+        }
     }
 
     /// Shared-reference variant so callers holding `Arc<Mutex<...>>` or `&GlSceneRenderer` can pass `PlanetRenderParams`.
@@ -778,6 +810,11 @@ impl GlSceneRenderer {
                     }
                     gl.bind_vertex_array(Some(self.solid_vao));
                     gl.draw_arrays(glow::TRIANGLES, 0, scene.solid_vertices.len() as i32);
+
+                    if !scene.instanced_batches.is_empty() {
+                        self.instanced_gfx
+                            .draw_shadow_pass(gl, light_vp, &scene.instanced_batches);
+                    }
 
                     gl.disable(glow::POLYGON_OFFSET_FILL);
                     gl.color_mask(true, true, true, true);
@@ -930,6 +967,46 @@ impl GlSceneRenderer {
                 gl.active_texture(glow::TEXTURE0);
             }
 
+            // 3b. Static GPU-Instanced Spacecraft Parts (500+ parts in minimal draw calls!)
+            if !scene.instanced_batches.is_empty() {
+                let earth_up = if planet.enabled {
+                    (scene.camera_pos - planet.center)
+                        .try_normalize()
+                        .unwrap_or(Vec3::Y)
+                } else {
+                    Vec3::Y
+                };
+                let earthshine_strength = if planet.enabled {
+                    let dist_r =
+                        (scene.camera_pos - planet.center).length() / planet.radius.max(1.0);
+                    (1.35 / (dist_r * dist_r).max(1.0)).clamp(0.08, 1.0)
+                } else {
+                    0.0
+                };
+                let space_blend = if !planet.enabled {
+                    -1.0_f32
+                } else {
+                    planet.altitude_norm.clamp(0.0, 1.0)
+                };
+                self.instanced_gfx.draw_solid_pass(
+                    gl,
+                    scene.view_proj,
+                    light_vp,
+                    scene.camera_pos,
+                    sun_dir,
+                    earth_up,
+                    earthshine_strength,
+                    space_blend,
+                    eng_light_pos,
+                    eng_light_col,
+                    saved_frame.hdr_active,
+                    shadow_active,
+                    self.shadow_map.as_ref().map(|sm| sm.depth_tex),
+                    planet.time_s,
+                    &scene.instanced_batches,
+                );
+            }
+
             // 4. Outer Rayleigh/Mie atmospheric limb halo shell (additive, depth-tested against Earth & rocket)
             if planet.enabled {
                 self.planet_gfx
@@ -1050,6 +1127,7 @@ impl GlSceneRenderer {
 
     pub fn destroy(&self, gl: &glow::Context) {
         self.planet_gfx.destroy(gl);
+        self.instanced_gfx.destroy(gl);
         self.particles_gfx.destroy(gl);
         self.post_fx.destroy(gl);
         unsafe {

@@ -5,6 +5,7 @@ use crate::aero::{
 use crate::atmosphere::{sample_atmosphere, AtmoSample};
 use crate::autopilot::{AscentPhase, GravityTurnAutopilot, SasMode, SasPid};
 use crate::craft::{DebrisBody, Vessel};
+use crate::electrical::{step_asparagus_crossfeed, step_electrical_system, PowerState};
 use crate::maneuver::{
     body_soi_radius_m, create_lunar_transfer_node, predict_maneuver, predict_soi_encounter,
     ManeuverNode, ManeuverPrediction, SoiEncounter,
@@ -12,6 +13,7 @@ use crate::maneuver::{
 use crate::orbit::{body_orbit_state_at, KeplerianElements, OrbitPoint};
 use crate::persistence::WorldSnapshot;
 use crate::staging::{analyze_staging, VesselDeltaVSummary};
+use crate::universe::{compute_rendezvous_info, RendezvousInfo, TrackedVessel, UniverseState};
 use glam::{DQuat, DVec3};
 use sim_data::{BodyDef, GameCatalog, PartModule, VesselBlueprint};
 use std::path::Path;
@@ -132,6 +134,11 @@ pub struct FlightTelemetry {
     pub maneuver_burn_time_s: Option<f64>,
     pub maneuver_pitch_deg: Option<f64>,
     pub maneuver_heading_deg: Option<f64>,
+    /// Live electrical / solar / Earth eclipse telemetry.
+    pub power: PowerState,
+    /// Live rendezvous / docking info against selected target vessel (if any).
+    pub rendezvous: Option<RendezvousInfo>,
+    pub tracked_vessel_count: usize,
 }
 
 /// Complete deterministic `f64` orbital + atmospheric simulation world.
@@ -168,8 +175,18 @@ pub struct SimWorld {
     /// Live SOI encounter predicted along the CURRENT coasting trajectory (for map preview & auto-warp-drop!).
     pub current_encounter: Option<SoiEncounter>,
     pub current_closest_moon: Option<(String, f64, f64)>,
-    next_maneuver_id: u64,
+    pub next_maneuver_id: u64,
     encounter_check_accum_s: f64,
+    /// Persistent multi-vessel universe (stations, reusable boosters, other ships on rails or in atmo).
+    pub universe: UniverseState,
+    /// Solar panels deployed toggle (increases generation when out of Earth's umbral shadow).
+    pub solar_deployed: bool,
+    /// Enable automatic radial-to-core Asparagus fuel crossfeed.
+    pub crossfeed_enabled: bool,
+    /// Latest electrical / battery / eclipse state.
+    pub power_state: PowerState,
+    /// Cached rendezvous info against `universe.target_vessel_id`.
+    pub rendezvous: Option<RendezvousInfo>,
     pub aero_state: AeroState,
     pub last_atmo: AtmoSample,
     pub orbit: KeplerianElements,
@@ -249,6 +266,7 @@ impl SimWorld {
 
         let mut sas = SasPid::default();
         sas.set_mode(SasMode::Hold, up_fixed);
+        let universe = UniverseState::new_with_active(body_id.clone(), vessel.clone());
 
         Ok(Self {
             catalog,
@@ -280,6 +298,14 @@ impl SimWorld {
             current_closest_moon: None,
             next_maneuver_id: 0,
             encounter_check_accum_s: 0.0,
+            universe,
+            solar_deployed: false,
+            crossfeed_enabled: true,
+            power_state: PowerState {
+                powered: true,
+                ..PowerState::default()
+            },
+            rendezvous: None,
             aero_state: AeroState::default(),
             last_atmo,
             orbit,
@@ -353,6 +379,116 @@ impl SimWorld {
         };
         self.record_event(FlightEventKind::Stage, msg);
         self.vessel.rcs_enabled
+    }
+
+    /// Toggle solar panel arrays (charging ElectricCharge in sunlight, disabled in Earth eclipse).
+    pub fn toggle_solar_panels(&mut self) -> bool {
+        self.solar_deployed = !self.solar_deployed;
+        if let Some(av) = self.universe.active_vessel_mut() {
+            av.solar_deployed = self.solar_deployed;
+        }
+        self.record_event(
+            FlightEventKind::Stage,
+            if self.solar_deployed {
+                "Solar panels DEPLOYED"
+            } else {
+                "Solar panels RETRACTED"
+            },
+        );
+        self.solar_deployed
+    }
+
+    /// Spawn a persistent LEO target station ("Orbital Station Alpha") for Rendezvous & Docking!
+    pub fn spawn_leo_station(&mut self, alt_m: f64, phase_offset_rad: f64) -> Result<u64, String> {
+        let body = self.body().clone();
+        let id = self
+            .universe
+            .spawn_target_station_in_leo(&self.catalog, &body, alt_m, phase_offset_rad)?;
+        self.universe.target_vessel_id = Some(id);
+        self.refresh_rendezvous();
+        self.record_event(
+            FlightEventKind::Stage,
+            format!(
+                "Spawned Orbital Station Alpha in {:.0} km LEO (Target #{id})",
+                alt_m / 1000.0
+            ),
+        );
+        Ok(id)
+    }
+
+    /// Switch active player control to another tracked vessel (station or detached booster!).
+    pub fn switch_to_vessel(&mut self, target_id: u64) -> Result<String, String> {
+        // Sync current live active vessel back into `universe` before switching
+        self.sync_active_to_universe();
+        let (name, new_body, new_vessel, new_solar) = {
+            let (tv, b_id) = self
+                .universe
+                .switch_active_vessel(target_id)
+                .ok_or_else(|| format!("Vessel #{target_id} not found"))?;
+            (tv.vessel.name.clone(), b_id, tv.vessel.clone(), tv.solar_deployed)
+        };
+        self.body_id = new_body;
+        self.vessel = new_vessel;
+        self.solar_deployed = new_solar;
+        self.vessel.mark_mass_dirty();
+        self.vessel.recompute_mass_properties(&self.catalog);
+        let body = self.body().clone();
+        self.orbit = KeplerianElements::from_state(
+            self.vessel.pos,
+            self.vessel.vel,
+            body.mu_m3_s2,
+            body.radius_m,
+        );
+        self.orbit_points = self.orbit.sample_trajectory(192);
+        self.clear_maneuver_node();
+        self.refresh_rendezvous();
+        self.record_event(
+            FlightEventKind::Stage,
+            format!("Switched control to '{name}' (#{target_id})"),
+        );
+        Ok(name)
+    }
+
+    /// Attempt physical momentum-conserving docking with the targeted vessel (`< 25 m`, `< 2.0 m/s`).
+    pub fn try_dock_with_target(&mut self) -> Result<String, String> {
+        self.sync_active_to_universe();
+        let msg = self.universe.try_dock_active_with_target(&self.catalog)?;
+        if let Some(av) = self.universe.active_vessel() {
+            self.vessel = av.vessel.clone();
+            self.vessel.mark_mass_dirty();
+            self.vessel.recompute_mass_properties(&self.catalog);
+        }
+        self.rendezvous = None;
+        self.record_event(FlightEventKind::Stage, msg.clone());
+        Ok(msg)
+    }
+
+    fn sync_active_to_universe(&mut self) {
+        if let Some(av) = self.universe.active_vessel_mut() {
+            av.body_id = self.body_id.clone();
+            av.vessel = self.vessel.clone();
+            av.solar_deployed = self.solar_deployed;
+        }
+    }
+
+    fn refresh_rendezvous(&mut self) {
+        self.sync_active_to_universe();
+        let body = self.body().clone();
+        let active = self.universe.active_vessel();
+        let target = self.universe.target_vessel();
+        self.rendezvous = match (active, target) {
+            (Some(a), Some(t)) => compute_rendezvous_info(a, t, &body, 7_200.0),
+            _ => None,
+        };
+    }
+
+    /// Other tracked vessels orbiting the same primary body (for 3D flight/map rendering).
+    pub fn background_vessels_same_body(&self) -> Vec<&TrackedVessel> {
+        self.universe
+            .vessels
+            .iter()
+            .filter(|v| v.id != self.universe.active_vessel_id && v.body_id == self.body_id)
+            .collect()
     }
 
     /// Create or replace the active maneuver node and immediately refresh its Patched Conics forecast.
@@ -559,6 +695,7 @@ impl SimWorld {
             dv_radial_m_s: snap.maneuver_dv_rtn[2],
         });
 
+        let universe = UniverseState::new_with_active(snap.body_id.clone(), vessel.clone());
         let mut world = Self {
             catalog,
             body_id: snap.body_id,
@@ -595,6 +732,14 @@ impl SimWorld {
             current_closest_moon: None,
             next_maneuver_id: 2,
             encounter_check_accum_s: 0.0,
+            universe,
+            solar_deployed: false,
+            crossfeed_enabled: true,
+            power_state: PowerState {
+                powered: true,
+                ..PowerState::default()
+            },
+            rendezvous: None,
             aero_state: AeroState::default(),
             last_atmo,
             orbit,
@@ -898,6 +1043,9 @@ impl SimWorld {
         if self.encounter_check_accum_s >= 0.20 {
             self.encounter_check_accum_s = 0.0;
             self.refresh_maneuver_prediction();
+            if self.universe.target_vessel_id.is_some() {
+                self.refresh_rendezvous();
+            }
         }
     }
 
@@ -940,6 +1088,9 @@ impl SimWorld {
         }
 
         self.mission_time_s += dt;
+        // Propagate all background persistent vessels cleanly on rails / in atmo
+        self.universe.step_background_vessels(&self.catalog, dt);
+        self.sync_active_to_universe();
         let alt = self.vessel.pos.length() - body.radius_m;
         self.last_atmo = sample_atmosphere(body.atmosphere.as_ref(), alt);
         self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, body.mu_m3_s2, body.radius_m);
@@ -1087,10 +1238,27 @@ impl SimWorld {
             )
         };
 
-        // 2. Propulsion burn (Tsiolkovsky mass flow + pressure-interpolated thrust + TVG gimbal + lever torque)
+        // 2. Propulsion burn (with optional radial-to-core Asparagus fuel crossfeed!)
+        if self.crossfeed_enabled && self.vessel.throttle > 0.01 {
+            step_asparagus_crossfeed(&mut self.vessel, &self.catalog);
+        }
         let (thrust_world, gimbal_torque_body) =
             self.vessel
                 .step_propulsion(&self.catalog, atmo.pressure_ratio, pilot_cmd_body, dt);
+
+        // 2-elec. Electrical system (solar arrays in sunlight vs Earth umbral eclipse + reaction wheel drain)
+        let sun_world = DVec3::new(0.75, 0.35, 0.56).normalize();
+        let sas_active = self.sas.mode != SasMode::Off || self.autopilot.enabled || self.maneuver_auto_execute;
+        self.power_state = step_electrical_system(
+            &mut self.vessel,
+            &self.catalog,
+            sun_world,
+            r_body,
+            sas_active,
+            pilot_cmd_body.length().clamp(0.0, 1.0),
+            self.solar_deployed,
+            dt,
+        );
 
         // 2a. 6DOF RCS Linear Translation (H/N/I/J/K/L) on MonoPropellant
         let (rcs_force_world, rcs_act) = self.vessel.step_rcs_translation(
@@ -1466,9 +1634,14 @@ impl SimWorld {
         self.vessel.pos = new_pos;
         self.vessel.vel = new_vel;
 
-        // 6. Rigid-body Attitude Integration (reaction wheels + RCS attitude assist + TVG gimbal + aero + chute damping)
+        // 6. Rigid-body Attitude Integration (reaction wheels disabled if battery dead! + RCS + TVG gimbal + aero + chute)
         let rcs_att_nm = self.vessel.rcs_attitude_torque_nm(&self.catalog);
-        let rw_torque = pilot_cmd_body * (self.vessel.mass_props.reaction_torque_nm + rcs_att_nm);
+        let rw_eff = if self.power_state.powered {
+            self.vessel.mass_props.reaction_torque_nm
+        } else {
+            0.0
+        };
+        let rw_torque = pilot_cmd_body * (rw_eff + rcs_att_nm);
         let chute_damp_torque = if self.vessel.mass_props.parachute_drag_area > 1.0 {
             // Aerodynamic canopy shroud damping prevents perpetual pendulum swinging under the chute
             -self.vessel.ang_vel * (self.vessel.mass_props.inertia_diag_body * 3.5)
@@ -1724,6 +1897,9 @@ impl SimWorld {
         self.step_debris(dt, &body, omega_vec);
 
         self.mission_time_s += dt;
+        if self.universe.vessels.len() > 1 {
+            self.universe.step_background_vessels(&self.catalog, dt);
+        }
         self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
         let alt_end = self.vessel.pos.length() - r_body;
         let v_srf_end = (self.vessel.vel - omega_vec.cross(self.vessel.pos)).length();
@@ -2047,6 +2223,9 @@ impl SimWorld {
             maneuver_burn_time_s: m_burn_s,
             maneuver_pitch_deg: m_pitch,
             maneuver_heading_deg: m_hdg,
+            power: self.power_state,
+            rendezvous: self.rendezvous,
+            tracked_vessel_count: self.universe.vessels.len(),
         }
     }
 }
