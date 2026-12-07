@@ -14,7 +14,7 @@ use egui::{Rect, Sense, Vec2};
 use glam::DVec3;
 use sim_audio::SoundEvent;
 use std::collections::HashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     /// Cached Map heliocentric positions `(mission_time_s, positions)` shared between
@@ -23,7 +23,7 @@ thread_local! {
         RefCell::new((f64::NAN, HashMap::new()));
     /// Pointer screen coordinate where a non-root VAB part was grabbed; re-snap is suppressed
     /// until the cursor moves >= 12 px away so grabbed parts lift off cleanly with zero glue!
-    static VAB_GRAB_ORIGIN_PX: RefCell<Option<egui::Pos2>> = const { RefCell::new(None) };
+    static VAB_GRAB_ORIGIN_PX: Cell<Option<egui::Pos2>> = const { Cell::new(None) };
 }
 
 /// Borrow cached heliocentric body positions for the current frame's `mission_time_s`,
@@ -383,18 +383,18 @@ impl OrbitalSimApp {
         let pointer_in_vp = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
         let suppress_resnap = if self.dragging_subtree.is_some() {
             VAB_GRAB_ORIGIN_PX.with(|cell| {
-                if let Some(origin) = *cell.borrow() {
+                if let Some(origin) = cell.get() {
                     if let Some(pos) = pointer_in_vp {
                         if pos.distance(origin) < 12.0 {
                             return true;
                         }
                     }
-                    *cell.borrow_mut() = None;
+                    cell.set(None);
                 }
                 false
             })
         } else {
-            VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = None);
+            VAB_GRAB_ORIGIN_PX.with(|cell| cell.set(None));
             false
         };
 
@@ -512,7 +512,7 @@ impl OrbitalSimApp {
         // Left-click: KSP 1 direct sandbox manipulation!
         if resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(sub) = self.dragging_subtree.take() {
-                VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = None);
+                VAB_GRAB_ORIGIN_PX.with(|cell| cell.set(None));
                 if let Some(snap) = self.current_snap.clone() {
                     if self.hangar.place_subtree_at_snap(&sub, &snap, &self.catalog) {
                         self.hangar.reset_held_rotation();
@@ -576,7 +576,7 @@ impl OrbitalSimApp {
                     if let Some(sub) = self.hangar.grab_subtree(hit_uid, &self.catalog) {
                         self.dragging_subtree = Some(sub);
                         self.current_snap = None;
-                        VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = pointer_in_vp);
+                        VAB_GRAB_ORIGIN_PX.with(|cell| cell.set(pointer_in_vp));
                         self.vab_pick_cache = None;
                         self.audio.trigger(SoundEvent::DetachPart);
                     }
@@ -593,7 +593,7 @@ impl OrbitalSimApp {
         // Right-click: cancel held part/subtree, delete hovered parked ghost, OR open floating PAW
         if resp.clicked_by(egui::PointerButton::Secondary) {
             if let Some(sub) = self.dragging_subtree.take() {
-                VAB_GRAB_ORIGIN_PX.with(|cell| *cell.borrow_mut() = None);
+                VAB_GRAB_ORIGIN_PX.with(|cell| cell.set(None));
                 self.hangar.cancel_subtree_grab(sub);
                 self.hangar.reset_held_rotation();
                 self.current_snap = None;
