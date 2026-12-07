@@ -504,6 +504,8 @@ mod tests {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                radius_scale: 1.0,
+                height_scale: 1.0,
                 local_rotation_deg: [0.0; 3],
             }],
         };
@@ -632,6 +634,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -643,6 +647,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 1,
                     fuel_fill_ratio: 0.5, // Core tank half empty -> has headroom
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -654,6 +660,8 @@ mod tests {
                     symmetry_count: 2,
                     stage_index: 2,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -665,6 +673,8 @@ mod tests {
                     symmetry_count: 2,
                     stage_index: 2,
                     fuel_fill_ratio: 1.0, // Outer radial booster tanks full
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
             ],

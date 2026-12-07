@@ -1,9 +1,9 @@
 use crate::G0;
-use glam::{DMat3, DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
 use sim_data::{
-    AttachMode, GameCatalog, PartCategory, PartDef, PartInstance, PartModule, ShapeKind,
-    VesselBlueprint,
+    AttachMode, AttachNodeKind, GameCatalog, PartCategory, PartDef, PartInstance, PartModule,
+    PartScale, PartShape, ShapeKind, VesselBlueprint,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
@@ -23,6 +23,10 @@ fn default_true() -> bool {
 
 fn default_one_u8() -> u8 {
     1
+}
+
+fn default_one_f64() -> f64 {
+    1.0
 }
 
 fn default_ambient_temp_k() -> f64 {
@@ -147,6 +151,40 @@ pub struct RuntimePart {
     /// Live ablator burn rate on this tick (kg/s) for GPU ablation sparks & plume coupling.
     #[serde(default)]
     pub ablation_rate_kg_s: f32,
+    /// Procedural tank diameter multiplier (already clamped; always `1.0` on non-tank parts).
+    #[serde(default = "default_one_f64")]
+    pub radius_scale: f64,
+    /// Procedural tank length multiplier (already clamped; always `1.0` on non-tank parts).
+    #[serde(default = "default_one_f64")]
+    pub height_scale: f64,
+}
+
+impl RuntimePart {
+    #[inline]
+    pub fn scale(&self) -> PartScale {
+        PartScale {
+            radius: self.radius_scale,
+            height: self.height_scale,
+        }
+    }
+
+    /// Actual outer dimensions of this part after procedural tank scaling.
+    #[inline]
+    pub fn dimensions(&self, def: &PartDef) -> PartShape {
+        self.scale().apply(def.dimensions)
+    }
+
+    /// Structural dry mass (kg) of the whole symmetry group after procedural tank scaling.
+    #[inline]
+    pub fn group_dry_mass_kg(&self, def: &PartDef) -> f64 {
+        def.dry_mass_kg * self.scale().dry_mass() * self.symmetry_count.max(1) as f64
+    }
+
+    /// Reference frontal area (m²) of one copy after procedural tank scaling.
+    #[inline]
+    pub fn cross_section_m2(&self, def: &PartDef) -> f64 {
+        def.cross_section_m2 * self.scale().area()
+    }
 }
 
 /// Active multi-stage spacecraft with rigid-body kinematics, real propellant flow, and staging.
@@ -224,6 +262,7 @@ impl Vessel {
                 .ok_or_else(|| format!("Unknown part_id '{}'", inst.part_id))?;
             let sym = inst.symmetry_count.max(1) as f64;
             let fill = inst.fuel_fill_ratio.clamp(0.0, 1.0);
+            let scale = inst.scale_for(def);
             let mut capacities_m3 = BTreeMap::new();
             let mut resources_m3 = BTreeMap::new();
             let mut ablator_kg = 0.0;
@@ -232,7 +271,7 @@ impl Vessel {
                 match m {
                     PartModule::Tank { capacities } => {
                         for (res_id, &cap) in capacities {
-                            let total_cap = cap * sym;
+                            let total_cap = cap * scale.volume() * sym;
                             *capacities_m3.entry(res_id.clone()).or_insert(0.0) += total_cap;
                             *resources_m3.entry(res_id.clone()).or_insert(0.0) += total_cap * fill;
                         }
@@ -267,6 +306,8 @@ impl Vessel {
                 current_throttle: 0.0,
                 windward_exposure: 0.0,
                 ablation_rate_kg_s: 0.0,
+                radius_scale: scale.radius,
+                height_scale: scale.height,
             });
         }
 
@@ -338,8 +379,7 @@ impl Vessel {
             let Some(def) = catalog.part(&p.part_id) else {
                 continue;
             };
-            let sym = p.symmetry_count.max(1) as f64;
-            let p_dry = dry_override_kg.unwrap_or(def.dry_mass_kg * sym);
+            let p_dry = dry_override_kg.unwrap_or_else(|| p.group_dry_mass_kg(def));
             let mut p_prop = 0.0;
             for (res_id, &vol) in &p.resources_m3 {
                 if let Some(res) = catalog.resource(res_id) {
@@ -370,15 +410,15 @@ impl Vessel {
                 continue;
             };
             let sym_u8 = p.symmetry_count.max(1);
-            let sym = sym_u8 as f64;
-            let mut m = dry_override_kg.unwrap_or(def.dry_mass_kg * sym);
+            let mut m = dry_override_kg.unwrap_or_else(|| p.group_dry_mass_kg(def));
             for (res_id, &vol) in &p.resources_m3 {
                 if let Some(res) = catalog.resource(res_id) {
                     m += vol.max(0.0) * res.density_kg_per_m3;
                 }
             }
-            let r = def.dimensions.max_radius();
-            let h = def.dimensions.height;
+            let dims = p.dimensions(def);
+            let r = dims.max_radius();
+            let h = dims.height;
             let local_iyy = 0.5 * m * r * r;
             let local_ixx = (1.0 / 12.0) * m * (3.0 * r * r + h * h);
 
@@ -492,7 +532,9 @@ impl Vessel {
                 continue;
             };
             let sym = p.symmetry_count.max(1) as f64;
-            let p_dry = eva_dry_override_kg.unwrap_or(def.dry_mass_kg * sym);
+            let dims = p.dimensions(def);
+            let cross_section_m2 = p.cross_section_m2(def);
+            let p_dry = eva_dry_override_kg.unwrap_or_else(|| p.group_dry_mass_kg(def));
             let mut p_prop = 0.0;
             for (res_id, &vol) in &p.resources_m3 {
                 if let Some(res) = catalog.resource(res_id) {
@@ -514,21 +556,21 @@ impl Vessel {
             };
             weighted_com += centroid * p_total;
 
-            let half_h = 0.5 * def.dimensions.height;
+            let half_h = 0.5 * dims.height;
             let part_top_y = p.vessel_pos.y + half_h;
             let part_bot_y = p.vessel_pos.y - half_h;
             bottom_extent = bottom_extent.min(part_bot_y);
             top_extent = top_extent.max(part_top_y);
 
-            let is_fin_shape = def.dimensions.kind == ShapeKind::Fin;
+            let is_fin_shape = dims.kind == ShapeKind::Fin;
             if !is_fin_shape && part_top_y > highest_y {
                 highest_y = part_top_y;
-                nose_radius = def.dimensions.radius_bottom.max(0.3);
+                nose_radius = dims.radius_bottom.max(0.3);
                 top_wave_drag_factor = classify_nose_wave_drag_factor(def);
             }
 
             let mut is_fin = is_fin_shape;
-            let mut part_aero_weight = def.drag_cd * def.cross_section_m2 * sym * 0.45;
+            let mut part_aero_weight = def.drag_cd * cross_section_m2 * sym * 0.45;
 
             for m in &def.modules {
                 match m {
@@ -547,11 +589,11 @@ impl Vessel {
                         control_authority,
                     } => {
                         lift_coeff += cl * sym * 0.25;
-                        part_aero_weight += (cl * 1.4 + cd_s) * def.cross_section_m2 * sym;
+                        part_aero_weight += (cl * 1.4 + cd_s) * cross_section_m2 * sym;
                         if *control_authority > 0.0 {
                             is_fin = true;
                             fin_control_torque_scale +=
-                                control_authority * def.cross_section_m2 * sym * 1.5;
+                                control_authority * cross_section_m2 * sym * 1.5;
                         }
                     }
                     PartModule::Parachute {
@@ -593,10 +635,10 @@ impl Vessel {
                 // Retracted landing legs stow flush (0 extra drag); deployed legs add +0.35 m^2 below.
                 0.0
             } else if is_fin {
-                def.drag_cd * fairing_drag_mult * def.cross_section_m2 * sym * 0.65
+                def.drag_cd * fairing_drag_mult * cross_section_m2 * sym * 0.65
             } else {
-                let r_self = def.dimensions.max_radius().max(0.05);
-                let area_self = (PI * r_self * r_self).max(def.cross_section_m2 * 0.5);
+                let r_self = dims.max_radius().max(0.05);
+                let area_self = (PI * r_self * r_self).max(cross_section_m2 * 0.5);
 
                 // Search for the closest coaxial part directly above `p` (covering its frontal face)
                 let mut r_above = 0.0_f64;
@@ -610,21 +652,22 @@ impl Vessel {
                     let Some(odef) = catalog.part(&other.part_id) else {
                         continue;
                     };
-                    if odef.dimensions.kind == ShapeKind::Fin {
+                    let odims = other.dimensions(odef);
+                    if odims.kind == ShapeKind::Fin {
                         continue;
                     }
                     // Radial symmetry groups on the same lateral offset shield each other; centerline shields centerline.
                     let dx = other.vessel_pos.x - p.vessel_pos.x;
                     let dz = other.vessel_pos.z - p.vessel_pos.z;
                     let lat_dist = (dx * dx + dz * dz).sqrt();
-                    if lat_dist > 0.35 * r_self.max(odef.dimensions.max_radius()).max(0.4) {
+                    if lat_dist > 0.35 * r_self.max(odims.max_radius()).max(0.4) {
                         continue;
                     }
-                    let other_bot_y = other.vessel_pos.y - 0.5 * odef.dimensions.height;
+                    let other_bot_y = other.vessel_pos.y - 0.5 * odims.height;
                     let gap = other_bot_y - part_top_y;
                     // Part `other` sits above `p` (allow small overlap/node gap tolerance)
                     if other.vessel_pos.y > p.vessel_pos.y + 0.05 && (-0.45..1.25).contains(&gap) {
-                        let r_o_bottom = odef.dimensions.radius_bottom.max(odef.dimensions.radius_top * 0.8);
+                        let r_o_bottom = odims.radius_bottom.max(odims.radius_top * 0.8);
                         if gap < best_gap || r_o_bottom > r_above {
                             best_gap = gap;
                             r_above = r_above.max(r_o_bottom);
@@ -638,8 +681,8 @@ impl Vessel {
                 // Exposed frontal annulus + realistic skin-friction drag along cylinder wall
                 let frontal_exposed = (area_self - PI * r_above * r_above).max(0.0);
                 // Wetted cylinder/cone wall area * turbulent skin friction coeff (~0.005..0.008)
-                let avg_r = 0.5 * (def.dimensions.radius_top + def.dimensions.radius_bottom);
-                let wetted_area = 2.0 * PI * avg_r * def.dimensions.height;
+                let avg_r = 0.5 * (dims.radius_top + dims.radius_bottom);
+                let wetted_area = 2.0 * PI * avg_r * dims.height;
                 let skin_friction_area = wetted_area * 0.0085;
 
                 // Blunt-top penalty if this part's top face is a flat exposed cylinder with nothing above it!
@@ -647,7 +690,7 @@ impl Vessel {
                     if is_streamlined_nose(def) {
                         // Sleek nosecone / fairing / conical pod cuts frontal pressure drag sharply!
                         0.48
-                    } else if def.dimensions.kind == ShapeKind::Cylinder {
+                    } else if dims.kind == ShapeKind::Cylinder {
                         // Blunt flat top exposed to freestream has high stagnation pressure drag (~1.85x)
                         1.85
                     } else {
@@ -695,8 +738,9 @@ impl Vessel {
             let Some(def) = catalog.part(&p.part_id) else {
                 continue;
             };
-            let r = def.dimensions.max_radius();
-            let h = def.dimensions.height;
+            let dims = p.dimensions(def);
+            let r = dims.max_radius();
+            let h = dims.height;
             // Solid cylinder approximation around local center
             let local_iyy = 0.5 * m * r * r;
             let local_ixx = (1.0 / 12.0) * m * (3.0 * r * r + h * h);
@@ -953,7 +997,7 @@ impl Vessel {
                 for dp in &debris_parts {
                     if let Some(def) = catalog.part(&dp.part_id) {
                         let sym = dp.symmetry_count.max(1) as f64;
-                        let mut m = def.dry_mass_kg * sym;
+                        let mut m = dp.group_dry_mass_kg(def);
                         for (rid, &vol) in &dp.resources_m3 {
                             if let Some(res) = catalog.resource(rid) {
                                 m += vol * res.density_kg_per_m3;
@@ -961,7 +1005,7 @@ impl Vessel {
                         }
                         d_mass += m;
                         d_com_local += dp.vessel_pos * m;
-                        d_drag += def.drag_cd * def.cross_section_m2 * sym * 0.35;
+                        d_drag += def.drag_cd * dp.cross_section_m2(def) * sym * 0.35;
                     }
                 }
                 let d_mass = d_mass.max(10.0);
@@ -1159,7 +1203,7 @@ impl Vessel {
                     dp.current_throttle = 0.0;
                     if let Some(def) = catalog.part(&dp.part_id) {
                         let sym = dp.symmetry_count.max(1) as f64;
-                        let mut m = def.dry_mass_kg * sym;
+                        let mut m = dp.group_dry_mass_kg(def);
                         for (rid, &vol) in &dp.resources_m3 {
                             if let Some(res) = catalog.resource(rid) {
                                 m += vol * res.density_kg_per_m3;
@@ -1167,7 +1211,7 @@ impl Vessel {
                         }
                         d_mass += m;
                         d_com_local += dp.vessel_pos * m;
-                        d_drag += def.drag_cd * def.cross_section_m2 * sym * 0.45;
+                        d_drag += def.drag_cd * dp.cross_section_m2(def) * sym * 0.45;
                     }
                     debris_parts.push(dp);
                 }
@@ -1661,7 +1705,127 @@ impl Vessel {
     }
 }
 
+/// Move a child's stored `local_offset` so it stays flush with its parent when either side of the
+/// joint changes scale. `parent` / `child` are `(definition, old scale, new scale)`.
+///
+/// Works by deltas, so manual nudges away from the canonical node are preserved. Stack joints slide
+/// along the parent's axis; radial joints follow the wall outward and keep their relative height.
+pub fn rescale_attach_offset(
+    offset: [f64; 3],
+    mode: AttachMode,
+    parent_rotation_deg: [f32; 3],
+    parent: (&PartDef, PartScale, PartScale),
+    child: (&PartDef, PartScale, PartScale),
+) -> [f64; 3] {
+    let (parent_def, p0, p1) = parent;
+    let (child_def, c0, c1) = child;
+    if p0 == p1 && c0 == c1 {
+        return offset;
+    }
+    let off = DVec3::from_array(offset);
+    let [pitch, roll, yaw] = parent_rotation_deg.map(|d| (d as f64).to_radians());
+    let parent_axis = DQuat::from_euler(EulerRot::YXZ, roll, pitch, yaw) * DVec3::Y;
+
+    let moved = match mode {
+        AttachMode::Root => return offset,
+        AttachMode::Top | AttachMode::Bottom => {
+            let (parent_node, child_node, side) = if mode == AttachMode::Top {
+                (AttachNodeKind::Top, AttachNodeKind::Bottom, 1.0)
+            } else {
+                (AttachNodeKind::Bottom, AttachNodeKind::Top, -1.0)
+            };
+            // Parts snapped onto a tilted parent still stack along vessel +Y, while subassemblies
+            // rotated as a whole stack along the parent's own axis: follow whichever matches.
+            let along = side * off.length();
+            let axis = if off.distance(parent_axis * along) + 1e-6 < off.distance(DVec3::Y * along) {
+                parent_axis
+            } else {
+                DVec3::Y
+            };
+            off + axis
+                * (parent_def.stack_node_y(parent_node) * (p1.height - p0.height)
+                    - child_def.stack_node_y(child_node) * (c1.height - c0.height))
+        }
+        AttachMode::Radial => {
+            let axial = off.dot(parent_axis);
+            let lateral = off - parent_axis * axial;
+            let wall_r = parent_def.dimensions.outer_radius_at(axial / p0.height);
+            let outward = wall_r * (p1.radius - p0.radius)
+                + child_def.radial_mount_radius() * (c1.radius - c0.radius);
+            parent_axis * (axial * p1.height / p0.height)
+                + lateral
+                + lateral.normalize_or(parent_axis.any_orthonormal_vector()) * outward
+        }
+    };
+    moved.to_array()
+}
+
+/// Resize a procedural tank inside a blueprint, re-seating it on its parent and every direct child
+/// on its new end caps / wall so the stack stays gap-free (deeper descendants follow their parents).
+///
+/// Returns `false` and leaves the blueprint untouched if `uid` is missing, is not a tank, the scale
+/// is non-finite, or nothing would change.
+pub fn set_tank_scale(
+    blueprint: &mut VesselBlueprint,
+    uid: u64,
+    radius_scale: f64,
+    height_scale: f64,
+    catalog: &GameCatalog,
+) -> bool {
+    if !radius_scale.is_finite() || !height_scale.is_finite() {
+        return false;
+    }
+    let Some(idx) = blueprint.parts.iter().position(|p| p.uid == uid) else {
+        return false;
+    };
+    let tank = blueprint.parts[idx].clone();
+    let Some(tank_def) = catalog
+        .part(&tank.part_id)
+        .filter(|d| d.category == PartCategory::Tank)
+    else {
+        return false;
+    };
+    let old = tank.scale_for(tank_def);
+    let new = PartScale::clamped(radius_scale, height_scale);
+    if (new.radius - old.radius).abs() < 1e-6 && (new.height - old.height).abs() < 1e-6 {
+        return false;
+    }
+
+    let parent = tank
+        .parent_uid
+        .and_then(|pid| blueprint.parts.iter().find(|p| p.uid == pid))
+        .and_then(|p| Some((p.local_rotation_deg, catalog.part(&p.part_id)?, p)));
+    if let Some((parent_rot, parent_def, parent_inst)) = parent {
+        let ps = parent_inst.scale_for(parent_def);
+        blueprint.parts[idx].local_offset = rescale_attach_offset(
+            tank.local_offset,
+            tank.attach_mode,
+            parent_rot,
+            (parent_def, ps, ps),
+            (tank_def, old, new),
+        );
+    }
+    for child in blueprint.parts.iter_mut().filter(|p| p.parent_uid == Some(uid)) {
+        if let Some(child_def) = catalog.part(&child.part_id) {
+            let cs = child.scale_for(child_def);
+            child.local_offset = rescale_attach_offset(
+                child.local_offset,
+                child.attach_mode,
+                tank.local_rotation_deg,
+                (tank_def, old, new),
+                (child_def, cs, cs),
+            );
+        }
+    }
+    blueprint.parts[idx].radius_scale = new.radius;
+    blueprint.parts[idx].height_scale = new.height;
+    true
+}
+
 /// Resolve cumulative vessel-local coordinates for every part in a blueprint tree.
+///
+/// `local_offset` is stored for the already scaled geometry (see `set_tank_scale`), so summing the
+/// offset chain is exact for procedural tanks too.
 pub fn compute_vessel_local_positions(blueprint: &VesselBlueprint) -> HashMap<u64, DVec3> {
     let by_uid: HashMap<u64, &PartInstance> = blueprint.parts.iter().map(|p| (p.uid, p)).collect();
     let mut cache: HashMap<u64, DVec3> = HashMap::new();
@@ -1729,24 +1893,25 @@ fn extract_mach_shoulders(
         if p.part_id.contains("landing_leg") {
             continue;
         }
-        let h = def.dimensions.height.max(0.05);
+        let dims = p.dimensions(def);
+        let h = dims.height.max(0.05);
         let y_top = p.vessel_pos.y + 0.5 * h;
         let y_bot = p.vessel_pos.y - 0.5 * h;
         let lat_offset = (p.vessel_pos.x * p.vessel_pos.x + p.vessel_pos.z * p.vessel_pos.z).sqrt();
-        let is_fin = def.dimensions.kind == ShapeKind::Fin;
+        let is_fin = dims.kind == ShapeKind::Fin;
 
         // Effective radial reach from the vessel centerline:
         // - Centerline/radial bodies: lateral offset + local cone/frustum radius R(t).
         // - Fins: root offset + span contribution (scaled conservatively for 3D condensation collar).
         let r_top_outer = if is_fin {
-            lat_offset + def.dimensions.radius_top * 0.45
+            lat_offset + dims.radius_top * 0.45
         } else {
-            lat_offset + def.dimensions.radius_top
+            lat_offset + dims.radius_top
         };
         let r_bot_outer = if is_fin {
-            lat_offset + def.dimensions.radius_bottom * 0.65
+            lat_offset + dims.radius_bottom * 0.65
         } else {
-            lat_offset + def.dimensions.radius_bottom
+            lat_offset + dims.radius_bottom
         };
         let part_max_r = r_top_outer.max(r_bot_outer);
         if part_max_r > max_radius_m {
@@ -1790,16 +1955,17 @@ fn extract_mach_shoulders(
         if p.part_id.contains("landing_leg") {
             continue;
         }
-        let h = def.dimensions.height.max(0.05);
+        let dims = p.dimensions(def);
+        let h = dims.height.max(0.05);
         let y_top = p.vessel_pos.y + 0.5 * h;
         let y_bot = p.vessel_pos.y - 0.5 * h;
         let lat_offset = (p.vessel_pos.x * p.vessel_pos.x + p.vessel_pos.z * p.vessel_pos.z).sqrt();
-        let is_fin = def.dimensions.kind == ShapeKind::Fin;
+        let is_fin = dims.kind == ShapeKind::Fin;
 
         if is_fin {
             // Swept fin leading-edge / root expansion shoulder
-            let fin_r = lat_offset + def.dimensions.radius_bottom * 0.60;
-            let dr = (def.dimensions.radius_bottom - def.dimensions.radius_top).max(0.15);
+            let fin_r = lat_offset + dims.radius_bottom * 0.60;
+            let dr = (dims.radius_bottom - dims.radius_top).max(0.15);
             let sym_boost = (p.symmetry_count.max(1) as f64 / 4.0).clamp(0.5, 1.25);
             let strength = ((dr / max_radius_m) * 0.85 * sym_boost).clamp(0.08, 1.0);
             candidates.push(MachShoulder {
@@ -1811,9 +1977,9 @@ fn extract_mach_shoulders(
         }
 
         // Tapered nosecone / capsule / interstage frustum expanding downward (r_bottom > r_top)
-        if def.dimensions.radius_bottom > def.dimensions.radius_top + 0.06 {
-            let dr = def.dimensions.radius_bottom - def.dimensions.radius_top;
-            let r_outer = lat_offset + def.dimensions.radius_bottom;
+        if dims.radius_bottom > dims.radius_top + 0.06 {
+            let dr = dims.radius_bottom - dims.radius_top;
+            let r_outer = lat_offset + dims.radius_bottom;
             let slope = (dr / h).clamp(0.12, 2.5);
             let strength =
                 ((dr / max_radius_m) * (0.65 + 0.55 * slope.min(1.5))).clamp(0.12, 1.2);
@@ -1828,7 +1994,7 @@ fn extract_mach_shoulders(
         if lat_offset > 0.25 {
             let b_above = (((top_extent - (y_top + 0.15)) / dy).floor() as isize)
                 .clamp(0, (BINS - 1) as isize) as usize;
-            let r_outer = lat_offset + def.dimensions.max_radius();
+            let r_outer = lat_offset + dims.max_radius();
             let r_prev = envelope[b_above];
             if r_outer > r_prev + 0.08 {
                 let dr = r_outer - r_prev;
@@ -2005,6 +2171,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                 },
                 PartInstance {
                     uid: 2,
@@ -2016,6 +2184,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                 },
             ],
         };
@@ -2180,6 +2350,8 @@ mod tests {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                radius_scale: 1.0,
+                height_scale: 1.0,
             }],
         };
         let probe = Vessel::from_blueprint(&single_bp, &catalog).expect("build single probe");
@@ -2217,6 +2389,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 1,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                 },
                 PartInstance {
                     uid: 2,
@@ -2228,6 +2402,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                 },
                 PartInstance {
                     uid: 3,
@@ -2239,6 +2415,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                 },
             ],
         };
@@ -2425,6 +2603,8 @@ mod tests {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                radius_scale: 1.0,
+                height_scale: 1.0,
                 local_rotation_deg: [0.0; 3],
             }],
         };
@@ -2496,5 +2676,183 @@ mod tests {
             "Expected ~25 m/s prograde speed gain using live burn frame, got {:.2} m/s",
             dv_gain
         );
+    }
+
+    /// Largest distance between mating stack nodes / radial walls over every joint of `bp`.
+    fn max_joint_gap(bp: &VesselBlueprint, catalog: &GameCatalog) -> f64 {
+        let pos = compute_vessel_local_positions(bp);
+        let mut worst = 0.0_f64;
+        for child in &bp.parts {
+            let Some(parent) = bp.parts.iter().find(|p| Some(p.uid) == child.parent_uid) else {
+                continue;
+            };
+            let (pd, cd) = (
+                catalog.part(&parent.part_id).unwrap(),
+                catalog.part(&child.part_id).unwrap(),
+            );
+            let (ps, cs) = (parent.scale_for(pd), child.scale_for(cd));
+            let rel = pos[&child.uid] - pos[&parent.uid];
+            let gap = match child.attach_mode {
+                AttachMode::Top => {
+                    rel.y + cd.stack_node_y(AttachNodeKind::Bottom) * cs.height
+                        - pd.stack_node_y(AttachNodeKind::Top) * ps.height
+                }
+                AttachMode::Bottom => {
+                    rel.y + cd.stack_node_y(AttachNodeKind::Top) * cs.height
+                        - pd.stack_node_y(AttachNodeKind::Bottom) * ps.height
+                }
+                AttachMode::Radial => {
+                    rel.x.hypot(rel.z)
+                        - ps.apply(pd.dimensions).outer_radius_at(rel.y)
+                        - cd.radial_mount_radius() * cs.radius
+                }
+                AttachMode::Root => 0.0,
+            };
+            worst = worst.max(gap.abs());
+        }
+        worst
+    }
+
+    /// Burn every reachable drop of propellant in vacuum and return the real expended delta-v.
+    fn burn_to_depletion(mut vessel: Vessel, catalog: &GameCatalog) -> f64 {
+        vessel.landed = false;
+        vessel.throttle = 1.0;
+        vessel.activate_next_stage(catalog, 0.0, &mut 0);
+        for _ in 0..200_000 {
+            vessel.step_propulsion(catalog, 0.0, DVec3::ZERO, 0.05);
+            if vessel.active_engines_depleted() {
+                return vessel.total_dv_expended_m_s;
+            }
+        }
+        panic!("vessel never ran dry");
+    }
+
+    #[test]
+    fn scaled_tank_multiplies_capacity_keeps_stack_flush_and_boosts_dv() {
+        let catalog = test_catalog();
+        let base_bp = catalog.vessels.get("orbital_starter").expect("starter").clone();
+        assert!(max_joint_gap(&base_bp, &catalog) < 1e-9, "reference stack must be flush");
+
+        let mut bp = base_bp.clone();
+        assert!(set_tank_scale(&mut bp, 7, 1.5, 2.0, &catalog));
+        let gap = max_joint_gap(&bp, &catalog);
+        assert!(gap < 1e-9, "scaled stack must have zero gaps, got {gap} m");
+
+        // The booster tank (h = 6.2 m) doubles in length: its centre drops by half the growth and
+        // the engine below it by all of it; everything above stays put.
+        let (p0, p1) = (
+            compute_vessel_local_positions(&base_bp),
+            compute_vessel_local_positions(&bp),
+        );
+        assert!((p1[&6] - p0[&6]).length() < 1e-12);
+        assert!((p1[&7].y - p0[&7].y + 3.1).abs() < 1e-9);
+        assert!((p1[&8].y - p0[&8].y + 6.2).abs() < 1e-9);
+        assert!((p1[&9].x - 0.9 * 1.5).abs() < 1e-9, "fins must follow the wider wall");
+
+        let base = Vessel::from_blueprint(&base_bp, &catalog).unwrap();
+        let big = Vessel::from_blueprint(&bp, &catalog).unwrap();
+        let tank = |v: &Vessel| v.parts.iter().find(|p| p.uid == 7).unwrap().clone();
+        let (t0, t1) = (tank(&base), tank(&big));
+        assert_eq!((t1.radius_scale, t1.height_scale), (1.5, 2.0));
+        for res in ["lox", "rp1"] {
+            assert!((t1.capacities_m3[res] / t0.capacities_m3[res] - 4.5).abs() < 1e-12);
+            assert!((t1.resources_m3[res] / t0.resources_m3[res] - 4.5).abs() < 1e-12);
+        }
+        let def = catalog.part(&t1.part_id).unwrap();
+        let extra_dry = def.dry_mass_kg * (0.15 + 0.85 * 4.5_f64.powf(0.85) - 1.0);
+        let dry_delta = big.mass_props.dry_mass_kg - base.mass_props.dry_mass_kg;
+        assert!((dry_delta - extra_dry).abs() < 1e-6);
+        assert!((t1.cross_section_m2(def) - def.cross_section_m2 * 2.25).abs() < 1e-12);
+        assert!((big.mass_props.bottom_extent_m - base.mass_props.bottom_extent_m + 6.2).abs() < 1e-9);
+        assert!(big.mass_props.max_radius_m > base.mass_props.max_radius_m + 0.4);
+        assert!(big.mass_props.effective_drag_area > base.mass_props.effective_drag_area);
+        assert!(big.mass_props.inertia_diag_body.x > 4.0 * base.mass_props.inertia_diag_body.x);
+
+        // Per-tick fast path and the full rebuild must agree on scaled mass & inertia.
+        let mut fast = big.clone();
+        fast.recompute_mass_and_inertia_fast(&catalog);
+        assert!((fast.mass_props.total_mass_kg - big.mass_props.total_mass_kg).abs() < 1e-6);
+        let di = fast.mass_props.inertia_diag_body - big.mass_props.inertia_diag_body;
+        assert!(di.length() < 1e-6 * big.mass_props.inertia_diag_body.length());
+
+        // Real propellant burn of the booster stage, not just the rocket equation on paper.
+        let (dv0, dv1) = (
+            burn_to_depletion(base, &catalog),
+            burn_to_depletion(big, &catalog),
+        );
+        assert!(dv1 > dv0 * 1.4, "bigger tank must boost stage dv: {dv0:.0} -> {dv1:.0} m/s");
+    }
+
+    #[test]
+    fn tank_rescale_is_reversible_preserves_nudges_and_rejects_non_tanks() {
+        let catalog = test_catalog();
+        let mut bp = catalog.vessels.get("orbital_starter").expect("starter").clone();
+        let engine = bp.parts.iter().position(|p| p.uid == 8).unwrap();
+        bp.parts[engine].local_offset[0] += 0.3;
+        bp.parts[engine].local_offset[1] -= 0.2;
+        let before = bp.clone();
+
+        assert!(!set_tank_scale(&mut bp, 8, 1.5, 1.5, &catalog), "engines are not procedural");
+        assert!(!set_tank_scale(&mut bp, 999, 1.5, 1.5, &catalog));
+        assert!(!set_tank_scale(&mut bp, 7, f64::NAN, 1.5, &catalog));
+        assert!(!set_tank_scale(&mut bp, 7, 1.0, 1.0, &catalog), "no-op must report false");
+
+        assert!(set_tank_scale(&mut bp, 7, 9.0, 9.0, &catalog));
+        let tank = bp.parts.iter().find(|p| p.uid == 7).unwrap();
+        assert_eq!((tank.radius_scale, tank.height_scale), (2.0, 3.0), "scales must clamp");
+        assert!((bp.parts[engine].local_offset[0] - 0.3).abs() < 1e-12);
+
+        assert!(set_tank_scale(&mut bp, 7, 0.7, 0.45, &catalog));
+        assert!(set_tank_scale(&mut bp, 7, 1.0, 1.0, &catalog));
+        for (a, b) in bp.parts.iter().zip(&before.parts) {
+            let d = DVec3::from_array(a.local_offset) - DVec3::from_array(b.local_offset);
+            assert!(d.length() < 1e-9, "part #{} drifted by {}", a.uid, d.length());
+        }
+
+        // Stray scale fields on a non-tank (hand-edited TOML) must not change its physics.
+        bp.parts[engine].radius_scale = 2.0;
+        let stray = Vessel::from_blueprint(&bp, &catalog).unwrap();
+        let clean = Vessel::from_blueprint(&before, &catalog).unwrap();
+        assert!((stray.mass_props.total_mass_kg - clean.mass_props.total_mass_kg).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tank_rescale_follows_axis_of_rotated_subassembly() {
+        let catalog = test_catalog();
+        let tank = catalog.part("tank_methalox_med").unwrap();
+        let (from, to) = (PartScale::UNIT, PartScale::clamped(1.5, 2.0));
+        let child = (catalog.part("eng_raptor_vac").unwrap(), from, from);
+        let fin = (catalog.part("fin_delta").unwrap(), from, from);
+        // Yaw +90° about Z maps the tank's +Y axis onto vessel -X.
+        let rot = [0.0, 0.0, 90.0];
+
+        let rotated = rescale_attach_offset([2.3, 0.0, 0.0], AttachMode::Bottom, rot, (tank, from, to), child);
+        assert!((DVec3::from_array(rotated) - DVec3::new(4.0, 0.0, 0.0)).length() < 1e-6);
+        let upright = rescale_attach_offset([0.0, -2.3, 0.0], AttachMode::Bottom, rot, (tank, from, to), child);
+        assert!((DVec3::from_array(upright) - DVec3::new(0.0, -4.0, 0.0)).length() < 1e-6);
+        let wall = rescale_attach_offset([1.0, 0.625, 0.0], AttachMode::Radial, rot, (tank, from, to), fin);
+        assert!((DVec3::from_array(wall) - DVec3::new(2.0, 0.9375, 0.0)).length() < 1e-6);
+    }
+
+    #[test]
+    fn runtime_part_scale_survives_save_and_defaults_for_old_saves() {
+        let catalog = test_catalog();
+        let mut bp = catalog.vessels.get("orbital_starter").expect("starter").clone();
+        assert!(set_tank_scale(&mut bp, 7, 1.5, 2.0, &catalog));
+        let vessel = Vessel::from_blueprint(&bp, &catalog).unwrap();
+        let text = toml::to_string_pretty(&vessel).unwrap();
+        let mut reloaded: Vessel = toml::from_str(&text).unwrap();
+        reloaded.mark_mass_dirty();
+        reloaded.recompute_mass_properties(&catalog);
+        let dm = reloaded.mass_props.total_mass_kg - vessel.mass_props.total_mass_kg;
+        assert!(dm.abs() < 1e-6);
+
+        let old_save: String = text
+            .lines()
+            .filter(|l| !l.starts_with("radius_scale") && !l.starts_with("height_scale"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let legacy: Vessel = toml::from_str(&old_save).unwrap();
+        assert!(legacy.parts.iter().all(|p| p.scale() == PartScale::UNIT));
     }
 }

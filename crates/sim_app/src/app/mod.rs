@@ -2,6 +2,7 @@ mod career_ui;
 mod flight_drawers;
 mod flight_hud;
 mod flight_modals;
+#[path = "../ground_track_hud.rs"] mod ground_track_hud;
 mod input;
 mod pause_settings;
 mod startup;
@@ -178,6 +179,8 @@ pub struct OrbitalSimApp {
     pub(super) prev_active_engines: usize,
     pub(super) prev_orbit_achieved: bool,
     pub(super) prev_stage_count: usize,
+    /// SFS-style HUD mode (`F2`): `0 = Full`, `1 = Minimal`, `2 = Pure Cinematic`; `TRK` / `F3` ground-track window.
+    pub hud_mode: u8, pub(super) show_ground_track: bool,
 }
 
 impl OrbitalSimApp {
@@ -237,7 +240,7 @@ impl OrbitalSimApp {
             ordered_solar_bodies, cached_flight_dv: None, map_bg_orbit_cache: MapBgOrbitCache::default(),
             last_event_seq: 0, mission_summary_open: false, mission_summary_dismissed: false,
             was_airborne: false, quicksave_path, ctl_server, audio, audio_volume: 0.65, audio_muted: false,
-            prev_active_engines: 0, prev_orbit_achieved: false, prev_stage_count: 0,
+            prev_active_engines: 0, prev_orbit_achieved: false, prev_stage_count: 0, hud_mode: 0, show_ground_track: false,
         };
         app.apply_startup_scene(startup)?;
         Ok(app)
@@ -657,7 +660,7 @@ impl eframe::App for OrbitalSimApp {
         }
 
         self.sync_audio();
-        self.draw_top_bar(ctx);
+        if self.hud_mode < 2 || self.scene == AppScene::Hangar { self.draw_top_bar(ctx); } // Cinematic = bare 3D view
         if self.scene == AppScene::Hangar { self.draw_vab_left_palette(ctx); }
         let (viewport_rect, map_vp): (Rect, glam::Mat4) = self.paint_3d_viewport(ctx);
         if self.scene == AppScene::Hangar {
@@ -665,7 +668,7 @@ impl eframe::App for OrbitalSimApp {
         } else {
             self.draw_flight_hud(ctx, viewport_rect, map_vp);
         }
-        if self.show_career_drawer { self.draw_career_window(ctx); }
+        if self.show_career_drawer && (self.hud_mode == 0 || self.scene == AppScene::Hangar) { self.draw_career_window(ctx); }
         self.draw_pause_and_settings_modals(ctx);
 
         ctx.request_repaint();
@@ -754,7 +757,7 @@ pub(super) fn build_display_stages(
         .collect()
 }
 
-fn empty_stage_dv(stage_index: u32) -> StageDeltaV {
+pub(super) fn empty_stage_dv(stage_index: u32) -> StageDeltaV {
     StageDeltaV {
         stage_index, wet_mass_kg: 0.0, dry_mass_kg: 0.0, propellant_kg: 0.0,
         thrust_sl_n: 0.0, thrust_vac_n: 0.0, isp_sl_s: 0.0, isp_vac_s: 0.0,

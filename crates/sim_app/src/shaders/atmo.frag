@@ -8,12 +8,39 @@ uniform float u_atmo_radius;
 uniform vec3 u_sun_dir;
 uniform float u_altitude_norm;
 uniform vec3 u_atmo_tint;
+uniform mat3 u_body_basis;   // body-fixed -> render space (magnetic dipole frame for the auroras)
+uniform float u_time_s;
+uniform float u_aurora;      // 0 = none, 1 = emerald oxygen ovals (Terran/Thalassa), 2 = violet (Jovian)
+uniform float u_sky_body;    // 1 = far "sky neighbour" pass without depth occlusion -> clip at the limb
 
 out vec4 frag_color;
 
 // Jimenez Interleaved Gradient Noise for band-free 5-step atmospheric raymarch
 float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// Compact 3D value noise for the auroral curtain sheets & rays
+float hash31(vec3 p) {
+    p = fract(p * vec3(443.8975, 397.2973, 491.1871));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i);
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+               mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
 }
 
 void main() {
@@ -36,6 +63,10 @@ void main() {
     float t0 = max(0.0, -b - half_chord);
     float t1 = min(t_back, -b + half_chord);
     if (t1 <= t0) discard;
+    // Sky-neighbour bodies are drawn at the far plane without a depth buffer of their own: the shell
+    // must not glow across the planet disc, so rays that strike the solid sphere are rejected here
+    // (exactly what the depth test does for the focused planet).
+    if (u_sky_body > 0.5 && b < 0.0 && dot(perp, perp) < 1.0) discard;
 
     vec3 sun_dir = normalize(u_sun_dir);
     float cos_theta = dot(rd, sun_dir);
@@ -52,6 +83,8 @@ void main() {
     vec3 rayleigh_acc = vec3(0.0);
     vec3 mie_acc = vec3(0.0);
     float airglow_acc = 0.0;
+    vec3 aurora_acc = vec3(0.0);
+    vec3 sun_bf = sun_dir * u_body_basis;
 
     // Derive planet-specific Rayleigh/Mie scattering palette from u_atmo_tint.
     // Terran default [0.35, 0.64, 0.98] preserves the exact original Rayleigh blue + golden sunset curve,
@@ -93,6 +126,28 @@ void main() {
 
         float glow_layer = exp(-pow((h_frac - 0.24) / 0.14, 2.0));
         airglow_acc += glow_layer * (1.0 - shadow) * step_w;
+
+        // Polar auroral curtains (64..78 deg magnetic latitude around a 10 deg tilted dipole, oval
+        // pushed toward the night side): emerald lower fringe, violet crown, vertical shimmering rays.
+        if (u_aurora > 0.5) {
+            const vec3 MAG_AXIS = vec3(0.17365, 0.98481, 0.0);
+            vec3 n_bf = up_p * u_body_basis;
+            float hemi = (dot(n_bf, MAG_AXIS) >= 0.0) ? 1.0 : -1.0;
+            float s_lat = dot(n_bf, normalize(MAG_AXIS * hemi - sun_bf * 0.07));
+            float band = smoothstep(0.885, 0.925, s_lat) * (1.0 - smoothstep(0.955, 0.985, s_lat));
+            float amt = band * smoothstep(0.22, -0.12, sun_dot);
+            if (amt > 0.004) {
+                float sheet = vnoise3(vec3(n_bf.x * 7.0, n_bf.z * 7.0, u_time_s * 0.09 + hemi * 3.7));
+                float rays = vnoise3(vec3(n_bf.z * 23.0 + sheet * 1.7, n_bf.x * 23.0, u_time_s * 0.21));
+                float curtain = smoothstep(0.30, 0.85, sheet) * (0.35 + 0.65 * rays);
+                float low = exp(-pow((h_frac - 0.30) / 0.17, 2.0));
+                float high = exp(-pow((h_frac - 0.62) / 0.22, 2.0));
+                float violet = step(1.5, u_aurora);
+                vec3 a_col = mix(vec3(0.10, 1.00, 0.42), vec3(0.58, 0.24, 0.98), violet * 0.6) * low
+                           + vec3(0.52, 0.22, 0.95) * high * (0.45 + 0.35 * violet);
+                aurora_acc += a_col * (curtain * amt * step_w);
+            }
+        }
     }
 
     vec3 col = rayleigh_acc * rayleigh_base * phase_r * 2.15
@@ -104,5 +159,7 @@ void main() {
     col *= inside_fade;
 
     col = col / (vec3(1.0) + col * 0.45);
+    // Auroral emission is added after the scattering tone curve so the curtains stay saturated
+    col += aurora_acc * 1.35;
     frag_color = vec4(col, 1.0);
 }

@@ -165,6 +165,8 @@ impl UniverseState {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -176,6 +178,8 @@ impl UniverseState {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -187,6 +191,8 @@ impl UniverseState {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
             ],
@@ -849,7 +855,7 @@ fn find_top_stack_anchor(vessel: &Vessel, catalog: &GameCatalog) -> (u64, f64) {
     for p in &vessel.parts {
         let half_h = catalog
             .part(&p.part_id)
-            .map(|d| 0.5 * d.dimensions.height)
+            .map(|d| 0.5 * p.dimensions(d).height)
             .unwrap_or(0.5);
         let top_y = p.vessel_pos.y + half_h;
         // Prefer centerline parts over radial attachments when picking the docking collar.
@@ -918,6 +924,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -929,6 +937,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
             ],

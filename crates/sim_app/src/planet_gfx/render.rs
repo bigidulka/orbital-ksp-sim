@@ -64,6 +64,10 @@ pub struct PlanetGfx {
 
     engine_light_pos: Cell<Vec3>,
     engine_light_col: Cell<Vec3>,
+    /// `true` while `draw_neighbor_bodies` reuses the planet passes at the far plane (no depth writes).
+    pub(super) sky_body: Cell<bool>,
+    /// Inertial sky frame (polar axis = +Y column) + daytime sky veil captured by `draw_background`.
+    pub(super) sky_ctx: Cell<(Mat3, f32)>,
 }
 
 impl PlanetGfx {
@@ -250,6 +254,8 @@ impl PlanetGfx {
                 sphere_index_count: sphere_indices.len() as i32,
                 engine_light_pos: Cell::new(Vec3::ZERO),
                 engine_light_col: Cell::new(Vec3::ZERO),
+                sky_body: Cell::new(false),
+                sky_ctx: Cell::new((Mat3::IDENTITY, 0.0)),
             })
         }
     }
@@ -279,6 +285,10 @@ impl PlanetGfx {
         } else {
             Vec3::Y
         };
+        // Neighbour bodies drawn next share this inertial frame and get veiled by the daytime sky
+        let lit_sky = planet.enabled && planet.atmo_top_radius > planet.radius * 1.0005;
+        let veil = if lit_sky { (1.0 - alt).powf(1.55) * smoothstep_f32(-0.14, 0.20, local_up.dot(sun_dir)) } else { 0.0 };
+        self.sky_ctx.set((planet.body_basis * Mat3::from_rotation_y(-planet.rotation_rad), veil));
 
         unsafe {
             // Early-Z sky pass: render sky dome AFTER opaque geometry at far clip plane (z = 1.0)
@@ -360,7 +370,8 @@ impl PlanetGfx {
         let has_atmo = planet.atmo_top_radius > planet.radius * 1.0005;
 
         // Local 160 km KSC curved terrain clipmap is only active on Terran (body_style == 0) in meters
-        let clipmap_info = if planet.body_style == 0 && planet.radius > 50_000.0 {
+        let sky = self.sky_body.get();
+        let clipmap_info = if planet.body_style == 0 && planet.radius > 50_000.0 && !sky {
             let alt_m = (planet.center.length() - planet.radius).max(0.0);
             if alt_m < CLIPMAP_MAX_ALT_M {
                 let fade_alpha = 1.0 - smoothstep_f32(30_000.0, 70_000.0, alt_m);
@@ -393,10 +404,11 @@ impl PlanetGfx {
                 }
             }
 
+            // Sky-neighbour pass: far plane, no depth writes, veiled by the daytime sky via CONSTANT_ALPHA
             gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LESS);
-            gl.depth_mask(true);
-            gl.disable(glow::BLEND);
+            gl.depth_func(if sky { glow::LEQUAL } else { glow::LESS });
+            gl.depth_mask(!sky);
+            if sky { gl.enable(glow::BLEND); gl.blend_func(glow::ONE, glow::CONSTANT_ALPHA); } else { gl.disable(glow::BLEND); }
             gl.enable(glow::CULL_FACE);
             gl.cull_face(glow::BACK);
             if opaque_clipmap_first {
@@ -545,10 +557,11 @@ impl PlanetGfx {
         let vp = view_proj.to_cols_array();
         let sun_dir = safe_sun_dir(planet.sun_dir);
         let atmo_r = planet.atmo_top_radius.max(planet.radius * 1.028);
+        let sky = self.sky_body.get();
 
         unsafe {
             gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LESS);
+            gl.depth_func(if sky { glow::LEQUAL } else { glow::LESS });
             gl.depth_mask(false);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE);
@@ -565,6 +578,10 @@ impl PlanetGfx {
             u_vec3(gl, &au.sun_dir, sun_dir);
             u_f32(gl, &au.altitude_norm, planet.altitude_norm.clamp(0.0, 1.0));
             u_rgb(gl, &au.atmo_tint, planet.atmo_tint);
+            u_mat3(gl, &au.body_basis, &planet.body_basis.to_cols_array());
+            u_f32(gl, &au.time_s, planet.time_s);
+            u_f32(gl, &au.aurora, super::aurora_kind(planet.body_style));
+            u_f32(gl, &au.sky_body, if sky { 1.0 } else { 0.0 });
 
             gl.bind_vertex_array(Some(self.sphere_vao));
             gl.draw_elements(glow::TRIANGLES, self.sphere_index_count, glow::UNSIGNED_INT, 0);
@@ -639,6 +656,10 @@ impl PlanetGfx {
             u_f32(gl, &u.alt_m, alt_m);
             u_vec3(gl, &u.engine_light_pos, eng_pos);
             u_vec3(gl, &u.engine_light_col, eng_col);
+            let frame = super::surface_shading_frame(planet);
+            u_mat3(gl, &u.bf_from_local, &frame.bf_from_local.to_cols_array());
+            u_vec3(gl, &u.lattice_hi, frame.lattice_hi);
+            u_vec3(gl, &u.lattice_lo, frame.lattice_lo);
 
             gl.active_texture(glow::TEXTURE3);
             gl.bind_texture(glow::TEXTURE_2D, shadow_tex);
@@ -669,10 +690,11 @@ impl PlanetGfx {
         let ring_basis = planet.body_basis * Mat3::from_rotation_x(JOVIAN_RING_TILT_DEG.to_radians());
         let basis = ring_basis.to_cols_array();
         let sun_dir = safe_sun_dir(planet.sun_dir);
+        let sky = self.sky_body.get();
 
         unsafe {
             gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LESS);
+            gl.depth_func(if sky { glow::LEQUAL } else { glow::LESS });
             gl.depth_mask(false);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -688,6 +710,7 @@ impl PlanetGfx {
             u_vec3(gl, &ru.camera_pos, camera_pos);
             u_rgb(gl, &ru.primary_col, planet.primary_color);
             u_rgb(gl, &ru.secondary_col, planet.secondary_color);
+            u_f32(gl, &ru.sky_body, if sky { 1.0 } else { 0.0 });
 
             gl.bind_vertex_array(Some(self.ring_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 6);

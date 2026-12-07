@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 /// Resource/propellant definition loaded from `data/resources.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +417,79 @@ impl PartShape {
     pub fn max_radius(&self) -> f64 {
         self.radius_top.max(self.radius_bottom)
     }
+
+    /// Outer surface radius at local height `y` in `[-height/2, +height/2]`.
+    pub fn outer_radius_at(&self, y: f64) -> f64 {
+        match self.kind {
+            ShapeKind::Cylinder | ShapeKind::Fin => self.max_radius(),
+            ShapeKind::Cone | ShapeKind::Frustum => {
+                let t = (y / self.height.max(1e-4) + 0.5).clamp(0.0, 1.0);
+                self.radius_bottom + (self.radius_top - self.radius_bottom) * t
+            }
+        }
+    }
+}
+
+/// Valid range of `PartInstance::radius_scale`.
+pub const TANK_RADIUS_SCALE_RANGE: RangeInclusive<f64> = 0.5..=2.0;
+/// Valid range of `PartInstance::height_scale`.
+pub const TANK_HEIGHT_SCALE_RANGE: RangeInclusive<f64> = 0.4..=3.0;
+
+/// Procedural tank scale: `radius` multiplies X/Z, `height` multiplies the +Y stack axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PartScale {
+    pub radius: f64,
+    pub height: f64,
+}
+
+impl PartScale {
+    pub const UNIT: Self = Self {
+        radius: 1.0,
+        height: 1.0,
+    };
+
+    /// Build a scale clamped to the valid tank ranges (non-finite input falls back to `1.0`).
+    pub fn clamped(radius: f64, height: f64) -> Self {
+        let clamp = |v: f64, range: RangeInclusive<f64>| {
+            if v.is_finite() {
+                v.clamp(*range.start(), *range.end())
+            } else {
+                1.0
+            }
+        };
+        Self {
+            radius: clamp(radius, TANK_RADIUS_SCALE_RANGE),
+            height: clamp(height, TANK_HEIGHT_SCALE_RANGE),
+        }
+    }
+
+    /// Cross-section multiplier (`r²`).
+    pub fn area(self) -> f64 {
+        self.radius * self.radius
+    }
+
+    /// Volume / propellant capacity multiplier (`r² · h`).
+    pub fn volume(self) -> f64 {
+        self.area() * self.height
+    }
+
+    /// Structural dry mass multiplier: fixed fittings (15%) plus walls growing slower than volume.
+    pub fn dry_mass(self) -> f64 {
+        if self == Self::UNIT {
+            1.0
+        } else {
+            0.15 + 0.85 * self.volume().powf(0.85)
+        }
+    }
+
+    pub fn apply(self, shape: PartShape) -> PartShape {
+        PartShape {
+            kind: shape.kind,
+            radius_top: shape.radius_top * self.radius,
+            radius_bottom: shape.radius_bottom * self.radius,
+            height: shape.height * self.height,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,6 +644,26 @@ impl PartDef {
         self.attach_nodes.iter().find(|n| n.kind == kind)
     }
 
+    /// Local Y of the `Top` / `Bottom` stack node (falls back to the end cap when undeclared).
+    pub fn stack_node_y(&self, kind: AttachNodeKind) -> f64 {
+        self.node(kind).map(|n| n.offset[1]).unwrap_or(match kind {
+            AttachNodeKind::Top => 0.5 * self.dimensions.height,
+            AttachNodeKind::Bottom => -0.5 * self.dimensions.height,
+            AttachNodeKind::Radial => 0.0,
+        })
+    }
+
+    /// Distance from this part's axis to the surface it mounts on when attached radially.
+    pub fn radial_mount_radius(&self) -> f64 {
+        if self.dimensions.kind == ShapeKind::Fin {
+            return 0.0;
+        }
+        self.node(AttachNodeKind::Radial)
+            .map(|n| n.offset[0].hypot(n.offset[2]))
+            .filter(|&r| r > 1e-4)
+            .unwrap_or_else(|| self.dimensions.max_radius())
+    }
+
     pub fn is_engine(&self) -> bool {
         self.modules
             .iter()
@@ -638,6 +732,47 @@ pub struct PartInstance {
     pub stage_index: u32,
     #[serde(default = "default_fill")]
     pub fuel_fill_ratio: f64,
+    /// Procedural tank diameter multiplier (`0.5..=2.0`, tanks only). `local_offset` values are
+    /// always stored for the scaled geometry, so change scales via `sim_core::craft::set_tank_scale`.
+    #[serde(default = "default_one_f64")]
+    pub radius_scale: f64,
+    /// Procedural tank length multiplier (`0.4..=3.0`, tanks only).
+    #[serde(default = "default_one_f64")]
+    pub height_scale: f64,
+}
+
+impl PartInstance {
+    pub fn effective_radius_scale(&self) -> f64 {
+        PartScale::clamped(self.radius_scale, 1.0).radius
+    }
+
+    pub fn effective_height_scale(&self) -> f64 {
+        PartScale::clamped(1.0, self.height_scale).height
+    }
+
+    /// Propellant volume multiplier (`r² · h`).
+    pub fn volume_scale(&self) -> f64 {
+        PartScale::clamped(self.radius_scale, self.height_scale).volume()
+    }
+
+    pub fn is_scaled(&self) -> bool {
+        (self.effective_radius_scale() - 1.0).abs() > 1e-3
+            || (self.effective_height_scale() - 1.0).abs() > 1e-3
+    }
+
+    /// Scale that physically applies to this instance of `def`: only tanks are procedural, so
+    /// stray scale fields on any other part category are ignored.
+    pub fn scale_for(&self, def: &PartDef) -> PartScale {
+        if def.category == PartCategory::Tank {
+            PartScale::clamped(self.radius_scale, self.height_scale)
+        } else {
+            PartScale::UNIT
+        }
+    }
+}
+
+fn default_one_f64() -> f64 {
+    1.0
 }
 
 fn default_symmetry() -> u8 {
@@ -733,5 +868,54 @@ local_offset = [0.0, 0.0, 0.0]
 "#;
         let inst: PartInstance = toml::from_str(toml_str).expect("deserialize PartInstance");
         assert_eq!(inst.local_rotation_deg, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn part_instance_scale_fields_default_clamp_and_roundtrip() {
+        let legacy = r#"
+name = "Legacy"
+[[parts]]
+uid = 1
+part_id = "tank_methalox_med"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+"#;
+        let mut bp = VesselBlueprint::from_toml_str(legacy).expect("legacy blueprint parses");
+        let tank = &mut bp.parts[0];
+        assert_eq!((tank.radius_scale, tank.height_scale), (1.0, 1.0));
+        assert!(!tank.is_scaled());
+        assert_eq!(tank.volume_scale(), 1.0);
+
+        tank.radius_scale = 1.5;
+        tank.height_scale = 2.0;
+        assert!(tank.is_scaled());
+        assert_eq!(tank.volume_scale(), 4.5);
+        let saved = bp.to_toml_string().expect("serialize scaled blueprint");
+        let reloaded = VesselBlueprint::from_toml_str(&saved).expect("reload scaled blueprint");
+        assert_eq!(reloaded.parts[0].radius_scale, 1.5);
+        assert_eq!(reloaded.parts[0].height_scale, 2.0);
+
+        let tank = &mut bp.parts[0];
+        tank.radius_scale = 99.0;
+        tank.height_scale = 0.0;
+        assert_eq!(tank.effective_radius_scale(), 2.0);
+        assert_eq!(tank.effective_height_scale(), 0.4);
+        tank.radius_scale = f64::NAN;
+        assert_eq!(tank.effective_radius_scale(), 1.0);
+    }
+
+    #[test]
+    fn shipped_vessels_deserialize_to_unit_scale() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/vessels");
+        let mut checked = 0;
+        for slug in ["orbital_starter", "moon_lander_demo", "heavy_ssto_demo"] {
+            let text = std::fs::read_to_string(dir.join(format!("{slug}.toml"))).expect("read vessel");
+            assert!(!text.contains("radius_scale"), "{slug} must exercise the omitted-field path");
+            for p in VesselBlueprint::from_toml_str(&text).expect("parse vessel").parts {
+                assert_eq!((p.radius_scale, p.height_scale), (1.0, 1.0));
+                checked += 1;
+            }
+        }
+        assert!(checked > 10);
     }
 }

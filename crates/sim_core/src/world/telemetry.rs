@@ -87,7 +87,7 @@ impl SimWorld {
                 continue;
             };
             let sym = p.symmetry_count.max(1) as f64;
-            part_dry[i] = def.dry_mass_kg * sym;
+            part_dry[i] = p.group_dry_mass_kg(def);
 
             let mut cap_sum = 0.0;
             let mut cur_sum = 0.0;
@@ -107,8 +107,10 @@ impl SimWorld {
             } else {
                 0.0
             };
-            part_fill[i] = fill;
-            part_prop_rem[i] = self.catalog.part_propellant_mass_kg(def, fill) * sym;
+            // Catalog capacities below are 1:1, so fold the procedural tank volume into the fill.
+            part_fill[i] = fill * p.scale().volume();
+            part_prop_rem[i] =
+                self.catalog.part_propellant_mass_kg(def, fill) * p.scale().volume() * sym;
         }
 
         let mut total_dv_vac = 0.0;

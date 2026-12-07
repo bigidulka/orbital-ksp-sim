@@ -7,7 +7,8 @@ mod render;
 
 pub use render::PlanetGfx;
 
-use glam::{Mat3, Vec3};
+use crate::quadtree_planet::{latest_surface_shading_frame, SurfaceShadingFrame};
+use glam::{Mat3, Mat4, Vec3};
 
 pub(super) const EARTH_TEX_W: i32 = 4096;
 pub(super) const EARTH_TEX_H: i32 = 2048;
@@ -68,6 +69,7 @@ uniform vec3 u_sun_dir;
 uniform vec3 u_camera_pos;
 uniform vec3 u_primary_col;
 uniform vec3 u_secondary_col;
+uniform float u_sky_body;
 
 out vec4 frag_color;
 
@@ -114,6 +116,22 @@ void main() {
     // Analytic planet shadow cylinder cast onto the ring plane
     vec3 rel_p = (v_world_pos - u_planet_center) / max(u_radius, 1e-3);
     vec3 sun_dir = normalize(u_sun_dir);
+
+    // Sky-neighbour pass (far plane, no depth buffer of its own): hide the ring arc that runs
+    // behind the planet by intersecting the view ray with the planet sphere analytically.
+    if (u_sky_body > 0.5) {
+        vec3 ro = (u_camera_pos - u_planet_center) / max(u_radius, 1e-3);
+        vec3 seg = rel_p - ro;
+        float seg_len = max(length(seg), 1e-6);
+        float bq = dot(ro, seg) / seg_len;
+        float disc = bq * bq - (dot(ro, ro) - 1.0);
+        if (disc > 0.0) {
+            float t_hit = -bq - sqrt(disc);
+            if (t_hit > 0.0 && t_hit < seg_len) {
+                discard;
+            }
+        }
+    }
     float along_sun = dot(rel_p, sun_dir);
     float shadow = 1.0;
     if (along_sun < 0.0) {
@@ -175,6 +193,154 @@ impl Default for PlanetRenderParams {
             has_rings: false,
         }
     }
+}
+
+/// A distant neighbouring planet or moon shown in the flight sky (blue `Terran` rising over
+/// `Selene`, ringed `Jovian` filling the sky of `Thalassa` & `Cryon`, `Selene` above `Terran`).
+#[derive(Debug, Clone, Copy)]
+pub struct NeighborBodyRender {
+    pub dir: Vec3,           // unit direction from camera in render space
+    pub angular_radius: f32, // apparent angular radius in radians
+    pub primary_color: [f32; 3],
+    pub secondary_color: [f32; 3],
+    pub atmo_tint: [f32; 3],
+    pub has_atmo: bool,
+    pub has_rings: bool,
+    pub body_style: u32,
+}
+
+/// Render-space distance at which neighbour bodies are instanced (depth is clamped to the far plane).
+const NEIGHBOR_SKY_DISTANCE: f32 = 1.0e6;
+/// Smallest drawn angular radius (~1.5 px at 2720x1680): far planets stay crisp star-like discs.
+const NEIGHBOR_MIN_ANGULAR_RADIUS: f32 = 9.0e-4;
+/// Slow visual spin of neighbour bodies around the shared polar axis (rad / s of render time).
+const NEIGHBOR_SPIN_RAD_PER_S: f32 = 0.0012;
+
+/// Map one `NeighborBodyRender` to sphere parameters at `NEIGHBOR_SKY_DISTANCE` that subtend exactly
+/// its apparent angular radius. `sky_frame` is the inertial render frame (polar axis = +Y column)
+/// captured by `draw_background`, so the body keeps a stable orientation while the vessel moves.
+/// Returns `None` for degenerate input (zero direction, non-finite or non-positive size).
+pub(super) fn neighbor_render_params(
+    n: &NeighborBodyRender,
+    camera_pos: Vec3,
+    sun_dir: Vec3,
+    time_s: f32,
+    sky_frame: Mat3,
+) -> Option<PlanetRenderParams> {
+    let dir = n.dir.try_normalize()?;
+    if !n.angular_radius.is_finite() || n.angular_radius <= 0.0 {
+        return None;
+    }
+    let ang = n.angular_radius.clamp(NEIGHBOR_MIN_ANGULAR_RADIUS, 1.35);
+    let radius = NEIGHBOR_SKY_DISTANCE * ang.sin();
+    let spin = time_s * NEIGHBOR_SPIN_RAD_PER_S + n.body_style as f32 * 1.7;
+    Some(PlanetRenderParams {
+        enabled: true,
+        center: camera_pos + dir * NEIGHBOR_SKY_DISTANCE,
+        radius,
+        atmo_top_radius: if n.has_atmo { radius * 1.05 } else { radius },
+        rotation_rad: spin,
+        body_basis: sky_frame * Mat3::from_rotation_y(spin),
+        sun_dir,
+        time_s,
+        altitude_norm: 1.0,
+        draw_stars: false,
+        is_map_mode: false,
+        body_style: n.body_style,
+        primary_color: n.primary_color,
+        secondary_color: n.secondary_color,
+        atmo_tint: if n.has_atmo { n.atmo_tint } else { [0.0; 3] },
+        has_rings: n.has_rings,
+    })
+}
+
+impl PlanetGfx {
+    /// Render distant neighbouring planets & moons as crisp lit spheres in the flight sky. Call right
+    /// after `draw_background`: every body is drawn at the far plane (`GL_LEQUAL`, no depth writes),
+    /// so terrain, the focused planet and the vessel always occlude it, while the focused planet's
+    /// atmosphere and rings (drawn later) composite on top. Reuses `earth_program` (surface, clouds,
+    /// craters, phases), `atmo_program` (limb halo, auroras) and `ring_program`.
+    ///
+    /// `neighbors` are drawn in slice order: pass them far-to-near so nearer bodies overlap farther
+    /// ones. In a daytime atmosphere the discs are veiled by the sky like the real daytime Moon.
+    #[allow(dead_code)]
+    pub fn draw_neighbor_bodies(
+        &self,
+        gl: &glow::Context,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        sun_dir: Vec3,
+        time_s: f32,
+        neighbors: &[NeighborBodyRender],
+    ) {
+        use glow::HasContext;
+        if neighbors.is_empty() {
+            return;
+        }
+        let (sky_frame, sky_veil) = self.sky_ctx.get();
+        // Camera forward = xyz of the clip-space w row (perspective projections only)
+        let forward = Vec3::new(view_proj.x_axis.w, view_proj.y_axis.w, view_proj.z_axis.w).try_normalize();
+
+        unsafe {
+            gl.enable(glow::DEPTH_CLAMP);
+            gl.depth_range_f32(1.0, 1.0);
+            gl.blend_color(sky_veil, sky_veil, sky_veil, sky_veil);
+        }
+        self.sky_body.set(true);
+        for n in neighbors {
+            let Some(params) = neighbor_render_params(n, camera_pos, sun_dir, time_s, sky_frame) else {
+                continue;
+            };
+            // Skip bodies entirely behind the camera (generous 83 deg half-frustum + body + ring extent)
+            if let Some(fwd) = forward {
+                let extent = (params.radius / NEIGHBOR_SKY_DISTANCE).asin() * if n.has_rings { 2.4 } else { 1.1 };
+                let to_body = (params.center - camera_pos) / NEIGHBOR_SKY_DISTANCE;
+                if to_body.dot(fwd) < (1.45 + extent).min(std::f32::consts::PI).cos() {
+                    continue;
+                }
+            }
+            self.draw_earth(gl, view_proj, camera_pos, &params);
+            self.draw_atmosphere(gl, view_proj, camera_pos, &params);
+            self.draw_rings(gl, view_proj, camera_pos, &params);
+        }
+        self.sky_body.set(false);
+        unsafe {
+            gl.depth_range_f32(0.0, 1.0);
+            gl.disable(glow::DEPTH_CLAMP);
+            gl.disable(glow::BLEND);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(true);
+        }
+    }
+}
+
+/// Auroral oval kind per procedural world style: `1.0` emerald (Terran, Thalassa), `2.0` violet
+/// (Jovian), `0.0` none.
+pub(super) fn aurora_kind(body_style: u32) -> f32 {
+    match body_style {
+        0 | 4 => 1.0,
+        3 => 2.0,
+        _ => 0.0,
+    }
+}
+
+/// Exact body-fixed shading lattice for `planet_surface.frag`. Uses the f64-derived frame stashed by
+/// the quadtree builder this frame whenever it describes the same body orientation as `planet`;
+/// otherwise reconstructs an (f32-accurate) frame from `planet` itself.
+pub(super) fn surface_shading_frame(planet: &PlanetRenderParams) -> SurfaceShadingFrame {
+    let bf_from_local = planet.body_basis.transpose();
+    if let Some(frame) = latest_surface_shading_frame() {
+        let drift = (frame.bf_from_local.x_axis - bf_from_local.x_axis).abs().max_element()
+            .max((frame.bf_from_local.y_axis - bf_from_local.y_axis).abs().max_element())
+            .max((frame.bf_from_local.z_axis - bf_from_local.z_axis).abs().max_element());
+        if drift < 0.01 {
+            return frame;
+        }
+    }
+    SurfaceShadingFrame::from_body_frame(
+        bf_from_local.as_dmat3(),
+        (bf_from_local * -planet.center).as_dvec3(),
+    )
 }
 
 pub(super) struct SkyUniforms {
@@ -314,6 +480,10 @@ pub(super) struct AtmoUniforms {
     pub sun_dir: Option<glow::UniformLocation>,
     pub altitude_norm: Option<glow::UniformLocation>,
     pub atmo_tint: Option<glow::UniformLocation>,
+    pub body_basis: Option<glow::UniformLocation>,
+    pub time_s: Option<glow::UniformLocation>,
+    pub aurora: Option<glow::UniformLocation>,
+    pub sky_body: Option<glow::UniformLocation>,
 }
 
 impl AtmoUniforms {
@@ -328,6 +498,10 @@ impl AtmoUniforms {
             sun_dir: gl.get_uniform_location(p, "u_sun_dir"),
             altitude_norm: gl.get_uniform_location(p, "u_altitude_norm"),
             atmo_tint: gl.get_uniform_location(p, "u_atmo_tint"),
+            body_basis: gl.get_uniform_location(p, "u_body_basis"),
+            time_s: gl.get_uniform_location(p, "u_time_s"),
+            aurora: gl.get_uniform_location(p, "u_aurora"),
+            sky_body: gl.get_uniform_location(p, "u_sky_body"),
         }
     }
 }
@@ -341,6 +515,7 @@ pub(super) struct RingUniforms {
     pub camera_pos: Option<glow::UniformLocation>,
     pub primary_col: Option<glow::UniformLocation>,
     pub secondary_col: Option<glow::UniformLocation>,
+    pub sky_body: Option<glow::UniformLocation>,
 }
 
 impl RingUniforms {
@@ -355,6 +530,7 @@ impl RingUniforms {
             camera_pos: gl.get_uniform_location(p, "u_camera_pos"),
             primary_col: gl.get_uniform_location(p, "u_primary_col"),
             secondary_col: gl.get_uniform_location(p, "u_secondary_col"),
+            sky_body: gl.get_uniform_location(p, "u_sky_body"),
         }
     }
 }
@@ -377,6 +553,9 @@ pub(super) struct PlanetSurfaceUniforms {
     pub engine_light_col: Option<glow::UniformLocation>,
     pub shadow_map: Option<glow::UniformLocation>,
     pub shadow_enabled: Option<glow::UniformLocation>,
+    pub bf_from_local: Option<glow::UniformLocation>,
+    pub lattice_hi: Option<glow::UniformLocation>,
+    pub lattice_lo: Option<glow::UniformLocation>,
 }
 
 impl PlanetSurfaceUniforms {
@@ -400,6 +579,9 @@ impl PlanetSurfaceUniforms {
             engine_light_col: gl.get_uniform_location(p, "u_engine_light_col"),
             shadow_map: gl.get_uniform_location(p, "u_shadow_map"),
             shadow_enabled: gl.get_uniform_location(p, "u_shadow_enabled"),
+            bf_from_local: gl.get_uniform_location(p, "u_bf_from_local"),
+            lattice_hi: gl.get_uniform_location(p, "u_lattice_hi"),
+            lattice_lo: gl.get_uniform_location(p, "u_lattice_lo"),
         }
     }
 }
@@ -410,4 +592,93 @@ pub(super) unsafe fn compile_program(
     frag_src: &str,
 ) -> Result<glow::Program, String> {
     super::compile_program(gl, vert_src, frag_src)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn neighbor(dir: Vec3, angular_radius: f32) -> NeighborBodyRender {
+        NeighborBodyRender {
+            dir,
+            angular_radius,
+            primary_color: [0.16, 0.42, 0.68],
+            secondary_color: [0.24, 0.52, 0.28],
+            atmo_tint: [0.35, 0.64, 0.98],
+            has_atmo: true,
+            has_rings: false,
+            body_style: 0,
+        }
+    }
+
+    #[test]
+    fn neighbor_params_preserve_direction_and_apparent_size() {
+        let cam = Vec3::new(12.0, -3.0, 40.0);
+        let sun = Vec3::new(0.6, 0.3, 0.74).normalize();
+        let dir = Vec3::new(0.3, 0.8, -0.52);
+        for ang in [0.004_f32, 0.03, 0.218, 0.9] {
+            let p = neighbor_render_params(&neighbor(dir, ang), cam, sun, 10.0, Mat3::IDENTITY)
+                .expect("valid neighbour");
+            let to_body = p.center - cam;
+            assert!((to_body.normalize() - dir.normalize()).length() < 1e-5);
+            // A sphere of radius R at distance D subtends asin(R / D)
+            let apparent = (p.radius / to_body.length()).asin();
+            assert!((apparent - ang).abs() < 1e-4 * ang.max(0.01), "{apparent} vs {ang}");
+            assert!(p.enabled && p.atmo_top_radius > p.radius * 1.0005);
+            assert!((p.body_basis.determinant() - 1.0).abs() < 1e-4);
+        }
+        // Sub-pixel bodies are inflated to a crisp minimum disc instead of flickering
+        let tiny = neighbor_render_params(&neighbor(dir, 1.0e-5), cam, sun, 0.0, Mat3::IDENTITY).unwrap();
+        assert!((tiny.radius / NEIGHBOR_SKY_DISTANCE).asin() >= NEIGHBOR_MIN_ANGULAR_RADIUS * 0.999);
+        // Airless bodies get no atmosphere shell or tint
+        let mut moon = neighbor(dir, 0.01);
+        moon.has_atmo = false;
+        let m = neighbor_render_params(&moon, cam, sun, 0.0, Mat3::IDENTITY).unwrap();
+        assert_eq!(m.atmo_top_radius, m.radius);
+        assert_eq!(m.atmo_tint, [0.0; 3]);
+    }
+
+    #[test]
+    fn neighbor_params_reject_degenerate_input() {
+        let sun = Vec3::X;
+        for bad in [
+            neighbor(Vec3::ZERO, 0.01),
+            neighbor(Vec3::Y, 0.0),
+            neighbor(Vec3::Y, -0.2),
+            neighbor(Vec3::Y, f32::NAN),
+            neighbor(Vec3::new(f32::NAN, 0.0, 1.0), 0.01),
+        ] {
+            assert!(neighbor_render_params(&bad, Vec3::ZERO, sun, 0.0, Mat3::IDENTITY).is_none());
+        }
+    }
+
+    #[test]
+    fn aurora_only_on_terran_thalassa_and_jovian() {
+        assert_eq!([0, 1, 2, 3, 4, 5].map(aurora_kind), [1.0, 0.0, 0.0, 2.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn fallback_shading_frame_splits_body_origin_on_the_4096_m_lattice() {
+        // A planet whose orientation no stashed quadtree frame can match (fresh test thread)
+        let basis = Mat3::from_rotation_y(0.7) * Mat3::from_rotation_x(-0.3);
+        let planet = PlanetRenderParams {
+            enabled: true,
+            center: Vec3::new(1_200.0, -203_456.0, 87.0),
+            radius: 200_000.0,
+            body_basis: basis,
+            ..PlanetRenderParams::default()
+        };
+        let frame = surface_shading_frame(&planet);
+        let origin_bf = basis.transpose() * -planet.center;
+        assert!((frame.lattice_hi + frame.lattice_lo - origin_bf).length() < 0.05);
+        for c in frame.lattice_hi.to_array() {
+            assert_eq!(c % 4096.0, 0.0, "lattice_hi must be an exact multiple of 4096 m");
+        }
+        for c in frame.lattice_lo.to_array() {
+            assert!((0.0..4096.0).contains(&c));
+        }
+        // bf_from_local is the inverse rotation of body_basis
+        let round_trip = frame.bf_from_local * basis;
+        assert!((round_trip.x_axis - Vec3::X).length() < 1e-5 && (round_trip.z_axis - Vec3::Z).length() < 1e-5);
+    }
 }

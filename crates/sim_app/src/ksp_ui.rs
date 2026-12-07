@@ -13,7 +13,10 @@
 use crate::hangar::HangarState;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec2};
 use sim_core::{FlightTelemetry, StageDeltaV};
-use sim_data::{AttachMode, GameCatalog, PartCategory, PartDef, PartModule, ShapeKind};
+use sim_data::{
+    AttachMode, GameCatalog, PartCategory, PartDef, PartInstance, PartModule, ShapeKind,
+    TANK_HEIGHT_SCALE_RANGE, TANK_RADIUS_SCALE_RANGE,
+};
 use std::f32::consts::{PI, TAU};
 
 // -----------------------------------------------------------------------------
@@ -1494,10 +1497,101 @@ pub enum PawAction {
     Closed,
 }
 
+/// Juno-style "PROCEDURAL TANK" PAW section: live diameter & length sliders with real meters, a
+/// volume readout and a `1:1` reset. Returns `true` if the tank was resized this frame.
+fn draw_procedural_tank_section(
+    ui: &mut egui::Ui,
+    inst: &PartInstance,
+    def: &PartDef,
+    hangar: &mut HangarState,
+    catalog: &GameCatalog,
+) -> bool {
+    let mut changed = false;
+    let scale = inst.scale_for(def);
+    let dims = scale.apply(def.dimensions);
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("PROCEDURAL TANK")
+                .monospace()
+                .size(10.0)
+                .color(KSP_CYAN),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let reset = ui
+                .add_enabled(inst.is_scaled(), egui::Button::new("1:1").small())
+                .on_hover_text("Reset to catalog diameter & length");
+            if reset.clicked() {
+                changed |= hangar.set_part_tank_scale(inst.uid, 1.0, 1.0, catalog);
+            }
+        });
+    });
+
+    egui::Grid::new(("paw_procedural_tank", inst.uid))
+        .num_columns(3)
+        .spacing(Vec2::new(5.0, 3.0))
+        .show(ui, |ui| {
+            ui.spacing_mut().slider_width = 62.0;
+            let (mut radius, mut height) = (scale.radius, scale.height);
+            let rows = [
+                ("Diameter", &mut radius, TANK_RADIUS_SCALE_RANGE, 2.0 * dims.max_radius()),
+                ("Length", &mut height, TANK_HEIGHT_SCALE_RANGE, dims.height),
+            ];
+            let (mut edited, mut released) = (false, false);
+            for (label, value, range, meters) in rows {
+                ui.label(egui::RichText::new(label).small().color(TEXT_MUTED));
+                let resp = ui.add(
+                    egui::Slider::new(value, range)
+                        .step_by(0.01)
+                        .fixed_decimals(2)
+                        .suffix("×"),
+                );
+                edited |= resp.changed();
+                released |= !resp.dragged() && (resp.changed() || resp.drag_stopped());
+                ui.label(
+                    egui::RichText::new(format!("{meters:.2} m"))
+                        .monospace()
+                        .size(10.0)
+                        .color(KSP_ORANGE_BRIGHT),
+                );
+                ui.end_row();
+            }
+            if edited {
+                changed |= hangar.drag_part_tank_scale(inst.uid, radius, height, catalog);
+            }
+            // One slider gesture (or one typed value) = one Ctrl+Z step.
+            if released {
+                hangar.end_tank_scale_drag();
+            }
+        });
+
+    let fuel_t = catalog.part_propellant_mass_kg(def, inst.fuel_fill_ratio) * scale.volume() / 1000.0;
+    let dry_t = def.dry_mass_kg * scale.dry_mass() / 1000.0;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Volume").small().color(TEXT_MUTED));
+        ui.label(
+            egui::RichText::new(format!("×{:.2}", scale.volume()))
+                .monospace()
+                .strong()
+                .color(KSP_ORANGE_BRIGHT),
+        );
+    });
+    ui.label(
+        egui::RichText::new(format!("fuel {fuel_t:.1} t · dry {dry_t:.2} t"))
+            .monospace()
+            .size(9.5)
+            .color(TEXT_MUTED),
+    );
+    ui.separator();
+    changed
+}
+
 /// Authentic KSP 1 Right-Click Part Action Window (PAW) floating cleanly next to `anchor_pos`
 /// (~235 px dark aerospace card):
 /// - Part Name & category/mode header + close `×`
 /// - Fuel Fill % slider (if part has a propellant tank)
+/// - Procedural Tank diameter / length sliders with live meters & volume (tanks only)
 /// - Symmetry `1×..8×` selector (if radially attached)
 /// - Vertical Offset slider (if radially attached)
 /// - Stage `- / +` stepper
@@ -1528,12 +1622,13 @@ pub fn draw_part_action_window(
     // Keep the floating card cleanly inside the viewport bounds
     let screen = ctx.screen_rect();
     let card_w = 236.0;
+    let card_h = if category == PartCategory::Tank { 350.0 } else { 260.0 };
     let clamped_x = anchor_pos
         .x
         .clamp(screen.left() + 12.0, (screen.right() - card_w - 12.0).max(screen.left() + 12.0));
     let clamped_y = anchor_pos
         .y
-        .clamp(screen.top() + 36.0, (screen.bottom() - 260.0).max(screen.top() + 36.0));
+        .clamp(screen.top() + 36.0, (screen.bottom() - card_h).max(screen.top() + 36.0));
 
     let mut result = PawAction::None;
 
@@ -1589,6 +1684,13 @@ pub fn draw_part_action_window(
                                 result = PawAction::Changed;
                             }
                         });
+                    }
+
+                    // 1b. Procedural Tank diameter & length (only for tanks)
+                    if category == PartCategory::Tank
+                        && draw_procedural_tank_section(ui, &inst, def, hangar, catalog)
+                    {
+                        result = PawAction::Changed;
                     }
 
                     // 2. Radial Symmetry (1x..8x) & Vertical Offset Slider (only for radial parts)
@@ -1654,7 +1756,7 @@ pub fn draw_part_action_window(
                                     for cand in same_cat {
                                         let is_cur = cand.id == inst.part_id;
                                         if ui.selectable_label(is_cur, &cand.name).clicked() && !is_cur {
-                                            hangar.swap_part_type(&cand.id, catalog);
+                                            hangar.swap_part_type_keeping_scale(&cand.id, catalog);
                                             result = PawAction::Changed;
                                         }
                                     }
@@ -1739,4 +1841,106 @@ pub fn draw_part_action_window(
         });
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+    use std::path::PathBuf;
+
+    const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+
+    struct PawHarness {
+        ctx: egui::Context,
+        catalog: std::sync::Arc<GameCatalog>,
+        hangar: HangarState,
+        texts: Vec<(String, Rect)>,
+    }
+
+    impl PawHarness {
+        fn new(selected_uid: u64) -> Self {
+            let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let catalog = GameCatalog::load_from_dir(data_dir).expect("load catalog");
+            let mut hangar = HangarState::new(&catalog);
+            hangar.selected_uid = Some(selected_uid);
+            let mut h = Self { ctx: egui::Context::default(), catalog, hangar, texts: Vec::new() };
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> PawAction {
+            let input = RawInput { screen_rect: Some(SCREEN), events, ..Default::default() };
+            let career = sim_core::CareerState::default();
+            let mut action = PawAction::None;
+            let out = self.ctx.clone().run(input, |ctx| {
+                let anchor = Pos2::new(600.0, 700.0);
+                action = draw_part_action_window(ctx, anchor, &mut self.hangar, &self.catalog, &career);
+            });
+            self.texts.clear();
+            for s in &out.shapes {
+                if let Shape::Text(t) = &s.shape {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    self.texts.push((t.galley.text().to_string(), rect));
+                }
+            }
+            action
+        }
+
+        fn text(&self, needle: &str) -> Option<Rect> {
+            self.texts.iter().find(|(t, _)| t == needle).map(|(_, r)| *r)
+        }
+
+        fn press(&mut self, pos: Pos2, pressed: bool) -> PawAction {
+            let (button, modifiers) = (PointerButton::Primary, Modifiers::default());
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button, pressed, modifiers },
+            ])
+        }
+    }
+
+    #[test]
+    fn paw_tank_sliders_resize_live_with_one_undo_step_per_drag() {
+        let mut h = PawHarness::new(7);
+        assert!(h.text("PROCEDURAL TANK").is_some());
+        assert!(h.text("1.80 m").is_some() && h.text("6.20 m").is_some() && h.text("×1.00").is_some());
+        for (t, r) in &h.texts {
+            assert!(SCREEN.contains_rect(*r), "'{t}' is drawn off-screen at {r:?}");
+        }
+
+        // Drag the diameter slider from its middle to far beyond its right end.
+        let label = h.text("Diameter").unwrap();
+        let start = Pos2::new(h.text("Length").unwrap().left() + 70.0, label.center().y);
+        assert_eq!(h.press(start, true), PawAction::Changed);
+        for dx in [10.0, 25.0, 60.0, 200.0] {
+            h.frame(vec![Event::PointerMoved(start + Vec2::new(dx, 0.0))]);
+        }
+        h.press(start + Vec2::new(200.0, 0.0), false);
+        h.frame(vec![]);
+        let tank = h.hangar.blueprint.parts.iter().find(|p| p.uid == 7).unwrap();
+        assert_eq!((tank.radius_scale, tank.height_scale), (2.0, 1.0));
+        assert!(h.text("3.60 m").is_some() && h.text("×4.00").is_some(), "live readouts: {:?}", h.texts);
+
+        let card_right = 600.0 + 236.0 - 8.0;
+        for (t, r) in &h.texts {
+            assert!(r.right() <= card_right, "'{t}' overflows the card: {r:?}");
+        }
+
+        // `1:1` reset is its own undo step; a second undo reverts the whole drag at once.
+        let reset = h.text("1:1").unwrap().center();
+        h.press(reset, true);
+        assert_eq!(h.press(reset, false), PawAction::Changed);
+        assert!(!h.hangar.blueprint.parts.iter().any(|p| p.is_scaled()));
+        h.hangar.undo();
+        assert!(h.hangar.blueprint.parts.iter().any(|p| p.is_scaled()));
+        h.hangar.undo();
+        assert!(!h.hangar.blueprint.parts.iter().any(|p| p.is_scaled()) && !h.hangar.can_undo());
+    }
+
+    #[test]
+    fn paw_hides_tank_section_for_other_parts() {
+        assert!(PawHarness::new(8).text("PROCEDURAL TANK").is_none());
+    }
 }

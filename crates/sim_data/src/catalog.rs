@@ -544,6 +544,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -555,6 +557,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -566,6 +570,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
             ],
@@ -586,6 +592,8 @@ mod tests {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                radius_scale: 1.0,
+                height_scale: 1.0,
                 local_rotation_deg: [0.0; 3],
             }],
         };

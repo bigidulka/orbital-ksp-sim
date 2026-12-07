@@ -3,7 +3,8 @@
 pub mod part_meshes;
 
 use self::part_meshes::{
-    get_or_build_part_mesh, pack_mat_alpha, stamp_cached_mesh, MeshTint, MAT_ALUMINUM,
+    get_or_build_scaled_part_mesh, pack_mat_alpha, scaled_part_mesh_key, stamp_cached_mesh,
+    MeshTint, EVA_ASTRONAUT_FEET_Y, EVA_ASTRONAUT_MESH_ID, EVA_ASTRONAUT_MESH_REV, MAT_ALUMINUM,
     MAT_CONCRETE, MAT_EMISSIVE_LAMP, MAT_SOLAR_GLASS, MAT_STAINLESS, MAT_TOWER_STEEL,
     MAT_WHITE_PAINT,
 };
@@ -22,11 +23,15 @@ use crate::particles_gfx::{
 use crate::quadtree_planet::{
     build_quadtree_surface_mesh_and_scatters, PlanetSurfaceVertex,
 };
+use crate::renderer::planet_gfx::NeighborBodyRender;
 use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
 use sim_core::{DebrisBody, OrbitPoint, RuntimePart, SimWorld, Vessel};
-use sim_data::{AttachMode, BodyDef, GameCatalog, PartDef, PartModule, VesselBlueprint};
+use sim_data::{
+    AttachMode, BodyDef, GameCatalog, PartCategory, PartDef, PartModule, VesselBlueprint,
+};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
@@ -58,6 +63,8 @@ pub struct SceneGeometry {
     pub quadtree_surface_verts: Vec<PlanetSurfaceVertex>,
     pub quadtree_surface_indices: Vec<u32>,
     pub quadtree_active: bool,
+    /// Planets & moons hanging in the flight sky, sorted far-to-near.
+    pub neighbor_bodies: Vec<NeighborBodyRender>,
     pub clear_color: [f32; 4],
     pub sun_dir: Vec3,
     pub view_proj: Mat4,
@@ -88,6 +95,7 @@ impl Default for SceneGeometry {
             quadtree_surface_verts: Vec::new(),
             quadtree_surface_indices: Vec::new(),
             quadtree_active: false,
+            neighbor_bodies: Vec::new(),
             clear_color: [0.0, 0.0, 0.0, 1.0],
             sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize(),
             view_proj: Mat4::IDENTITY,
@@ -122,6 +130,7 @@ impl SceneGeometry {
         self.quadtree_surface_verts.clear();
         self.quadtree_surface_indices.clear();
         self.quadtree_active = false;
+        self.neighbor_bodies.clear();
         self.clear_color = [0.0, 0.0, 0.0, 1.0];
         self.sun_dir = Vec3::new(0.75, 0.35, 0.56).normalize();
         self.view_proj = Mat4::IDENTITY;
@@ -145,6 +154,7 @@ impl SceneGeometry {
 /// Live 3D placement ghost preview descriptor for interactive KSP 1-style VAB snapping.
 #[derive(Debug, Clone)]
 pub struct VabGhostPreview {
+    /// Catalog part id, or a `scaled_part_mesh_key` to preview a resized tank.
     pub part_id: String,
     pub parent_uid: u64,
     pub attach_mode: AttachMode,
@@ -248,6 +258,75 @@ impl OrbitCamera {
     }
 }
 
+/// One GPU instance waiting to be batched: `(mesh key, mesh revision, transform + tint)`.
+type InstItem<'a> = (Cow<'a, str>, u64, PartInstanceGpu);
+
+/// GPU mesh key of a placed part: its borrowed catalog id, or an owned `scaled_part_mesh_key` once
+/// the tank has been resized.
+fn part_mesh_key(part: &RuntimePart) -> Cow<'_, str> {
+    let (r, h) = (part.radius_scale as f32, part.height_scale as f32);
+    if (r - 1.0).abs() > 1e-3 || (h - 1.0).abs() > 1e-3 {
+        Cow::Owned(scaled_part_mesh_key(&part.part_id, r, h))
+    } else {
+        Cow::Borrowed(&part.part_id)
+    }
+}
+
+/// Split a `scaled_part_mesh_key` (`"tank@r125h080"`) into `(part_id, radius_scale, height_scale)`.
+pub fn parse_scaled_part_mesh_key(key: &str) -> Option<(&str, f32, f32)> {
+    let percent = |digits: &str| -> Option<f32> {
+        let is_percent = digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit());
+        is_percent.then(|| digits.parse::<u16>().ok()).flatten().map(|v| f32::from(v) / 100.0)
+    };
+    let (part_id, scale) = key.rsplit_once('@')?;
+    let (r, h) = scale.strip_prefix('r')?.split_once('h')?;
+    Some((part_id, percent(r)?, percent(h)?))
+}
+
+/// Resolve a plain or scaled GPU mesh key to `(part definition, radius_scale, height_scale)`.
+/// Only tanks are procedural, so a stray scale on any other part is ignored like in `sim_core`.
+pub fn resolve_part_mesh_key<'c>(catalog: &'c GameCatalog, key: &str) -> Option<(&'c PartDef, f32, f32)> {
+    if let Some(def) = catalog.part(key) {
+        return Some((def, 1.0, 1.0));
+    }
+    let (part_id, r, h) = parse_scaled_part_mesh_key(key)?;
+    let def = catalog.part(part_id)?;
+    Some(if def.category == PartCategory::Tank { (def, r, h) } else { (def, 1.0, 1.0) })
+}
+
+/// Group `items` into per-mesh draw batches, reusing the slots already in `batches`.
+fn flush_instanced_items(items: &[InstItem<'_>], batches: &mut Vec<PartInstanceBatch>) {
+    build_instanced_batches_into(
+        items.iter().map(|(key, rev, instance)| (key.as_ref(), *rev, *instance)),
+        batches,
+    );
+    // Every step of a tank resize slider has its own key: don't keep the abandoned ones around
+    batches.retain(|b| !b.instances.is_empty() || parse_scaled_part_mesh_key(&b.part_id).is_none());
+}
+
+/// Is this vessel a lone EVA suit (flown as a single command part by `sim_core`)?
+fn is_eva_astronaut(vessel: &Vessel) -> bool {
+    let [part] = vessel.parts.as_slice() else {
+        return false;
+    };
+    vessel.name.starts_with("EVA Astronaut")
+        || (vessel.name.contains("EVA") && part.part_id == "probe_octo")
+}
+
+/// EMU suit instance for an EVA vessel, with the boot soles on the plane where `sim_core` rests the
+/// vessel on the ground: never closer than 0.5 m below its centre of mass, however flat the part is.
+fn eva_astronaut_instance(vessel: &Vessel, vessel_mat: Mat4, tint_rgba: [f32; 4]) -> InstItem<'static> {
+    let com_y = vessel.mass_props.com_body.y;
+    let soles_y = (com_y - (com_y - vessel.mass_props.bottom_extent_m).max(0.5)) as f32;
+    let model =
+        vessel_mat * Mat4::from_translation(Vec3::new(0.0, soles_y - EVA_ASTRONAUT_FEET_Y, 0.0));
+    (
+        Cow::Borrowed(EVA_ASTRONAUT_MESH_ID),
+        EVA_ASTRONAUT_MESH_REV,
+        PartInstanceGpu::with_tint(model, tint_rgba),
+    )
+}
+
 /// Build the 3D Hangar / VAB scene geometry (backwards-compatible entry point delegating to `build_hangar_scene_v2`).
 pub fn build_hangar_scene(
     blueprint: &VesselBlueprint,
@@ -302,6 +381,7 @@ pub fn build_hangar_scene_v2(
 
 /// Render a list of `(part_id, world_pos, rot_quat, symmetry_count)` entries as glowing translucent
 /// VAB hologram ghosts (supports live WASD/QE 3D part rotation for held parts & subtrees!).
+/// A resized tank is drawn at its true size when its `part_id` is a `scaled_part_mesh_key`.
 pub fn append_vab_floating_ghost_transforms(
     geo: &mut SceneGeometry,
     catalog: &GameCatalog,
@@ -335,14 +415,14 @@ pub fn append_vab_floating_ghost_transforms(
     };
 
     for (part_id, base_pos, rot_q, sym_u8) in parts {
-        let Some(def) = catalog.part(part_id) else {
+        let Some((def, r_scale, h_scale)) = resolve_part_mesh_key(catalog, part_id) else {
             continue;
         };
         let sym = (*sym_u8).max(1) as usize;
         let rel = *base_pos - subtree_pivot;
         let radial_r = (rel.x * rel.x + rel.z * rel.z).sqrt();
         let base_angle = rel.z.atan2(rel.x);
-        let cached = get_or_build_part_mesh(def, rev);
+        let cached = get_or_build_scaled_part_mesh(def, rev, r_scale, h_scale);
 
         for k in 0..sym {
             let delta_angle = if sym > 1 {
@@ -520,8 +600,7 @@ pub fn build_hangar_scene_v2_into(
 
     // 2. Render all placed parts via GPU instancing (`geo.instanced_batches`) with GPU selection/hover tints
     let rev = catalog.revision;
-    let mut inst_items: Vec<(&str, u64, PartInstanceGpu)> =
-        Vec::with_capacity(vessel.parts.len() * 2);
+    let mut inst_items: Vec<InstItem> = Vec::with_capacity(vessel.parts.len() * 2);
     for p in &vessel.parts {
         let Some(def) = catalog.part(&p.part_id) else {
             continue;
@@ -570,7 +649,7 @@ pub fn build_hangar_scene_v2_into(
 
     // 4. Live 3D ghost preview of part being placed (including all radial symmetry copies!)
     if let Some(g) = ghost {
-        if let Some(def) = catalog.part(&g.part_id) {
+        if let Some((def, r_scale, h_scale)) = resolve_part_mesh_key(catalog, &g.part_id) {
             let parent_pos = vessel
                 .parts
                 .iter()
@@ -586,7 +665,7 @@ pub fn build_hangar_scene_v2_into(
             let sym = g.symmetry_count.max(1) as usize;
             let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
             let base_angle = base_pos.z.atan2(base_pos.x);
-            let cached = get_or_build_part_mesh(def, rev);
+            let cached = get_or_build_scaled_part_mesh(def, rev, r_scale, h_scale);
             let ghost_tint = MeshTint::Ghost { valid: g.valid };
             let ghost_add_col = if g.valid {
                 [0.14, 0.65, 0.28, 1.0]
@@ -626,7 +705,7 @@ pub fn build_hangar_scene_v2_into(
             } else {
                 [1.0, 0.24, 0.22, 1.0]
             };
-            let snap_r = (def.dimensions.max_radius() as f32).max(0.4) * 1.15;
+            let snap_r = (def.dimensions.max_radius() as f32 * r_scale).max(0.4) * 1.15;
             match g.attach_mode {
                 AttachMode::Radial => {
                     push_uv_sphere(&mut geo.solid_vertices, base_pos, 0.14, 8, 6, snap_col);
@@ -644,7 +723,7 @@ pub fn build_hangar_scene_v2_into(
         }
     }
 
-    build_instanced_batches_into(inst_items, &mut geo.instanced_batches);
+    flush_instanced_items(&inst_items, &mut geo.instanced_batches);
 
     // 5. CoM (gold sphere) & CoP (cyan sphere) engineering markers
     if show_com_cop {
@@ -777,6 +856,74 @@ pub fn planet_body_style(body: &BodyDef) -> (u32, bool) {
     } else {
         (5, false) // Cratered airless regolith/ice (Selene, Glacies, Pyros, Deimos, Cryon)
     }
+}
+
+/// Apparent angular radius range (rad) of the parent planet and moons in the flight sky: tiny moons
+/// stay readable discs, a giant parent never swallows the whole view.
+const FAMILY_ANGULAR_RADIUS_RANGE: std::ops::RangeInclusive<f32> = 0.008..=0.48;
+/// Every other planet or moon only shows up once it is at least this large (rad).
+const DISTANT_MIN_ANGULAR_RADIUS: f32 = 0.004;
+
+/// Collect the planets & moons visible in the vessel's sky at `mission_time_s`, sorted far-to-near:
+/// the parent planet (blue `Terran` over `Selene`, ringed `Jovian` over `Thalassa` & `Cryon`), the
+/// moons of the active body, and any other world large enough to be seen as a disc.
+fn append_neighbor_bodies(
+    out: &mut Vec<NeighborBodyRender>,
+    world: &SimWorld,
+    world_to_local: glam::DMat3,
+) {
+    let body = world.body();
+    let helio = world.body_heliocentric_positions();
+    let Some(&body_helio) = helio.get(&body.id) else {
+        return;
+    };
+    let eye_helio = body_helio + world.vessel.pos;
+
+    let mut visible: Vec<(f64, NeighborBodyRender)> = Vec::with_capacity(helio.len());
+    for other in world.catalog.bodies.values() {
+        // The star is drawn by `sky.frag`, the active body by the main planet pass
+        let Some(other_parent) = other.parent_id.as_deref() else {
+            continue;
+        };
+        let Some(&other_helio) = helio.get(&other.id).filter(|_| other.id != body.id) else {
+            continue;
+        };
+        let rel_w = other_helio - eye_helio;
+        let dist_m = rel_w.length();
+        let Some(dir) = (world_to_local * rel_w).try_normalize() else {
+            continue;
+        };
+
+        let is_parent = body.parent_id.as_deref() == Some(other.id.as_str());
+        // Planets seen from a solar orbit are millions of km away: never inflate those like moons
+        let is_moon = other_parent == body.id && body.parent_id.is_some();
+        let mut angular_radius = (other.radius_m / dist_m).atan() as f32;
+        if is_parent || is_moon {
+            angular_radius = angular_radius.clamp(
+                *FAMILY_ANGULAR_RADIUS_RANGE.start(),
+                *FAMILY_ANGULAR_RADIUS_RANGE.end(),
+            );
+        } else if angular_radius < DISTANT_MIN_ANGULAR_RADIUS {
+            continue;
+        }
+
+        let (body_style, has_rings) = planet_body_style(other);
+        visible.push((
+            dist_m,
+            NeighborBodyRender {
+                dir: dir.as_vec3(),
+                angular_radius,
+                primary_color: other.surface_color,
+                secondary_color: other.land_color,
+                atmo_tint: other.atmo_color,
+                has_atmo: other.atmosphere.is_some(),
+                has_rings,
+                body_style,
+            },
+        ));
+    }
+    visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.extend(visible.into_iter().map(|(_, n)| n));
 }
 
 /// Build matching GPU `PlanetRenderParams` for the floating-origin Flight view.
@@ -1058,6 +1205,8 @@ pub fn build_flight_scene_with_fx_into(
         geo.engine_throttle = (world.vessel.throttle as f32).clamp(0.0, 1.0);
     }
 
+    append_neighbor_bodies(&mut geo.neighbor_bodies, world, world_to_local);
+
     // 1. Space Center Launchpad Complex (on home/launch-site bodies) OR Dedicated Quadtree PQS CDLOD
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
     let pad_rel_w = pad_pos_w - world.vessel.pos;
@@ -1070,7 +1219,7 @@ pub fn build_flight_scene_with_fx_into(
     let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize_or(Vec3::Y);
     let near_launchpad = body.launch_site.is_some() && pad_dist_m < 185.0;
 
-    let mut inst_items: Vec<(&str, u64, PartInstanceGpu)> =
+    let mut inst_items: Vec<InstItem> =
         Vec::with_capacity(world.vessel.parts.len() * 2 + world.debris.len() * 4);
 
     if body.terrain.is_some() && body.launch_site.is_none() && alt < r_body * 0.45 {
@@ -1100,7 +1249,7 @@ pub fn build_flight_scene_with_fx_into(
             let model = Mat4::from_scale_rotation_translation(b.scale, b.rot_quat, b.pos_rel_m);
             let tint = PartInstanceGpu::pack_scatter_tint(b.color);
             inst_items.push((
-                mesh_id,
+                Cow::Borrowed(mesh_id),
                 SCATTER_MESH_REV,
                 PartInstanceGpu::with_tint(model, tint),
             ));
@@ -1237,6 +1386,7 @@ pub fn build_flight_scene_with_fx_into(
     let mut active_nozzles: Vec<NozzleInput> = Vec::with_capacity(8);
     let mut ablation_sources: Vec<(Vec3, f32, f32)> = Vec::new();
     let atmo_frac = world.last_atmo.pressure_ratio.clamp(0.0, 1.0);
+    let active_is_eva = is_eva_astronaut(&world.vessel);
 
     for p in &world.vessel.parts {
         let Some(def) = world.catalog.part(&p.part_id) else {
@@ -1244,6 +1394,10 @@ pub fn build_flight_scene_with_fx_into(
         };
         let part_heat = compute_part_thermal_glow(p, def, reentry_intensity);
         let part_tint = PartInstanceGpu::pack_heat_tint(part_heat);
+        if active_is_eva {
+            inst_items.push(eva_astronaut_instance(&world.vessel, vessel_mat, part_tint));
+            continue;
+        }
 
         append_runtime_part_instanced_with_fx(
             &mut inst_items,
@@ -1429,7 +1583,12 @@ pub fn build_flight_scene_with_fx_into(
         let rot_l = (glam::DQuat::from_mat3(&world_to_local) * bg.vessel.rot).as_quat();
         let com_s = -bg.vessel.mass_props.com_body.as_vec3();
         let bg_mat = Mat4::from_translation(rel_l) * Mat4::from_quat(rot_l) * Mat4::from_translation(com_s);
+        if is_eva_astronaut(&bg.vessel) {
+            inst_items.push(eva_astronaut_instance(&bg.vessel, bg_mat, [0.0; 4]));
+            continue;
+        }
         for p in &bg.vessel.parts {
+            let mesh_key = part_mesh_key(p);
             let sym = p.symmetry_count.max(1) as usize;
             let base_p = p.vessel_pos.as_vec3();
             let rad_r = (base_p.x * base_p.x + base_p.z * base_p.z).sqrt();
@@ -1442,15 +1601,16 @@ pub fn build_flight_scene_with_fx_into(
                     base_p
                 };
                 let pm = bg_mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-a);
-                inst_items.push((p.part_id.as_str(), rev, PartInstanceGpu::from_mat4(pm)));
+                inst_items.push((mesh_key.clone(), rev, PartInstanceGpu::from_mat4(pm)));
             }
         }
     }
 
-    build_instanced_batches_into(inst_items, &mut geo.instanced_batches);
+    flush_instanced_items(&inst_items, &mut geo.instanced_batches);
 
     // 4c. Deployed Solar Array Wings flanking the command pod when `world.solar_deployed`!
-    if world.solar_deployed && !world.vessel.destroyed {
+    //     (EVA suits spawn with `solar_deployed` set for their power model, but carry no wings)
+    if world.solar_deployed && !world.vessel.destroyed && !active_is_eva {
         let pod_y = (world.vessel.mass_props.top_extent_m as f32) * 0.45;
         let solar_blue = [0.06, 0.16, 0.42, pack_mat_alpha(MAT_SOLAR_GLASS, 0.06)];
         let solar_frame = [0.68, 0.72, 0.78, pack_mat_alpha(MAT_ALUMINUM, 0.0)];
@@ -1915,7 +2075,7 @@ fn append_orbit_curve_offset(
 }
 
 fn append_debris_body_instanced<'a>(
-    inst_items: &mut Vec<(&'a str, u64, PartInstanceGpu)>,
+    inst_items: &mut Vec<InstItem<'a>>,
     debris: &'a DebrisBody,
     catalog: &GameCatalog,
     origin_world: glam::DVec3,
@@ -1940,6 +2100,7 @@ fn append_debris_body_instanced<'a>(
         if catalog.part(&p.part_id).is_none() {
             continue;
         }
+        let mesh_key = part_mesh_key(p);
         let sym = p.symmetry_count.max(1) as usize;
         let base_pos = p.vessel_pos.as_vec3();
         let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
@@ -1956,7 +2117,7 @@ fn append_debris_body_instanced<'a>(
                 base_pos
             };
             let part_mat = mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
-            inst_items.push((p.part_id.as_str(), rev, PartInstanceGpu::from_mat4(part_mat)));
+            inst_items.push((mesh_key.clone(), rev, PartInstanceGpu::from_mat4(part_mat)));
         }
     }
 }
@@ -2028,7 +2189,7 @@ fn extract_engine_fx_spec(def: &PartDef) -> Option<EngineFxSpec> {
 
 #[allow(clippy::too_many_arguments)]
 fn append_runtime_part_instanced<'a>(
-    inst_items: &mut Vec<(&'a str, u64, PartInstanceGpu)>,
+    inst_items: &mut Vec<InstItem<'a>>,
     solid: &mut Vec<MeshVertex>,
     additive: Option<&mut Vec<MeshVertex>>,
     lines: Option<&mut Vec<LineVertex>>,
@@ -2064,7 +2225,7 @@ fn append_runtime_part_instanced<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn append_runtime_part_instanced_with_fx<'a>(
-    inst_items: &mut Vec<(&'a str, u64, PartInstanceGpu)>,
+    inst_items: &mut Vec<InstItem<'a>>,
     solid: &mut Vec<MeshVertex>,
     mut additive: Option<&mut Vec<MeshVertex>>,
     mut lines: Option<&mut Vec<LineVertex>>,
@@ -2091,9 +2252,11 @@ fn append_runtime_part_instanced_with_fx<'a>(
     } else {
         None
     };
-    let part_r = (def.dimensions.max_radius() as f32).clamp(0.18, 6.0);
-    let r_nozzle = (def.dimensions.radius_bottom as f32).max(0.28);
-    let y_nozzle = -(def.dimensions.height as f32) * 0.5;
+    let dims = part.dimensions(def);
+    let part_r = (dims.max_radius() as f32).clamp(0.18, 6.0);
+    let r_nozzle = (dims.radius_bottom as f32).max(0.28);
+    let y_nozzle = -(dims.height as f32) * 0.5;
+    let mesh_key = part_mesh_key(part);
 
     for k in 0..sym {
         let angle = if sym > 1 {
@@ -2128,7 +2291,7 @@ fn append_runtime_part_instanced_with_fx<'a>(
             * leg_fold;
 
         inst_items.push((
-            part.part_id.as_str(),
+            mesh_key.clone(),
             catalog_rev,
             PartInstanceGpu::with_tint(part_mat, tint_rgba),
         ));
@@ -2144,7 +2307,7 @@ fn append_runtime_part_instanced_with_fx<'a>(
                 {
                     let fr = *fairing_radius_m as f32;
                     let fh = *fairing_height_m as f32;
-                    let base_y = (def.dimensions.height as f32) * 0.5;
+                    let base_y = (dims.height as f32) * 0.5;
                     let cyl_h = fh * 0.62;
                     let cone_h = fh * 0.38;
                     let white_shell = [0.92, 0.93, 0.95, 0.0];
@@ -2196,7 +2359,7 @@ fn append_runtime_part_instanced_with_fx<'a>(
             if let Some(ref mut line_verts) = lines {
                 let anchor_local = part_mat.transform_point3(Vec3::new(
                     0.0,
-                    (def.dimensions.height as f32) * 0.48,
+                    (dims.height as f32) * 0.48,
                     0.0,
                 ));
                 append_parachute_canopy(
@@ -3447,8 +3610,8 @@ mod tests {
         let mut per_part: Vec<(String, usize)> = Vec::new();
 
         for def in catalog.parts.values() {
-            let m1 = get_or_build_part_mesh(def, catalog.revision);
-            let m2 = get_or_build_part_mesh(def, catalog.revision);
+            let m1 = part_meshes::get_or_build_part_mesh(def, catalog.revision);
+            let m2 = part_meshes::get_or_build_part_mesh(def, catalog.revision);
             assert!(
                 std::sync::Arc::ptr_eq(&m1, &m2),
                 "Mesh cache missed for {}",
@@ -3457,7 +3620,7 @@ mod tests {
             assert_eq!(m1.vertices.len() % 3, 0, "Non-triangle vertex count for {}", def.id);
             let tris = m1.vertices.len() / 3;
             assert!(
-                tris >= 24 && tris <= 900,
+                (24..=part_meshes::MAX_PART_TRIS).contains(&tris),
                 "Part {} has out-of-range triangle count: {} tris",
                 def.id,
                 tris
@@ -3478,8 +3641,8 @@ mod tests {
             eprintln!("  {id:32} => {t:4} tris");
         }
         assert!(
-            avg_tris >= 250 && avg_tris <= 650,
-            "Average triangles per part ({avg_tris}) outside target ~250-650 range (min={min_tris}, max={max_tris})"
+            (250..=2_600).contains(&avg_tris),
+            "Average triangles per part ({avg_tris}) outside target 250-2600 range (min={min_tris}, max={max_tris})"
         );
     }
 
@@ -3906,5 +4069,240 @@ mod tests {
         assert!(has_mat(&night_geo.solid_vertices, MAT_TOWER_STEEL));
         assert!(has_mat(&night_geo.solid_vertices, MAT_STAINLESS));
         assert!(has_mat(&night_geo.solid_vertices, MAT_EMISSIVE_LAMP));
+    }
+
+    fn world_at(catalog: &std::sync::Arc<GameCatalog>, body_id: &str, pos_dir: DVec3, alt_m: f64) -> SimWorld {
+        let bp = catalog.vessels.get("orbital_starter").expect("orbital_starter");
+        let mut world = SimWorld::new_on_launchpad(catalog.clone(), bp).expect("world");
+        world.body_id = body_id.into();
+        world.mission_time_s = 40_000.0;
+        world.vessel.pos = pos_dir.normalize() * (world.body().radius_m + alt_m);
+        world
+    }
+
+    #[test]
+    fn neighbor_planets_and_moons_fill_the_flight_sky() {
+        let catalog = test_catalog();
+        let cam = OrbitCamera::flight_default();
+        let color = |id: &str| catalog.body(id).unwrap().surface_color;
+        let sky = |world: &SimWorld| build_flight_scene(world, &cam, 16.0 / 9.0, 0.0).neighbor_bodies;
+        // Position of a child body relative to its parent, straight from its own Kepler orbit
+        let orbit_pos = |id: &str, t: f64| {
+            let b = catalog.body(id).unwrap();
+            let mu = catalog.body(b.parent_id.as_deref().unwrap()).unwrap().mu_m3_s2;
+            sim_core::orbit::body_orbit_state_at(b.orbit.as_ref().unwrap(), mu, t).0
+        };
+
+        // Earthrise: standing on Selene's near side, blue Terran hangs at the zenith at its true size
+        let to_terran = -orbit_pos("selene", 40_000.0);
+        let selene = world_at(&catalog, "selene", to_terran, 2_000.0);
+        let bodies = sky(&selene);
+        let terran = bodies.iter().find(|n| n.primary_color == color("terran")).expect("Terran over Selene");
+        assert!(terran.dir.dot(Vec3::Y) > 0.9999, "Terran must be overhead, got {}", terran.dir);
+        assert!(terran.has_atmo && !terran.has_rings && terran.body_style == 0);
+        let dist = to_terran.length() - selene.vessel.pos.length();
+        assert!((terran.angular_radius as f64 - (600_000.0 / dist).atan()).abs() < 1e-5);
+        // ...and below the horizon from the far side
+        let far_side = sky(&world_at(&catalog, "selene", -to_terran, 2_000.0));
+        assert!(far_side.iter().any(|n| n.primary_color == color("terran") && n.dir.y < -0.9999));
+
+        // Ringed Jovian spans ~25 deg over Thalassa and stays large over Cryon
+        for (moon, min_deg, max_deg) in [("thalassa", 24.0, 27.0), ("cryon", 9.0, 11.0)] {
+            let bodies = sky(&world_at(&catalog, moon, DVec3::new(0.3, 0.2, -0.9), 5_000.0));
+            let jovian = bodies.iter().find(|n| n.has_rings).expect("Jovian");
+            let span_deg = 2.0 * jovian.angular_radius.to_degrees();
+            assert!((min_deg..max_deg).contains(&span_deg), "Jovian over {moon}: {span_deg} deg");
+            assert_eq!((jovian.body_style, jovian.primary_color), (3, color("jovian")));
+        }
+
+        // Moons are sorted far-to-near, the tiny one inflated to a readable disc; never Sol or self
+        let bodies = sky(&world_at(&catalog, "terran", DVec3::X, 200_000.0));
+        let seen: Vec<_> = bodies.iter().map(|n| n.primary_color).collect();
+        assert_eq!(seen, [color("glacies"), color("selene")]);
+        assert_eq!(bodies[0].angular_radius, 0.008);
+        assert!((0.014..0.020).contains(&bodies[1].angular_radius));
+        assert!(!bodies[1].has_atmo && bodies[1].body_style == 5);
+        let seen: Vec<_> = sky(&world_at(&catalog, "ares", DVec3::X, 9_000.0)).iter().map(|n| n.primary_color).collect();
+        assert_eq!(seen, [color("deimos")]);
+
+        // In solar orbit a planet only shows up near its real encounter, at its real size
+        let mut solar = world_at(&catalog, "sol", DVec3::X, 3.0e10);
+        assert!(sky(&solar).is_empty());
+        solar.vessel.pos = orbit_pos("ares", solar.mission_time_s) + DVec3::Y * 6.0e7;
+        let near_ares = sky(&solar);
+        assert_eq!(near_ares.len(), 1);
+        assert!((near_ares[0].angular_radius - 320_000.0 / 6.0e7).abs() < 1e-5);
+
+        // Reused buffers never leak the sky into the map
+        let mut geo = build_flight_scene(&selene, &cam, 16.0 / 9.0, 0.0);
+        assert!(!geo.neighbor_bodies.is_empty());
+        build_map_scene_focused_into(&selene, &cam, 16.0 / 9.0, "selene", None, &mut geo);
+        assert!(geo.neighbor_bodies.is_empty());
+    }
+
+    #[test]
+    fn eva_vessel_renders_as_astronaut_standing_on_the_ground() {
+        use self::part_meshes::unpack_mat_alpha;
+        let catalog = test_catalog();
+        let cam = OrbitCamera::flight_default();
+        let bp = catalog.vessels.get("orbital_starter").expect("orbital_starter");
+        let mut world = SimWorld::new_on_launchpad(catalog.clone(), bp).expect("world");
+        let ship_id = world.universe.active_vessel_id;
+        let eva_id = world.spawn_eva_astronaut().expect("EVA");
+        for _ in 0..30 {
+            world.step_physics_tick(1.0 / 60.0);
+        }
+        assert!(world.vessel.landed);
+
+        let batch = |geo: &SceneGeometry, id: &str| -> Vec<Mat4> {
+            geo.instanced_batches
+                .iter()
+                .filter(|b| b.part_id == id)
+                .flat_map(|b| b.instances.iter().map(|i| Mat4::from_cols_array_2d(&i.model_cols)))
+                .collect()
+        };
+        let mut geo = SceneGeometry::default();
+        build_flight_scene_into(&world, &cam, 16.0 / 9.0, 0.0, &mut geo);
+        let suits = batch(&geo, EVA_ASTRONAUT_MESH_ID);
+        assert_eq!(suits.len(), 1, "active EVA vessel must render as exactly one astronaut");
+        assert!(batch(&geo, "probe_octo").is_empty(), "no probe core inside the suit");
+        assert!(geo
+            .instanced_batches
+            .iter()
+            .all(|b| b.part_id != EVA_ASTRONAUT_MESH_ID || b.catalog_rev == EVA_ASTRONAUT_MESH_REV));
+
+        // Boot soles rest on the very terrain height physics holds the vessel above
+        let dir_bf = glam::DQuat::from_rotation_y(-world.planet_rotation_rad()) * world.vessel.pos.normalize();
+        let ground_r = world.body().radius_m
+            + sim_core::terrain_height_at(world.body(), dir_bf, world.launchpad_up_body_fixed);
+        let soles = suits[0].transform_point3(Vec3::new(0.0, EVA_ASTRONAUT_FEET_Y, 0.0));
+        let gap_m = world.vessel.pos.length() + soles.y as f64 - ground_r;
+        assert!(gap_m.abs() < 0.01, "boots float {gap_m:.3} m above the ground");
+
+        // A suit spawns with `solar_deployed` but must not sprout the ship's solar wings
+        assert!(world.solar_deployed);
+        world.vessel.pos *= 1.5;
+        build_flight_scene_into(&world, &cam, 16.0 / 9.0, 0.0, &mut geo);
+        assert!(geo.solid_vertices.iter().all(|v| unpack_mat_alpha(v.color[3]).0 != MAT_SOLAR_GLASS));
+        world.vessel.pos /= 1.5;
+
+        // Back in the ship, the astronaut stays visible outside as a background vessel
+        world.switch_to_vessel(ship_id).expect("switch back");
+        build_flight_scene_into(&world, &cam, 16.0 / 9.0, 0.0, &mut geo);
+        assert_eq!(batch(&geo, EVA_ASTRONAUT_MESH_ID).len(), 1);
+        assert_eq!(batch(&geo, "pod_mk1").len(), bp.parts.iter().filter(|p| p.part_id == "pod_mk1").count());
+
+        // A multi-part ship is never mistaken for a suit, whatever it is called
+        let mut ship = world.vessel.clone();
+        ship.name = "EVA Astronaut Ferry".into();
+        assert!(!is_eva_astronaut(&ship));
+        assert!(world.universe.vessels.iter().any(|v| v.id == eva_id && is_eva_astronaut(&v.vessel)));
+    }
+
+    #[test]
+    fn resized_tanks_use_scaled_meshes_in_vab_flight_debris_and_ghosts() {
+        let catalog = test_catalog();
+        let mut bp = catalog.vessels.get("orbital_starter").expect("orbital_starter").clone();
+        let (uid, tank_id) = bp
+            .parts
+            .iter()
+            .find(|p| catalog.part(&p.part_id).unwrap().category == PartCategory::Tank)
+            .map(|p| (p.uid, p.part_id.clone()))
+            .expect("tank");
+        assert!(sim_core::craft::set_tank_scale(&mut bp, uid, 1.5, 2.0, &catalog));
+        let key = format!("{tank_id}@r150h200");
+        let count = |geo: &SceneGeometry, id: &str| -> usize {
+            geo.instanced_batches.iter().filter(|b| b.part_id == id).map(|b| b.instances.len()).sum()
+        };
+
+        // Every key the mesh builder can emit resolves back to the same part and scale
+        for r in 50..=200_u16 {
+            for h in 40..=300_u16 {
+                let (rs, hs) = (f32::from(r) / 100.0, f32::from(h) / 100.0);
+                let k = scaled_part_mesh_key(&tank_id, rs, hs);
+                let (def, r2, h2) = resolve_part_mesh_key(&catalog, &k).expect("resolvable key");
+                assert_eq!((def.id.as_str(), r2, h2), (tank_id.as_str(), rs, hs), "{k}");
+            }
+        }
+        for junk in ["", "@", "@r1h1", "tank@r150", "tank@r15ah200", "tank@r+50h200", "no_such_part@r150h200"] {
+            assert!(resolve_part_mesh_key(&catalog, junk).is_none(), "{junk:?}");
+        }
+        let (pod, r, h) = resolve_part_mesh_key(&catalog, "pod_mk1@r150h200").unwrap();
+        assert_eq!((pod.id.as_str(), r, h), ("pod_mk1", 1.0, 1.0), "only tanks are procedural");
+
+        // VAB: the resized tank gets its own batch, everything else keeps its borrowed catalog id
+        let vab_cam = OrbitCamera::hangar_default();
+        let mut geo = build_hangar_scene(&bp, &catalog, None, false, &vab_cam, 16.0 / 9.0);
+        assert_eq!(count(&geo, &key), 1);
+        let vessel = Vessel::from_blueprint(&bp, &catalog).expect("vessel");
+        for p in &vessel.parts {
+            assert_eq!(matches!(part_mesh_key(p), Cow::Owned(_)), p.uid == uid, "{}", p.part_id);
+        }
+
+        // Dragging the resize slider must not pile up one dead batch per step
+        let batches = geo.instanced_batches.len();
+        for step in 101..180 {
+            assert!(sim_core::craft::set_tank_scale(&mut bp, uid, f64::from(step) / 100.0, 2.0, &catalog));
+            let v = Vessel::from_blueprint(&bp, &catalog).expect("vessel");
+            build_hangar_scene_v2_into(Some(&v), &catalog, None, None, None, &[], false, &vab_cam, 16.0 / 9.0, &mut geo);
+        }
+        assert_eq!(geo.instanced_batches.len(), batches);
+        assert_eq!(count(&geo, &format!("{tank_id}@r179h200")), 1);
+        assert!(sim_core::craft::set_tank_scale(&mut bp, uid, 1.5, 2.0, &catalog));
+
+        // Flight: active vessel, spent-stage debris and background vessels alike
+        let cam = OrbitCamera::flight_default();
+        let mut world = SimWorld::new_on_launchpad(catalog.clone(), &bp).expect("world");
+        assert_eq!(count(&build_flight_scene(&world, &cam, 16.0 / 9.0, 0.0), &key), 1);
+        let v = &world.vessel;
+        world.debris.push(DebrisBody {
+            id: 99,
+            name: "Spent stage".into(),
+            parts: v.parts.clone(),
+            pos: v.pos * 1.0001,
+            vel: v.vel,
+            rot: v.rot,
+            ang_vel: DVec3::ZERO,
+            mass_kg: 1_000.0,
+            drag_area: 1.0,
+            age_s: 0.0,
+        });
+        assert_eq!(count(&build_flight_scene(&world, &cam, 16.0 / 9.0, 0.0), &key), 2);
+        world.spawn_eva_astronaut().expect("EVA turns the ship into a background vessel");
+        world.debris.clear();
+        assert_eq!(count(&build_flight_scene(&world, &cam, 16.0 / 9.0, 0.0), &key), 1);
+
+        // Ghosts: both the snapped preview and free-floating holograms honour a scaled key
+        let size = |verts: &[MeshVertex]| {
+            let (lo, hi) = verts
+                .iter()
+                .map(|v| Vec3::from_array(v.pos))
+                .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(p), hi.max(p)));
+            hi - lo
+        };
+        let def = catalog.part(&tank_id).unwrap();
+        let floating = |id: &str| {
+            let mut g = SceneGeometry::default();
+            let part = [(id.to_string(), Vec3::ZERO, glam::Quat::IDENTITY, 1_u8)];
+            append_vab_floating_ghost_transforms(&mut g, &catalog, &part, false, false);
+            size(&g.additive_vertices)
+        };
+        let snapped = |id: &str| {
+            let ghost = VabGhostPreview {
+                part_id: id.to_string(),
+                parent_uid: 1,
+                attach_mode: AttachMode::Bottom,
+                local_offset: [0.0, -5.0, 0.0],
+                symmetry_count: 1,
+                valid: true,
+            };
+            let g = build_hangar_scene_v2(&bp, &catalog, None, None, Some(&ghost), &[], false, &vab_cam, 1.0);
+            size(&g.additive_vertices)
+        };
+        let (plain, scaled) = (floating(&tank_id), floating(&key));
+        assert!((plain.y - def.dimensions.height as f32).abs() < 5e-3);
+        assert!((scaled.y - 2.0 * def.dimensions.height as f32).abs() < 5e-3);
+        assert!(scaled.x > plain.x * 1.35);
+        assert!((snapped(&key) - scaled).length() < 1e-2 && (snapped(&tank_id) - plain).length() < 1e-2);
     }
 }

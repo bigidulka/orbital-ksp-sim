@@ -10,7 +10,8 @@ use sim_core::{
     analyze_staging, plan_interplanetary_transfer, sample_atmosphere, terrain_height_at,
     CareerMode, FlightEventKind, KeplerianElements, SasMode, SimWorld, WarpMode,
 };
-use sim_data::{AttachMode, AttachNodeKind, BodyDef, GameCatalog, PartDef, PartInstance, VesselBlueprint};
+use sim_core::craft::rescale_attach_offset;
+use sim_data::{AttachMode, AttachNodeKind, BodyDef, GameCatalog, PartDef, PartInstance, PartScale, VesselBlueprint};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -216,7 +217,7 @@ fn blank_pod_blueprint(pod_id: &str, catalog: &GameCatalog) -> VesselBlueprint {
         target_body_id: catalog.home_body().map(|b| b.id.clone()).unwrap_or_else(|| "terran".into()),
         parts: vec![PartInstance {
             uid: 1, part_id: pod_id.into(), parent_uid: None, attach_mode: AttachMode::Root,
-            local_offset: [0.0; 3], local_rotation_deg: [0.0; 3], symmetry_count: 1, stage_index: 0, fuel_fill_ratio: 1.0,
+            local_offset: [0.0; 3], local_rotation_deg: [0.0; 3], symmetry_count: 1, stage_index: 0, fuel_fill_ratio: 1.0, radius_scale: 1.0, height_scale: 1.0,
         }],
     }
 }
@@ -243,7 +244,7 @@ impl OrbitalSimApp {
             "scene" | "start_scene" | "pause" | "pause_menu" | "settings" | "cam" | "map_focus" | "graphics" => self.dispatch_ui_cmd(&cmd, args),
             "vab_preset" | "vab_new" | "vab_attach" | "vab_grab" | "vab_park" | "vab_unpark" | "vab_rotate"
             | "vab_lift_root" | "vab_reroot" | "vab_delete" | "vab_undo" | "vab_redo" | "vab_save_subasm"
-            | "vab_load_subasm" | "launch" => self.dispatch_vab_cmd(&cmd, args),
+            | "vab_load_subasm" | "vab_scale_tank" | "launch" => self.dispatch_vab_cmd(&cmd, args),
             _ => self.dispatch_flight_cmd(&cmd, args),
         };
         match res { Ok(json) => (json, quit), Err(e) => (err_msg(&e), false) }
@@ -403,14 +404,15 @@ impl OrbitalSimApp {
                 };
                 let p_inst = self.hangar.blueprint.parts.iter().find(|p| p.uid == parent_uid).ok_or_else(|| format!("Parent uid #{parent_uid} not found"))?;
                 let p_def = self.catalog.part(&p_inst.part_id).ok_or_else(|| format!("Parent part '{}' missing", p_inst.part_id))?;
+                let (one, ps) = (PartScale::UNIT, p_inst.scale_for(p_def));
                 let snap = SnapTarget {
-                    parent_uid, attach_mode: mode, local_offset: compute_attach_offset(p_def, &new_def, mode), world_pos: Vec3::ZERO,
+                    parent_uid, attach_mode: mode, world_pos: Vec3::ZERO,
+                    local_offset: rescale_attach_offset(compute_attach_offset(p_def, &new_def, mode), mode, [0.0; 3], (p_def, one, ps), (&new_def, one, one)),
                     symmetry_count: if mode == AttachMode::Radial { self.hangar.symmetry_count.max(1) } else { 1 },
                     is_stack_node: mode != AttachMode::Radial,
                 };
                 self.hangar.attach_at_snap(part_id, &snap, &self.catalog);
-                self.hangar.reset_held_rotation();
-                self.vab_pick_cache = None;
+                self.hangar.reset_held_rotation(); self.vab_pick_cache = None;
                 let uid = self.hangar.blueprint.parts.last().map(|p| p.uid).unwrap_or(0);
                 Ok(format!("{{\"ok\":true,\"uid\":{},\"message\":{}}}", uid, j_str(&self.hangar.status_message)))
             }
@@ -461,6 +463,12 @@ impl OrbitalSimApp {
                 if self.hangar.blueprint.parts.len() == before { return Err(self.hangar.status_message.clone()); }
                 self.vab_pick_cache = None; Ok(ok_msg(&self.hangar.status_message))
             }
+            "vab_scale_tank" => {
+                let (uid, r, h) = (parse_u64(args, 0, "uid")?, parse_f64(args, 1, "radius_scale")?, parse_f64(args, 2, "height_scale")?);
+                if !self.hangar.set_part_tank_scale(uid, r, h, &self.catalog) { return Err(self.hangar.status_message.clone()); } else { self.vab_pick_cache = None; }
+                let mp = self.hangar.cached_vessel(&self.catalog).map(|v| v.mass_props).unwrap_or_default();
+                Ok(format!("{{\"ok\":true,\"uid\":{uid},\"wet_mass_kg\":{},\"dry_mass_kg\":{},\"message\":{}}}", j_f64(mp.total_mass_kg), j_f64(mp.dry_mass_kg), j_str(&self.hangar.status_message)))
+            }
             "vab_undo" => {
                 if !self.hangar.can_undo() { return Err("Nothing to undo".into()); }
                 if let Some(sub) = self.dragging_subtree.take() { self.hangar.cancel_subtree_grab(sub); }
@@ -486,8 +494,7 @@ impl OrbitalSimApp {
                 let sub = self.hangar.load_subassembly(slug, &self.data_dir)?;
                 let count = sub.parts.len();
                 self.dragging_part_id = None; self.dragging_subtree = Some(sub);
-                self.hangar.reset_held_rotation();
-                self.vab_pick_cache = None;
+                self.hangar.reset_held_rotation(); self.vab_pick_cache = None;
                 Ok(format!("{{\"ok\":true,\"parts\":{},\"message\":{}}}", count, j_str(&format!("Loaded subassembly '{slug}'"))))
             }
             "launch" => { self.launch_current_vessel(); if self.world.is_none() { return Err(self.hangar.status_message.clone()); } Ok(ok_msg(&self.toast_message)) }
@@ -745,7 +752,7 @@ mod tests {
         app.data_dir = tmp_dir.clone(); app.quicksave_path = tmp_dir.join("quicksave.toml");
         let mut last_state = String::new();
         for c in [
-            "vab_preset orbital_starter", "vab_rotate 1 45", "vab_lift_root 1.5", "launch",
+            "vab_preset orbital_starter", "vab_scale_tank 7 1.5 2.0", "vab_undo", "vab_rotate 1 45", "vab_lift_root 1.5", "launch",
             "warp 5", "step 60", "warp_reset", "sas prograde", "teleport_orbit ares 120",
             "step 5", "run_science", "state",
         ] {

@@ -1,3 +1,4 @@
+use super::ground_track_hud::{docking_alignment_for, draw_docking_alignment_hud};
 use super::{
     BEZEL_DARK, BEZEL_LIGHT, KSP_AMBER, KSP_CYAN, KSP_GREEN, KSP_ORANGE_BRIGHT, KSP_RED, PANEL_BG,
     TEXT_BRIGHT, TEXT_MUTED, TILE_BG,
@@ -547,16 +548,24 @@ pub(super) fn draw_fleet_docking_drawer(
                             *ui_clicked = true;
                         }
                     }
+                    // Flight-of-Nova precision docking alignment reticle against the selected target
+                    if let Some(al) = docking_alignment_for(world) {
+                        ui.add_space(4.0);
+                        draw_docking_alignment_hud(ui, &al, 254.0);
+                    }
                 });
         });
 }
 
 /// 11-Body Solar System Map Focus Pill Bar (`Tab` / `Shift+Tab` / `Backspace` + clickable body pills).
+/// `top_y` = first free slot of the top-centre HUD stack (below altimeter, drums and on-rails banner).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_map_focus_hud(
     ctx: &egui::Context,
     world: &SimWorld,
     focus_id: &str,
     ordered_bodies: &[String],
+    top_y: f32,
     focus_change: &mut Option<Option<String>>,
     cycle_focus_dir: &mut Option<bool>,
     ui_clicked: &mut bool,
@@ -581,7 +590,7 @@ pub(super) fn draw_map_focus_hud(
     let (g_g, rad_km) = (body.surface_gravity_m_s2() / 9.80665, body.radius_m / 1000.0);
 
     egui::Area::new(egui::Id::new("ksp_map_body_focus_bar"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(14, 18, 26, 232))
@@ -735,4 +744,22 @@ pub(super) fn draw_map_overlay_badges(
         );
         draw_badge(rel_u, b.name.clone(), col);
     }
+}
+
+/// Compact bottom-right docking reticle that auto-appears inside 1.5 km of the selected target.
+pub(super) fn draw_docking_overlay(ctx: &egui::Context, world: &SimWorld, right_inset: f32) {
+    let Some(al) = docking_alignment_for(world).filter(|a| a.range_m < 1500.0) else {
+        return;
+    };
+    egui::Area::new(egui::Id::new("ksp_docking_overlay"))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-right_inset, -8.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(10, 14, 20, 216))
+                .stroke(Stroke::new(1.1_f32, BEZEL_LIGHT))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| draw_docking_alignment_hud(ui, &al, 232.0));
+        });
 }

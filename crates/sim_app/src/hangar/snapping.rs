@@ -6,8 +6,10 @@ use super::{
     ROOT_Y_MIN_M, STACK_SNAP_CAPTURE_RADIUS_M,
 };
 use glam::{DVec3, Mat4, Quat, Vec3};
-use sim_core::craft::compute_vessel_local_positions;
-use sim_data::{AttachMode, AttachNodeKind, GameCatalog, PartDef, PartInstance, ShapeKind};
+use sim_core::craft::{compute_vessel_local_positions, rescale_attach_offset};
+use sim_data::{
+    AttachMode, AttachNodeKind, GameCatalog, PartDef, PartInstance, PartScale, ShapeKind,
+};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
@@ -21,7 +23,8 @@ pub fn compute_subtree_part_poses(
 ) -> Vec<(String, Vec3, u8)> {
     compute_subtree_part_transforms(subtree, root_world_pos, [0.0, 0.0, 0.0])
         .into_iter()
-        .map(|(part_id, world_pos, _rot, sym)| (part_id, world_pos, sym))
+        .zip(&subtree.parts)
+        .map(|((_mesh_key, world_pos, _rot, sym), inst)| (inst.part_id.clone(), world_pos, sym))
         .collect()
 }
 
@@ -79,7 +82,11 @@ pub fn compute_subtree_part_transforms(
         let part_quat = HangarState::euler_deg_to_quat(inst.local_rotation_deg);
         let world_rot = (extra_quat * part_quat).normalize();
         out.push((
-            inst.part_id.clone(),
+            crate::scene::part_meshes::scaled_part_mesh_key(
+                &inst.part_id,
+                inst.radius_scale as f32,
+                inst.height_scale as f32,
+            ),
             world_pos,
             world_rot,
             inst.symmetry_count.max(1),
@@ -188,7 +195,8 @@ impl HangarState {
                 } else {
                     base_pos
                 };
-                if let Some(t) = ray_intersect_part_shape(def, pos, angle, ray_origin, dir) {
+                let (o, d) = ray_in_unscaled_space(inst.scale_for(def), pos, ray_origin, dir);
+                if let Some(t) = ray_intersect_part_shape(def, pos, angle, o, d) {
                     if t >= 0.0 && best_hit.map_or(true, |(_, bt)| t < bt) {
                         best_hit = Some((inst.uid, t));
                     }
@@ -221,7 +229,7 @@ impl HangarState {
 
         for parked in &self.parked_subtrees {
             let poses = compute_subtree_part_poses(&parked.subtree, parked.world_pos);
-            for (part_id, world_pos, sym_u8) in poses {
+            for (inst, (part_id, world_pos, sym_u8)) in parked.subtree.parts.iter().zip(poses) {
                 let Some(def) = catalog.part(&part_id) else {
                     continue;
                 };
@@ -245,7 +253,8 @@ impl HangarState {
                     } else {
                         world_pos
                     };
-                    if let Some(t) = ray_intersect_part_shape(def, pos, angle, ray_origin, dir) {
+                    let (o, d) = ray_in_unscaled_space(inst.scale_for(def), pos, ray_origin, dir);
+                    if let Some(t) = ray_intersect_part_shape(def, pos, angle, o, d) {
                         if t >= 0.0 && best_hit.map_or(true, |(_, bt)| t < bt) {
                             best_hit = Some((parked.id, t));
                         }
@@ -296,6 +305,7 @@ impl HangarState {
                 .copied()
                 .unwrap_or_default()
                 .as_vec3();
+            let scale = inst.scale_for(def);
 
             for (node_kind, is_top, mode) in [
                 (AttachNodeKind::Top, true, AttachMode::Top),
@@ -307,9 +317,9 @@ impl HangarState {
                 if let Some(node) = def.node(node_kind) {
                     let node_world = base_pos
                         + Vec3::new(
-                            node.offset[0] as f32,
-                            node.offset[1] as f32,
-                            node.offset[2] as f32,
+                            (node.offset[0] * scale.radius) as f32,
+                            (node.offset[1] * scale.height) as f32,
+                            (node.offset[2] * scale.radius) as f32,
                         );
                     open.push((inst.uid, mode, node_world));
                 }
@@ -367,7 +377,13 @@ impl HangarState {
                     continue;
                 };
 
-                let offset = compute_snap_offset(parent_def, new_def, mode);
+                let offset = fit_offset_to_scale(
+                    compute_snap_offset(parent_def, new_def, mode),
+                    mode,
+                    parent_inst,
+                    (new_def, PartScale::UNIT),
+                    catalog,
+                );
                 let parent_world = local_positions
                     .get(&parent_uid)
                     .copied()
@@ -453,7 +469,8 @@ impl HangarState {
                 .copied()
                 .unwrap_or_default()
                 .as_vec3();
-            let half_h = (parent_def.dimensions.height as f32) * 0.5;
+            let dims = inst.scale_for(parent_def).apply(parent_def.dimensions);
+            let half_h = (dims.height as f32) * 0.5;
             let p_sym = inst.symmetry_count.max(1) as usize;
             let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
             let base_angle = base_pos.z.atan2(base_pos.x);
@@ -475,17 +492,17 @@ impl HangarState {
                 let local_o = inv_mat.transform_point3(ray_origin);
                 let local_d = inv_mat.transform_vector3(dir);
 
-                let hit_t = match parent_def.dimensions.kind {
+                let hit_t = match dims.kind {
                     ShapeKind::Cylinder => {
-                        let radius = (parent_def.dimensions.max_radius() as f32).max(0.12);
+                        let radius = (dims.max_radius() as f32).max(0.12);
                         ray_intersect_capped_cylinder(local_o, local_d, radius, half_h)
                     }
                     ShapeKind::Cone | ShapeKind::Frustum => {
-                        let r_bot = (parent_def.dimensions.radius_bottom as f32).max(0.02);
-                        let r_top = if parent_def.dimensions.kind == ShapeKind::Cone {
-                            (parent_def.dimensions.radius_top as f32).max(0.01)
+                        let r_bot = (dims.radius_bottom as f32).max(0.02);
+                        let r_top = if dims.kind == ShapeKind::Cone {
+                            (dims.radius_top as f32).max(0.01)
                         } else {
-                            (parent_def.dimensions.radius_top as f32).max(0.02)
+                            (dims.radius_top as f32).max(0.02)
                         };
                         ray_intersect_capped_frustum(local_o, local_d, r_bot, r_top, half_h)
                     }
@@ -506,17 +523,7 @@ impl HangarState {
                 }
 
                 // Exact surface radius of parent at height `y_off`
-                let parent_r = parent_radius_at_y(parent_def, y_off as f64);
-                let child_r = if new_def.dimensions.kind == ShapeKind::Fin {
-                    0.0
-                } else {
-                    new_def
-                        .node(AttachNodeKind::Radial)
-                        .map(|n| (n.offset[0] * n.offset[0] + n.offset[2] * n.offset[2]).sqrt())
-                        .filter(|&r| r > 1e-4)
-                        .unwrap_or_else(|| new_def.dimensions.max_radius())
-                };
-                let attach_r = parent_r + child_r;
+                let attach_r = dims.outer_radius_at(y_off as f64) + new_def.radial_mount_radius();
 
                 // Azimuth around the parent cylinder; angle_snap locks to 15-deg cardinal increments
                 let mut hit_azimuth = local_hit.z.atan2(local_hit.x);
@@ -627,6 +634,8 @@ impl HangarState {
             symmetry_count: sym,
             stage_index: if def.is_parachute() { 0 } else { 1 },
             fuel_fill_ratio: 1.0,
+            radius_scale: 1.0,
+            height_scale: 1.0,
         };
         let subtree = DetachedSubtree {
             root_uid,
@@ -735,20 +744,34 @@ fn part_allows_radial_attach(def: &PartDef) -> bool {
     def.is_engine() && def.dimensions.max_radius() <= 0.65
 }
 
-/// Evaluate the outer surface radius of a part at local height `y` in `[-h/2, +h/2]`.
-fn parent_radius_at_y(def: &PartDef, y: f64) -> f64 {
-    let h = def.dimensions.height.max(1e-4);
-    let t = ((y / h) + 0.5).clamp(0.0, 1.0);
-    match def.dimensions.kind {
-        ShapeKind::Cylinder => def.dimensions.max_radius(),
-        ShapeKind::Cone | ShapeKind::Frustum => {
-            def.dimensions.radius_bottom
-                + (def.dimensions.radius_top - def.dimensions.radius_bottom) * t
-        }
-        ShapeKind::Fin => def.dimensions.max_radius(),
-    }
+/// Map a world ray into the frame where a scaled tank at `pos` has its catalog dimensions, so the
+/// analytical shape tests apply unchanged. The hit distance `t` keeps its world-space meaning.
+fn ray_in_unscaled_space(scale: PartScale, pos: Vec3, origin: Vec3, dir: Vec3) -> (Vec3, Vec3) {
+    let s = Vec3::new(scale.radius as f32, scale.height as f32, scale.radius as f32);
+    (pos + (origin - pos) / s, dir / s)
 }
 
+/// Adapt a catalog-size offset from `compute_snap_offset` to the actual scales of both parts.
+pub(super) fn fit_offset_to_scale(
+    offset: [f64; 3],
+    mode: AttachMode,
+    parent: &PartInstance,
+    (child_def, child_scale): (&PartDef, PartScale),
+    catalog: &GameCatalog,
+) -> [f64; 3] {
+    let Some(parent_def) = catalog.part(&parent.part_id) else {
+        return offset;
+    };
+    rescale_attach_offset(
+        offset,
+        mode,
+        [0.0; 3],
+        (parent_def, PartScale::UNIT, parent.scale_for(parent_def)),
+        (child_def, PartScale::UNIT, child_scale),
+    )
+}
+
+/// Canonical attach offset between two parts at catalog (1:1) size.
 pub(super) fn compute_snap_offset(
     parent_def: &PartDef,
     new_def: &PartDef,
@@ -756,26 +779,12 @@ pub(super) fn compute_snap_offset(
 ) -> [f64; 3] {
     match mode {
         AttachMode::Top => {
-            let py = parent_def
-                .node(AttachNodeKind::Top)
-                .map(|n| n.offset[1])
-                .unwrap_or(0.5 * parent_def.dimensions.height);
-            let ny = new_def
-                .node(AttachNodeKind::Bottom)
-                .map(|n| -n.offset[1])
-                .unwrap_or(0.5 * new_def.dimensions.height);
-            [0.0, py + ny, 0.0]
+            let py = parent_def.stack_node_y(AttachNodeKind::Top);
+            [0.0, py - new_def.stack_node_y(AttachNodeKind::Bottom), 0.0]
         }
         AttachMode::Bottom | AttachMode::Root => {
-            let py = parent_def
-                .node(AttachNodeKind::Bottom)
-                .map(|n| n.offset[1])
-                .unwrap_or(-0.5 * parent_def.dimensions.height);
-            let ny = new_def
-                .node(AttachNodeKind::Top)
-                .map(|n| -n.offset[1])
-                .unwrap_or(-0.5 * new_def.dimensions.height);
-            [0.0, py + ny, 0.0]
+            let py = parent_def.stack_node_y(AttachNodeKind::Bottom);
+            [0.0, py - new_def.stack_node_y(AttachNodeKind::Top), 0.0]
         }
         AttachMode::Radial => {
             let pr = parent_def.dimensions.max_radius();

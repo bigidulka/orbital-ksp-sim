@@ -53,6 +53,42 @@ float fbm3(vec3 p) {
     return v;
 }
 
+// Exact integer cell hash -> 3 x 10-bit values in [0, 1) (stable at any star-lattice frequency)
+vec3 star_hash(ivec3 c, uint salt) {
+    uint n = (uint(c.x) * 1597334673u) ^ (uint(c.y) * 3812015801u) ^ (uint(c.z) * 2798796415u) ^ salt;
+    n = (n ^ (n >> 15u)) * 2246822519u;
+    n ^= n >> 13u;
+    return vec3(n & 1023u, (n >> 10u) & 1023u, (n >> 20u) & 1023u) * (1.0 / 1024.0);
+}
+
+// One magnitude class of resolved point stars: a jittered 3D lattice sliced by the view sphere.
+// `px` = angular pixel size (rad). Stars are ~1.6 px Gaussians, so they never shimmer or crawl; a
+// layer fades out analytically once its cells get too small for the current resolution.
+vec3 star_layer(vec3 dir, float freq, float px, float density, float gain, uint salt) {
+    float sigma = max(px * 0.80, 2.5e-4) * freq;
+    float fade = 1.0 - smoothstep(0.17, 0.30, sigma);
+    if (fade <= 0.0) {
+        return vec3(0.0);
+    }
+    vec3 p = dir * freq;
+    vec3 ip = floor(p);
+    vec3 rnd = star_hash(ivec3(ip), salt);
+    float pick = fract(rnd.x * 53.3 + rnd.y * 27.1 + rnd.z * 9.7);
+    if (pick > density) {
+        return vec3(0.0);
+    }
+    vec3 v = p - (ip + 0.25 + 0.5 * rnd);
+    v -= dir * dot(v, dir);
+    float core = exp(-dot(v, v) / (sigma * sigma));
+    // Power-law magnitudes (few bright, many faint) + blackbody tint from blue-white to warm K giants
+    float mag = pick / max(density, 1e-3);
+    float lum = gain * (0.10 + 0.90 * mag * mag * mag * mag);
+    float temp = fract(rnd.z * 31.7 + rnd.x * 5.3);
+    vec3 tint = mix(vec3(0.70, 0.82, 1.00), vec3(1.00, 0.84, 0.66), smoothstep(0.25, 0.95, temp));
+    tint = mix(tint, vec3(1.0), 0.45);
+    return tint * (lum * core * fade);
+}
+
 float hash21(vec2 p) {
     p = fract(p * vec2(127.1, 311.7));
     p += dot(p, p + 34.5);
@@ -91,23 +127,45 @@ void main() {
     float sun_elev = dot(up_d, sun_d);
     float day_sky = smoothstep(-0.14, 0.20, sun_elev);
 
-    // Deep space background with subtle Milky Way galactic band (visible in space AND on night Pad 39A!)
-    vec3 space_col = vec3(0.004, 0.006, 0.014);
+    // Deep space: neutral black + crisp dusty Milky Way band with dark dust lanes + resolved
+    // multi-magnitude star grain (visible in space AND from the night launchpad).
+    vec3 space_col = vec3(0.0030, 0.0034, 0.0046);
     float night_vis = 1.0 - smoothstep(-0.08, 0.06, sun_elev);
     if (atmo_weight < 0.92 || day_sky < 0.45) {
-        vec3 gal_n = normalize(vec3(0.42, 0.78, -0.46));
-        float gal_lat = abs(dot(dir, gal_n));
-        float gal_band = exp(-gal_lat * gal_lat * 19.0);
-        if (gal_band > 0.015) {
-            float mw_cloud = fbm3(dir * 5.2 + vec3(1.3, 2.7, -0.9));
-            float mw_dust = smoothstep(0.36, 0.72, fbm3(dir * 11.5 - vec3(2.4, 0.8, 3.1)));
-            float core_d = max(dot(dir, normalize(vec3(-0.75, 0.14, -0.64))), 0.0);
-            float core_d2 = core_d * core_d;
-            float mw_core = core_d2 * core_d2;
-            vec3 mw_tint = mix(vec3(0.052, 0.070, 0.118), vec3(0.115, 0.095, 0.082), mw_core);
-            float mw_boost = mix(0.78, 1.05, night_vis * (1.0 - alt));
-            space_col += mw_tint * gal_band * smoothstep(0.24, 0.85, mw_cloud) * (1.0 - 0.62 * mw_dust) * mw_boost;
+        const vec3 GAL_N = vec3(0.420758, 0.781408, -0.460830);
+        const vec3 GAL_CORE = vec3(-0.793794, 0.071221, -0.604003);
+        const vec3 GAL_E = vec3(-0.439152, 0.619943, 0.650243);
+        float gal_lat = dot(dir, GAL_N);
+        float gal_x = dot(dir, GAL_CORE);
+        float bulge = smoothstep(0.30, 1.0, gal_x);
+        bulge *= bulge;
+        float width = mix(0.105, 0.215, bulge);
+        float gal_band = exp(-(gal_lat * gal_lat) / (width * width));
+        float mw_boost = mix(0.80, 1.08, night_vis * (1.0 - alt));
+        if (gal_band > 0.012) {
+            // Galactic coordinates stretched along the plane: star clouds and dust filaments run with it
+            vec3 q = vec3(gal_x, dot(dir, GAL_E), gal_lat * 2.4);
+            float clouds = fbm3(q * 5.6 + vec3(1.3, 2.7, -0.9));
+            float lanes = fbm3(q * vec3(10.5, 10.5, 15.0) - vec3(2.4, 0.8, 3.1));
+            // The Great Rift: a meandering dark lane hugging the mid-plane + branching side filaments
+            float rift_mid = (clouds - 0.48) * 0.16;
+            float rift = exp(-pow((gal_lat - rift_mid) / (0.030 + 0.045 * bulge), 2.0));
+            float filaments = 1.0 - abs(lanes * 2.0 - 1.0);
+            float dust = rift * smoothstep(0.26, 0.74, lanes + 0.20 * bulge)
+                       + smoothstep(0.50, 0.96, filaments) * gal_band * 0.34;
+            float glow = gal_band * (0.30 + 0.95 * smoothstep(0.26, 0.78, clouds)) * (1.0 + 1.9 * bulge);
+            glow *= 1.0 - 0.84 * clamp(dust, 0.0, 1.0);
+            // Neutral palette: cool-white spiral arms warming to cream only inside the bulge
+            vec3 mw_tint = mix(vec3(0.84, 0.90, 1.00), vec3(1.00, 0.94, 0.84), bulge);
+            space_col += mw_tint * (glow * 0.036 * mw_boost);
         }
+        // Resolved star grain: three magnitude classes, the faintest thickening inside the band
+        float px = max(length(fwidth(dir)) * 0.7071, 1e-5);
+        float in_band = 0.30 + 0.70 * gal_band;
+        vec3 stars = star_layer(dir, 64.0, px, 0.22, 1.10, 17u)
+                   + star_layer(dir, 150.0, px, 0.34, 0.42, 59u)
+                   + star_layer(dir, 310.0, px, 0.55 * in_band, 0.17, 113u);
+        space_col += stars * mw_boost;
     }
 
     float twilight_sky = exp(-pow((sun_elev + 0.01) / 0.14, 2.0));

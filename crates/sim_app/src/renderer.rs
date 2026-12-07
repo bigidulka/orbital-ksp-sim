@@ -6,10 +6,12 @@ mod post_fx;
 pub use crate::instanced_gfx::PlasmaRenderParams;
 pub use planet_gfx::{PlanetGfx, PlanetRenderParams};
 
-use crate::instanced_gfx::{InstancedLightEnv, InstancedPartGfx};
+use crate::instanced_gfx::{build_reserved_mesh, InstancedLightEnv, InstancedPartGfx};
 use crate::particles_gfx::{ParticleGfx, ParticleRenderEnv};
-use crate::scene::part_meshes::get_or_build_part_mesh;
-use crate::scene::{LineVertex, MeshVertex, SceneGeometry};
+use crate::scene::part_meshes::get_or_build_scaled_part_mesh;
+use crate::scene::{
+    parse_scaled_part_mesh_key, resolve_part_mesh_key, LineVertex, MeshVertex, SceneGeometry,
+};
 use sim_data::GameCatalog;
 use glam::{Mat4, Vec3};
 use glow::HasContext;
@@ -18,6 +20,8 @@ use std::cell::Cell;
 use std::mem::size_of;
 
 const SHADOW_MAP_SIZE: i32 = 2048;
+/// Abandoned resized-tank meshes tolerated on the GPU (~0.3 MB each) before they are evicted.
+const MAX_STALE_SCALED_MESHES: usize = 64;
 
 const SHADOW_VERT_SRC: &str = r#"#version 330 core
 layout (location = 0) in vec3 a_pos;
@@ -719,6 +723,8 @@ impl Default for GraphicsSettings {
 pub struct GlSceneRenderer {
     planet_gfx: PlanetGfx,
     instanced_gfx: InstancedPartGfx,
+    /// Resized-tank meshes uploaded since the last eviction.
+    scaled_mesh_uploads: Cell<usize>,
     particles_gfx: ParticleGfx,
     post_fx: PostFxPipeline,
     shadow_map: Option<ShadowMap>,
@@ -819,6 +825,7 @@ impl GlSceneRenderer {
             Ok(Self {
                 planet_gfx,
                 instanced_gfx,
+                scaled_mesh_uploads: Cell::new(0),
                 particles_gfx,
                 post_fx,
                 shadow_map,
@@ -911,25 +918,40 @@ impl GlSceneRenderer {
             return;
         }
         self.instanced_gfx.purge_stale_revisions(gl, catalog.revision);
+        self.evict_stale_scaled_meshes(gl, scene);
         for batch in &scene.instanced_batches {
-            if !self.instanced_gfx.has_mesh(&batch.part_id, batch.catalog_rev) {
-                if batch.part_id == crate::instanced_gfx::SCATTER_MESH_ROCK_ID
-                    || batch.part_id == crate::instanced_gfx::SCATTER_MESH_ICE_ID
-                {
-                    let is_ice = batch.part_id == crate::instanced_gfx::SCATTER_MESH_ICE_ID;
-                    let verts = build_scatter_boulder_vertices(is_ice);
-                    self.instanced_gfx
-                        .ensure_mesh(gl, &batch.part_id, batch.catalog_rev, &verts);
-                } else if let Some(def) = catalog.part(&batch.part_id) {
-                    let cached = get_or_build_part_mesh(def, batch.catalog_rev);
-                    self.instanced_gfx.ensure_mesh(
-                        gl,
-                        &batch.part_id,
-                        batch.catalog_rev,
-                        &cached.vertices,
-                    );
+            let (key, rev) = (batch.part_id.as_str(), batch.catalog_rev);
+            if batch.instances.is_empty() || self.instanced_gfx.has_mesh(key, rev) {
+                continue;
+            }
+            if let Some(verts) = build_reserved_mesh(key) {
+                self.instanced_gfx.ensure_mesh(gl, key, rev, &verts);
+            } else if let Some((def, r_scale, h_scale)) = resolve_part_mesh_key(catalog, key) {
+                let mesh = get_or_build_scaled_part_mesh(def, rev, r_scale, h_scale);
+                self.instanced_gfx.ensure_mesh(gl, key, rev, &mesh.vertices);
+                if parse_scaled_part_mesh_key(key).is_some() {
+                    self.scaled_mesh_uploads.set(self.scaled_mesh_uploads.get() + 1);
                 }
             }
+        }
+    }
+
+    /// Dragging a tank resize slider uploads a new mesh per 1 % step. Once enough of them pile up,
+    /// drop every catalog mesh; the caller re-uploads the few still on screen from the CPU cache.
+    fn evict_stale_scaled_meshes(&self, gl: &glow::Context, scene: &SceneGeometry) {
+        let uploads = self.scaled_mesh_uploads.get();
+        if uploads <= MAX_STALE_SCALED_MESHES {
+            return;
+        }
+        let in_use = scene
+            .instanced_batches
+            .iter()
+            .filter(|b| !b.instances.is_empty() && parse_scaled_part_mesh_key(&b.part_id).is_some())
+            .count();
+        if uploads > in_use + MAX_STALE_SCALED_MESHES {
+            // No catalog carries this revision, so only the reserved procedural meshes survive
+            self.instanced_gfx.purge_stale_revisions(gl, u64::MAX);
+            self.scaled_mesh_uploads.set(0);
         }
     }
 
@@ -967,9 +989,9 @@ impl GlSceneRenderer {
     ) {
         unsafe {
             let vp = scene.view_proj.to_cols_array();
-            // Backwards-compatible map detection covering ALL 11 solar system bodies even when `planet.enabled == false`!
-            let is_map_mode =
-                planet.is_map_mode || (planet.enabled && planet.radius <= 50_000.0);
+            // Set explicitly by the map params builders. Never infer it from `planet.radius`: the flight
+            // view shrinks far planets (Terran beyond ~10,000 km drops below 50 km).
+            let is_map_mode = planet.is_map_mode;
             let is_hangar = !planet.enabled && !planet.draw_stars && !is_map_mode;
 
             let sun_dir = if planet.enabled || is_map_mode {
@@ -1370,6 +1392,19 @@ impl GlSceneRenderer {
                 .draw_background(gl, scene.view_proj, scene.camera_pos, planet);
         }
 
+        // 3b. Neighbouring planets & moons in the flight sky (behind everything opaque, below the
+        //     focused planet's atmosphere & rings)
+        if !is_map_mode && !is_hangar && !scene.neighbor_bodies.is_empty() {
+            self.planet_gfx.draw_neighbor_bodies(
+                gl,
+                scene.view_proj,
+                scene.camera_pos,
+                sun_dir,
+                planet.time_s,
+                &scene.neighbor_bodies,
+            );
+        }
+
         // 4. Outer Rayleigh/Mie atmospheric limb halo shell (additive, depth-tested against Earth & rocket)
         if planet.enabled {
             self.planet_gfx
@@ -1555,58 +1590,6 @@ impl GlSceneRenderer {
             gl.delete_buffer(self.line_vbo);
         }
     }
-}
-
-/// Procedural organic faceted 3D boulder / ice crystal mesh for close-range planetary scatter.
-fn build_scatter_boulder_vertices(is_ice: bool) -> Vec<MeshVertex> {
-    let phi = (1.0_f32 + 5.0_f32.sqrt()) * 0.5;
-    let raw_verts: [Vec3; 12] = [
-        Vec3::new(-1.0, phi, 0.0),
-        Vec3::new(1.0, phi, 0.0),
-        Vec3::new(-1.0, -phi, 0.0),
-        Vec3::new(1.0, -phi, 0.0),
-        Vec3::new(0.0, -1.0, phi),
-        Vec3::new(0.0, 1.0, phi),
-        Vec3::new(0.0, -1.0, -phi),
-        Vec3::new(0.0, 1.0, -phi),
-        Vec3::new(phi, 0.0, -1.0),
-        Vec3::new(phi, 0.0, 1.0),
-        Vec3::new(-phi, 0.0, -1.0),
-        Vec3::new(-phi, 0.0, 1.0),
-    ];
-    let mut pts = [Vec3::ZERO; 12];
-    for (i, &v) in raw_verts.iter().enumerate() {
-        let dir = v.normalize();
-        let h = ((dir.x * 12.7 + dir.y * 7.3 + dir.z * 19.1).sin() * 0.5 + 0.5) * 0.28 + 0.78;
-        let y_scale = if is_ice { 1.45 } else { 0.74 };
-        pts[i] = Vec3::new(dir.x * h, dir.y * h * y_scale, dir.z * h);
-    }
-    let faces: [[usize; 3]; 20] = [
-        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
-    ];
-    let mat = if is_ice {
-        crate::scene::part_meshes::MAT_SOLAR_GLASS
-    } else {
-        crate::scene::part_meshes::MAT_REGOLITH
-    };
-    let base_col = if is_ice { [0.76, 0.88, 0.96] } else { [0.52, 0.50, 0.48] };
-    let a = crate::scene::part_meshes::pack_mat_alpha(mat, 0.0);
-    let mut out = Vec::with_capacity(faces.len() * 3);
-    for [i0, i1, i2] in faces {
-        let p0 = pts[i0];
-        let p1 = pts[i1];
-        let p2 = pts[i2];
-        let n = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Y).to_array();
-        let shade = 0.88 + 0.12 * n[1].clamp(-1.0, 1.0);
-        let col = [base_col[0] * shade, base_col[1] * shade, base_col[2] * shade, a];
-        out.push(MeshVertex { pos: p0.to_array(), normal: n, color: col });
-        out.push(MeshVertex { pos: p1.to_array(), normal: n, color: col });
-        out.push(MeshVertex { pos: p2.to_array(), normal: n, color: col });
-    }
-    out
 }
 
 /// Build a tight, texel-snapped orthographic light-space view-projection matrix aligned along `sun_dir`.

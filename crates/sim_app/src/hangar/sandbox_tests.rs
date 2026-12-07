@@ -469,3 +469,18 @@ fn subassembly_save_load_roundtrip() {
     // Clean up temporary directory
     std::fs::remove_dir_all(&temp_dir).expect("clean up temp subassembly test dir");
 }
+
+#[test]
+fn held_and_parked_resized_tank_ghost_keeps_its_true_size() {
+    let catalog = test_catalog();
+    let mut hangar = HangarState::new(&catalog);
+    hangar.load_preset("orbital_starter", &catalog);
+    assert!(hangar.set_part_tank_scale(7, 1.5, 2.0, &catalog));
+    let h = catalog.part(&hangar.blueprint.parts.iter().find(|p| p.uid == 7).unwrap().part_id).unwrap().dimensions.height as f32;
+    let subtree = hangar.grab_subtree(7, &catalog).expect("grab");
+    let xf = compute_subtree_part_transforms(&subtree, Vec3::ZERO, [0.0; 3]);
+    let mut geo = crate::scene::SceneGeometry::default();
+    crate::scene::append_vab_floating_ghost_transforms(&mut geo, &catalog, &xf[..1], false, false);
+    let top = geo.additive_vertices.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+    assert!((top - h).abs() < 5e-3, "ghost half-height {top} instead of {h}");
+}

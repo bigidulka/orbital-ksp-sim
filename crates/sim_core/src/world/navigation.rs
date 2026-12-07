@@ -575,6 +575,8 @@ impl SimWorld {
                 symmetry_count: 1,
                 stage_index: 0,
                 fuel_fill_ratio: 1.0,
+                radius_scale: 1.0,
+                height_scale: 1.0,
             }],
         };
         let mut eva = crate::craft::Vessel::from_blueprint(&bp, &self.catalog)?;

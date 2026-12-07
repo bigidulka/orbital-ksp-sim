@@ -195,6 +195,8 @@ impl HangarState {
             p.symmetry_count.hash(&mut h);
             p.stage_index.hash(&mut h);
             p.fuel_fill_ratio.to_bits().hash(&mut h);
+            p.radius_scale.to_bits().hash(&mut h);
+            p.height_scale.to_bits().hash(&mut h);
             p.local_offset[0].to_bits().hash(&mut h);
             p.local_offset[1].to_bits().hash(&mut h);
             p.local_offset[2].to_bits().hash(&mut h);
@@ -684,6 +686,8 @@ pub(super) fn blank_blueprint_for_pod(pod_id: &str, catalog: &GameCatalog) -> Ve
             symmetry_count: 1,
             stage_index: 0,
             fuel_fill_ratio: 1.0,
+            radius_scale: 1.0,
+            height_scale: 1.0,
         }],
     }
 }

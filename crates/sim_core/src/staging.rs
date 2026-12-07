@@ -62,8 +62,10 @@ pub fn analyze_staging(
     for p in &blueprint.parts {
         if let Some(def) = catalog.part(&p.part_id) {
             let sym = p.symmetry_count.max(1) as f64;
-            let dry = def.dry_mass_kg * sym;
-            let prop = catalog.part_propellant_mass_kg(def, p.fuel_fill_ratio) * sym;
+            let scale = p.scale_for(def);
+            let dry = def.dry_mass_kg * scale.dry_mass() * sym;
+            let prop =
+                catalog.part_propellant_mass_kg(def, p.fuel_fill_ratio) * scale.volume() * sym;
             part_dry.insert(p.uid, dry);
             part_prop.insert(p.uid, prop);
             total_wet += dry + prop;
@@ -135,7 +137,7 @@ pub fn analyze_staging(
                 }
                 if let Some(def) = catalog.part(&p.part_id) {
                     let sym = p.symmetry_count.max(1) as f64;
-                    let fill = p.fuel_fill_ratio.clamp(0.0, 1.0);
+                    let fill = p.fuel_fill_ratio.clamp(0.0, 1.0) * p.scale_for(def).volume();
                     for m in &def.modules {
                         if let PartModule::Tank { capacities } = m {
                             for (res_id, &vol) in capacities {
@@ -206,5 +208,38 @@ pub fn analyze_staging(
         total_wet_mass_kg: total_wet,
         total_dry_mass_kg: total_dry,
         total_propellant_kg: total_prop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::craft::set_tank_scale;
+    use crate::SimWorld;
+    use std::path::PathBuf;
+
+    #[test]
+    fn scaled_tank_staging_matches_runtime_vessel_mass_and_flight_dv() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let catalog = GameCatalog::load_from_dir(data_dir).expect("load catalog");
+        let mut bp = catalog.vessels.get("orbital_starter").expect("starter").clone();
+        let base = analyze_staging(&bp, &catalog, 9.81);
+        for (uid, r, h) in [(7, 1.5, 2.0), (4, 0.8, 1.4)] {
+            assert!(set_tank_scale(&mut bp, uid, r, h, &catalog));
+        }
+        let scaled = analyze_staging(&bp, &catalog, 9.81);
+        assert!(scaled.stages[0].propellant_kg > 4.4 * base.stages[0].propellant_kg);
+        assert!(scaled.total_dv_vac_m_s > base.total_dv_vac_m_s * 1.15);
+
+        let world = SimWorld::new_on_launchpad(catalog.clone(), &bp).expect("launch");
+        let mp = world.vessel.mass_props;
+        assert!((scaled.total_wet_mass_kg - mp.total_mass_kg).abs() < 1e-6);
+        assert!((scaled.total_dry_mass_kg - mp.dry_mass_kg).abs() < 1e-6);
+        let flight_dv = world.remaining_vessel_dv_vac();
+        assert!(
+            (flight_dv - scaled.total_dv_vac_m_s).abs() < 1.0,
+            "flight {flight_dv:.1} vs VAB {:.1} m/s",
+            scaled.total_dv_vac_m_s
+        );
     }
 }

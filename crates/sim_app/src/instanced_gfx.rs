@@ -11,7 +11,10 @@
 //!   `glDrawArraysInstanced` — rendering a 500-part rocket in ~10–30 draw calls at 100+ FPS.
 //! - Stale `catalog_rev` GPU buffers/VAOs are purged automatically on TOML hot-reload (`R`).
 
-use crate::scene::part_meshes::{pack_mat_alpha, MAT_REGOLITH, MAT_SOLAR_GLASS};
+use crate::scene::part_meshes::{
+    bake_mesh_cavity_ao, build_eva_astronaut_mesh, pack_mat_alpha, EVA_ASTRONAUT_MESH_ID,
+    MAT_REGOLITH, MAT_SOLAR_GLASS,
+};
 use crate::scene::MeshVertex;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -45,6 +48,27 @@ pub const SCATTER_MESH_ROCK_ID: &str = "__scatter_boulder_rock";
 pub const SCATTER_MESH_ICE_ID: &str = "__scatter_boulder_ice";
 #[allow(dead_code)]
 pub const SCATTER_MESH_REV: u64 = 0x5CA7_7E20;
+/// Mesh revisions at or above this base are reserved for built-in procedural meshes (scatter boulders,
+/// ice crystals, EVA astronaut). They are independent of the TOML catalog, so they are never purged on
+/// hot-reload and never advance the tracked catalog revision.
+pub const RESERVED_MESH_REV_BASE: u64 = 0x5CA7_0000;
+
+/// Is `rev` a built-in procedural mesh revision rather than a TOML catalog revision?
+#[inline]
+pub fn is_reserved_mesh_rev(rev: u64) -> bool {
+    rev >= RESERVED_MESH_REV_BASE
+}
+
+/// Build the geometry behind a reserved procedural mesh key, or `None` for ordinary catalog parts.
+#[allow(dead_code)]
+pub fn build_reserved_mesh(part_id: &str) -> Option<Vec<MeshVertex>> {
+    match part_id {
+        SCATTER_MESH_ROCK_ID => Some(build_scatter_boulder_mesh(false)),
+        SCATTER_MESH_ICE_ID => Some(build_scatter_boulder_mesh(true)),
+        EVA_ASTRONAUT_MESH_ID => Some(build_eva_astronaut_mesh()),
+        _ => None,
+    }
+}
 
 /// Per-frame shared lighting environment passed into [`InstancedPartGfx::draw_solid_pass`].
 #[derive(Debug, Clone, Copy)]
@@ -334,6 +358,10 @@ out vec3 v_view_dir;
 out vec4 v_light_space_pos;
 flat out int v_mat_id;
 out float v_emissive;
+out vec3 v_local_n;
+flat out vec3 v_axis_x;   // world direction of part-local +X
+flat out vec3 v_axis_y;   // world direction of part-local +Y (lathe axis)
+flat out float v_lathe_r; // exact skin radius at the provoking vertex (constant over a hull band)
 
 void main() {
     vec4 world_pos4 = a_model * vec4(a_pos, 1.0);
@@ -353,6 +381,10 @@ void main() {
 
     v_world_pos = world_pos;
     v_local_pos = a_pos;
+    v_local_n = a_normal;
+    v_axis_x = normalize(m[0]);
+    v_axis_y = normalize(m[1]);
+    v_lathe_r = length(a_pos.xz);
     v_normal = world_n;
     v_color = a_color;
     v_tint = a_tint;
@@ -376,6 +408,10 @@ in vec3 v_view_dir;
 in vec4 v_light_space_pos;
 flat in int v_mat_id;
 in float v_emissive;
+in vec3 v_local_n;
+flat in vec3 v_axis_x;
+flat in vec3 v_axis_y;
+flat in float v_lathe_r;
 
 uniform vec3 u_sun_dir;
 uniform vec3 u_earth_up;
@@ -559,6 +595,101 @@ vec4 panel_detail_2d(vec2 uv, float metallic) {
     return vec4(seam, rivets, grain, bevel);
 }
 
+// Machined triangular isogrid: exact interior mapping of bevelled pockets between 0/60/120-degree ribs.
+// `uv` = (pockets around the axis, metres up the hull); `vt` / `lt` = view & sun directions in the
+// (azimuth, up, outward) hull frame. Yields the relief normal `tn` in that frame, cavity occlusion and
+// the pocket's own sun visibility (rib walls cast real shadows onto the pocket floor).
+void isogrid_relief(vec2 uv, float pitch, float px, vec3 vt, vec3 lt, out vec3 tn, out float ao, out float lit) {
+    float row = pitch * 0.8660254;
+    float rib = clamp(pitch * 0.066, 0.005, 0.018); // half rib width
+    float depth = pitch * 0.15;
+
+    // Trilinear lattice coordinates; every unit step crosses one rib family
+    float cy = uv.y / row;
+    float cx = uv.x - 0.5 * cy;
+    vec3 f = fract(vec3(cx, cy, cx + cy));
+    bool upright = f.x + f.y < 1.0;
+    vec3 wall = (upright ? vec3(f.x, f.y, 1.0 - f.z) : vec3(1.0 - f.x, 1.0 - f.y, f.z)) * row - rib;
+    float s = upright ? 1.0 : -1.0;
+    vec2 g0 = s * vec2(0.8660254, -0.5);
+    vec2 g1 = s * vec2(0.0, 1.0);
+    vec2 g2 = s * vec2(-0.8660254, -0.5);
+
+    float edge = min(wall.x, min(wall.y, wall.z)); // > 0 inside the pocket mouth
+    vec2 g_edge = edge == wall.x ? g0 : (edge == wall.y ? g1 : g2);
+    float mouth = smoothstep(-px * 0.6, px * 0.6, edge);
+
+    // Follow the view ray down the pocket to its floor or first rib wall
+    vec2 slide = -vt.xy / max(vt.z, 0.14);
+    vec3 rate = vec3(dot(g0, slide), dot(g1, slide), dot(g2, slide));
+    vec3 hit = max(wall, vec3(0.0)) / max(-rate, vec3(1e-4));
+    float first = min(hit.x, min(hit.y, hit.z));
+    float z = min(first, depth);
+    vec2 g_hit = first == hit.x ? g0 : (first == hit.y ? g1 : g2);
+    vec3 gap = max(wall, vec3(0.0)) + rate * z; // distance left to each wall at the hit point
+    float near_wall = max(min(gap.x, min(gap.y, gap.z)), 0.0);
+    float on_wall = 1.0 - smoothstep(depth * 0.90, depth * 1.02, first);
+
+    // Walk back up towards the sun: shadowed if the ray meets a rib before leaving the mouth
+    vec2 climb = lt.xy / max(lt.z, 0.06) * z;
+    vec3 exit_gap = gap + vec3(dot(g0, climb), dot(g1, climb), dot(g2, climb));
+    float sun = smoothstep(-0.10, 0.10, min(exit_gap.x, min(exit_gap.y, exit_gap.z)) / depth);
+
+    vec2 fillet = g_edge * (1.0 - smoothstep(0.0, depth * 0.45, near_wall)) * 0.55;
+    vec3 pocket_n = normalize(mix(vec3(fillet, 1.0), vec3(g_hit * 1.6, 0.45), on_wall));
+    float chamfer = smoothstep(-rib * 0.62, -rib * 0.12, edge);
+    vec3 rib_n = normalize(vec3(g_edge * chamfer * 0.75, 1.0));
+
+    tn = normalize(mix(rib_n, pocket_n, mouth));
+    float cavity = mix(0.50, 0.92, smoothstep(0.0, depth * 1.5, near_wall)) * mix(1.0, 0.82, z / depth);
+    ao = mix(1.0, cavity, mouth);
+    lit = mix(1.0, sun, mouth);
+}
+
+// 3D value noise (cheaper than triplanar, and free of stretching on oblique facets)
+float rock_noise(vec3 p) {
+    float k = floor(p.z);
+    float f = fract(p.z);
+    vec2 slice = vec2(37.0, 17.0);
+    return mix(vnoise2(p.xy + k * slice), vnoise2(p.xy + (k + 1.0) * slice), f * f * (3.0 - 2.0 * f));
+}
+
+// Fractured rock height field: four octaves in two rigidly rotated frames that hide the noise lattice
+float rock_height(vec3 p) {
+    const mat3 R = mat3(0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64);
+    vec3 q = R * p;
+    vec3 r = R * q;
+    return rock_noise(q * 3.4) * 0.44 + abs(rock_noise(r * 6.1 + 3.7) - 0.5) * 0.40
+        + rock_noise(q * 14.3 + 8.1) * 0.16 + rock_noise(r * 31.0) * 0.075;
+}
+
+// Crumpled polyimide film: pillowed facet tilt (xy) that snaps at each crease + crease distance (z)
+vec3 foil_facet(vec2 p) {
+    vec2 ip = floor(p);
+    vec2 fp = p - ip;
+    float d1 = 8.0;
+    float d2 = 8.0;
+    vec2 id = ip;
+    vec2 to_core = vec2(0.0);
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            vec2 g = vec2(float(i), float(j));
+            vec2 r = g + vec2(hash21(ip + g), hash21(ip + g + 17.31)) - fp;
+            float d = dot(r, r);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+                to_core = r;
+                id = ip + g;
+            } else {
+                d2 = min(d2, d);
+            }
+        }
+    }
+    vec2 tilt = vec2(hash21(id + 3.17), hash21(id + 8.71)) * 2.0 - 1.0;
+    return vec3(tilt * 0.75 - to_core * 1.15, sqrt(d2) - sqrt(d1));
+}
+
 // 9-tap rotated Vogel-disk PCF shadow sampling with tight normal/slope bias & soft frustum border fade
 float sample_shadow_pcf(vec4 light_space_pos, vec3 n, vec3 l) {
     if (u_shadow_enabled < 0.5) {
@@ -657,7 +788,9 @@ void apply_instance_tint(
 
     if (abs(mode - 5.0) < 0.25) {
         // TINT_MODE_SCATTER_TINT: biome RGB albedo override for 3D boulders / ice crystals
-        albedo = tint.rgb;
+        // modulated by the baked cavity AO / strata luminance carried in the vertex colour
+        float baked = dot(albedo, vec3(0.30, 0.59, 0.11)) / (mat_id == 9 ? 0.86 : 0.50);
+        albedo = tint.rgb * clamp(baked, 0.35, 1.20);
         if (mat_id != 9) {
             mat_id = 12; // MAT_REGOLITH
         }
@@ -742,6 +875,22 @@ void main() {
     float emissive = clamp(v_emissive, 0.0, 1.0);
     int mat_id = v_mat_id;
 
+    // Structural materials never glow: their emissive slot carries the azimuthal detail cell count.
+    // Glass uses it to tell clean window panes (0.20) from photovoltaic wafers (0.08) and ice (0.0).
+    float cells = 0.0;
+    float is_pane = 0.0;
+    float is_pv = 0.0;
+    if (mat_id >= 2 && mat_id <= 8) {
+        cells = floor(emissive * 500.0 + 0.5);
+        emissive = 0.0;
+    } else if (mat_id == 9) {
+        is_pane = step(0.14, emissive);
+        is_pv = step(0.03, emissive) * (1.0 - is_pane);
+        emissive = 0.0;
+    }
+    vec3 ln = normalize(v_local_n);
+    float px = max(length(fwidth(v_local_pos)) * 0.7, 1e-5); // pixel footprint on the part in metres
+
     vec3 tint_glow;
     bool is_ghost;
     apply_instance_tint(
@@ -761,6 +910,8 @@ void main() {
     float metallic = 0.08;
     float roughness = 0.50;
     float micro_ao = 1.0;
+    float micro_sun = 1.0;
+    float foil_scatter = 0.0;
     vec3 shaded_n = n;
     vec3 mat_emissive_hdr = vec3(0.0);
     float solar_fresnel_boost = 0.0;
@@ -804,22 +955,24 @@ void main() {
     }
 
     if (detail_lod > 0.01) {
-        vec3 bw = abs(n);
+        // Triplanar weights & tangent frame follow the part, so relief stays glued to a tumbling craft
+        vec3 bw = abs(mat_id == 10 ? n : ln);
         vec3 bw2 = bw * bw;
         bw = bw2 * bw2;
         bw /= max(bw.x + bw.y + bw.z, 1e-5);
 
-        vec3 up_ref = abs(n.y) < 0.94 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        vec3 t_u = normalize(cross(up_ref, n));
+        vec3 t_u = normalize(cross(abs(ln.y) < 0.94 ? v_axis_y : v_axis_x, n));
         vec3 t_v = cross(n, t_u);
         float bump_u = 0.0;
         float bump_v = 0.0;
+        float az = atan(v_local_pos.z, v_local_pos.x);
+        vec2 face_uv = bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy);
 
         if (mat_id == 1) {
             // MAT_WHITE_PAINT: subtle orange-peel grain + rare horizontal tank weld seam (NO brick grid!)
             float peel = (tri_noise(v_local_pos * 18.0, bw) - 0.5) * detail_lod;
             float ring = 1.0 - smoothstep(0.005, 0.016, abs(fract(v_local_pos.y * 0.28 + 0.5) - 0.5));
-            float weld = ring * (1.0 - smoothstep(0.65, 0.92, abs(n.y))) * detail_lod;
+            float weld = ring * (1.0 - smoothstep(0.65, 0.92, abs(ln.y))) * detail_lod;
             albedo *= 1.0 + peel * 0.025 - weld * 0.045;
             roughness = clamp(roughness + peel * 0.05 + weld * 0.08, 0.28, 0.62);
             micro_ao = 1.0 - weld * 0.06;
@@ -835,13 +988,38 @@ void main() {
             micro_ao = 1.0 - clamp(-granule, 0.0, 0.5) * 0.18;
             bump_u = fine * 0.14 * detail_lod;
             bump_v = coarse * 0.12 * detail_lod;
+        } else if ((mat_id == 3 || mat_id == 4) && cells > 1.5) {
+            // Isogrid hull band: milled triangular waffle pockets with bevelled ribs & cast shadows
+            float pitch = 6.2831853 * v_lathe_r / cells;
+            vec3 t_az = -t_u;
+            vec3 tn;
+            float cavity;
+            float pocket_sun;
+            isogrid_relief(
+                vec2(az * 0.15915494 * cells, v_local_pos.y),
+                pitch,
+                px,
+                vec3(dot(v, t_az), dot(v, t_v), dot(v, n)),
+                vec3(dot(l, t_az), dot(l, t_v), dot(l, n)),
+                tn,
+                cavity,
+                pocket_sun
+            );
+            // Dissolve into the pocket-averaged response once ribs shrink towards a pixel
+            float relief = 1.0 - smoothstep(pitch * 0.040, pitch * 0.150, px);
+            float grain = vnoise2(vec2(az * v_lathe_r * 9.0, v_local_pos.y * 140.0)) - 0.5;
+            micro_ao = mix(0.80, cavity, relief);
+            micro_sun = mix(0.86, pocket_sun, relief);
+            albedo *= mix(0.88, 0.70 + 0.30 * cavity, relief) * (1.0 + grain * 0.05 * relief);
+            roughness = clamp(mix(0.44, roughness + (1.0 - cavity) * 0.22 - grain * 0.06, relief), 0.16, 0.62);
+            bump_u = -tn.x / max(tn.z, 0.2) * relief;
+            bump_v = tn.y / max(tn.z, 0.2) * relief;
         } else if (mat_id == 3) {
             // MAT_STAINLESS: brushed circumferential anisotropic sheen + horizontal ring welds + sheet variation
-            float az = atan(v_local_pos.z, v_local_pos.x);
             float ring_id = floor(v_local_pos.y * 0.58);
             float ring_f = fract(v_local_pos.y * 0.58);
             float ring_weld = (1.0 - smoothstep(0.004, 0.015, min(ring_f, 1.0 - ring_f)))
-                * (1.0 - smoothstep(0.65, 0.92, abs(n.y))) * detail_lod;
+                * (1.0 - smoothstep(0.65, 0.92, abs(ln.y))) * detail_lod;
             float brush_circ = (vnoise2(vec2(az * 5.0, v_local_pos.y * 54.0)) - 0.5) * detail_lod;
             float sheet_var = (hash21(vec2(ring_id, floor(az * 1.91))) - 0.5) * 0.06 * detail_lod;
             albedo *= 1.0 + sheet_var + brush_circ * 0.045 - ring_weld * 0.065;
@@ -855,7 +1033,7 @@ void main() {
             if (bw.x > 0.04) det += panel_detail_2d(v_local_pos.zy, metallic) * bw.x;
             if (bw.y > 0.04) det += panel_detail_2d(v_local_pos.xz, metallic) * bw.y;
             if (bw.z > 0.04) det += panel_detail_2d(v_local_pos.xy, metallic) * bw.z;
-            float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(n.y)) * 0.55;
+            float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(ln.y)) * 0.55;
             float seam_scale = detail_lod * horiz_damp;
             float seam = det.x * seam_scale;
             float rivets = det.y * seam_scale;
@@ -867,22 +1045,35 @@ void main() {
             bump_u = grain * 0.07;
             bump_v = (bevel - seam * 0.42) * 0.085 + rivets * 0.06;
         } else if (mat_id == 5) {
-            // MAT_NOZZLE_METAL: fine vertical regenerative cooling channel fluting + subtle thermal patina
-            float az = atan(v_local_pos.z, v_local_pos.x);
-            float flute = sin(az * 48.0);
-            float flute_deriv = cos(az * 48.0);
-            float flute_mask = (1.0 - smoothstep(0.60, 0.90, abs(n.y))) * detail_lod;
+            // MAT_NOZZLE_METAL: brazed regenerative cooling tubes (`cells` per revolution, measured on the
+            // normal so every bell of an off-axis cluster is fluted around its own axis) + heat patina
             float patina = tri_noise(v_local_pos * 3.8, bw) * detail_lod;
+            float micro = (tri_noise(v_local_pos * 31.0, bw) - 0.5) * detail_lod;
+            float tube = 0.0;
+            float groove = 0.0;
+            if (cells > 1.5) {
+                float phase = atan(ln.z, ln.x) * 0.15915494 * cells;
+                float tube_px = px * cells / max(6.2831853 * length(v_local_pos.xz), 0.2);
+                float tube_lod = (1.0 - smoothstep(0.18, 0.55, tube_px)) * detail_lod;
+                tube = (fract(phase) * 2.0 - 1.0) * tube_lod;
+                groove = tube * tube * tube * tube;
+            }
             vec3 thermal_tint = mix(vec3(1.0), vec3(0.94, 0.87, 0.82), patina * 0.45);
-            albedo = albedo * thermal_tint * (1.0 + flute * 0.038 * flute_mask - patina * 0.05);
-            roughness = clamp(roughness + patina * 0.09 - flute * 0.03 * flute_mask, 0.18, 0.56);
-            micro_ao = 1.0 - clamp(-flute, 0.0, 1.0) * 0.07 * flute_mask;
-            bump_u = flute_deriv * 0.095 * flute_mask;
+            albedo *= thermal_tint * (1.0 - patina * 0.05 - groove * 0.42 + micro * 0.05);
+            roughness = clamp(roughness + patina * 0.09 + groove * 0.14 + micro * 0.06, 0.18, 0.60);
+            micro_ao = 1.0 - groove * 0.50;
+            bump_u = -tube * 0.62 + micro * 0.03;
             bump_v = (patina - 0.5) * 0.04;
         } else if (mat_id == 6) {
             // MAT_HEATSHIELD: crisp 18 cm thermal tile grid + dark charcoal tile variation
-            vec2 tile_uv = (bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy)) / 0.18;
+            // (staggered courses wrapped around the hull when `cells` is tagged)
+            vec2 tile_uv = face_uv / 0.18;
+            if (cells > 1.5) {
+                tile_uv = vec2(az * 0.15915494 * cells, v_local_pos.y / 0.15);
+                tile_uv.x += 0.5 * mod(floor(tile_uv.y), 2.0);
+            }
             vec2 tile_id = floor(tile_uv);
+            tile_id.x = cells > 1.5 ? mod(tile_id.x, cells) : tile_id.x;
             vec2 tf = fract(tile_uv);
             float gap_x = 1.0 - smoothstep(0.035, 0.085, min(tf.x, 1.0 - tf.x));
             float gap_y = 1.0 - smoothstep(0.035, 0.085, min(tf.y, 1.0 - tf.y));
@@ -895,20 +1086,33 @@ void main() {
             bump_u = ((tf.x - 0.5) * tile_gap * 0.12 + char_grain * 0.5);
             bump_v = ((tf.y - 0.5) * tile_gap * 0.12 + tile_var * 0.25);
         } else if (mat_id == 7) {
-            // MAT_GOLD_FOIL: crumpled Kapton MLI crinkled normal perturbation
-            float c1 = tri_noise(v_local_pos * 14.0, bw);
-            float c2 = tri_noise(v_local_pos * 29.0 + vec3(4.1, 7.3, 2.9), bw);
-            float c3 = tri_noise(v_local_pos * 14.0 + vec3(0.11, 0.0, 0.0), bw);
-            float c4 = tri_noise(v_local_pos * 14.0 + vec3(0.0, 0.11, 0.0), bw);
-            float crinkle_u = (c3 - c1) * 4.5 + (c2 - 0.5) * 0.55;
-            float crinkle_v = (c4 - c1) * 4.5 - (c2 - 0.5) * 0.45;
-            albedo *= 1.0 + (c1 - 0.5) * 0.08 * detail_lod;
-            roughness = clamp(roughness + (c2 - 0.5) * 0.08 * detail_lod, 0.12, 0.36);
-            bump_u = crinkle_u * 0.22 * detail_lod;
-            bump_v = crinkle_v * 0.22 * detail_lod;
+            // MAT_GOLD_FOIL: crumpled Kapton MLI (two octaves of Voronoi facets with sharp creases),
+            // or an optically polished gold visor when tagged with `cells == 1`
+            if (cells > 0.5) {
+                roughness = 0.07;
+            } else {
+                vec2 warp = vec2(vnoise2(face_uv * 7.0), vnoise2(face_uv * 7.0 + 9.7)) - 0.5;
+                vec2 flutter = vec2(vnoise2(face_uv * 23.0 + 4.1), vnoise2(face_uv * 23.0 + 31.7)) - 0.5;
+                float big_lod = (1.0 - smoothstep(0.018, 0.065, px)) * detail_lod;
+                float small_lod = (1.0 - smoothstep(0.006, 0.022, px)) * detail_lod;
+                vec2 drape = vec2(face_uv.x + face_uv.y * 0.45, face_uv.y - face_uv.x * 0.30);
+                vec3 big = foil_facet(drape * vec2(8.0, 14.0) + warp * 3.2 + flutter * 0.7);
+                vec3 small = foil_facet(drape.yx * vec2(24.0, 41.0) - warp * 5.0 + flutter * 1.4);
+                float crease = (1.0 - smoothstep(0.0, 0.16, small.z)) * small_lod;
+                albedo *= 1.0 - crease * 0.06 + big.x * 0.06 * big_lod;
+                roughness = mix(0.38, 0.17 + 0.05 * abs(flutter.x), big_lod);
+                micro_ao = 1.0 - (1.0 - smoothstep(0.0, 0.22, big.z)) * 0.12 * big_lod;
+                foil_scatter = 0.26;
+                bump_u = (big.x * 0.26 + flutter.x * 0.22) * big_lod + small.x * 0.17 * small_lod;
+                bump_v = (big.y * 0.26 + flutter.y * 0.22) * big_lod + small.y * 0.17 * small_lod;
+            }
         } else if (mat_id == 8) {
             // MAT_THERMAL_BLANKET: quilted diamond thermal stitch pattern
-            vec2 b_uv = (bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy)) * 4.2;
+            // (`cells > 1`: wrapped around the hull, `cells == 1`: fine pressure-suit fabric)
+            vec2 b_uv = face_uv * (cells > 0.5 ? 7.5 : 4.2);
+            if (cells > 1.5) {
+                b_uv = vec2(az * 0.15915494 * cells, v_local_pos.y / 0.24);
+            }
             vec2 d_uv = vec2(b_uv.x + b_uv.y, b_uv.x - b_uv.y);
             vec2 df = fract(d_uv);
             float sx = 1.0 - smoothstep(0.03, 0.09, min(df.x, 1.0 - df.x));
@@ -923,13 +1127,13 @@ void main() {
             bump_u = puff_x * 0.14 * detail_lod;
             bump_v = puff_y * 0.14 * detail_lod;
         } else if (mat_id == 9) {
-            // MAT_SOLAR_GLASS: PV wafer cell grid + crisp Fresnel sky/sun reflection
-            vec2 g_uv = (bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy)) * 5.5;
+            // MAT_SOLAR_GLASS: PV wafer cell grid on tagged solar arrays; panes & ice stay optically clean
+            vec2 g_uv = face_uv * 11.0;
             vec2 gf = fract(g_uv);
             float bus_x = 1.0 - smoothstep(0.025, 0.06, min(gf.x, 1.0 - gf.x));
             float bus_y = 1.0 - smoothstep(0.025, 0.06, min(gf.y, 1.0 - gf.y));
-            float busbar = max(bus_x, bus_y) * detail_lod;
-            float finger = (1.0 - smoothstep(0.04, 0.11, abs(fract(g_uv.x * 6.0) - 0.5))) * 0.25 * detail_lod;
+            float busbar = max(bus_x, bus_y) * detail_lod * is_pv;
+            float finger = (1.0 - smoothstep(0.04, 0.11, abs(fract(g_uv.x * 6.0) - 0.5))) * 0.25 * detail_lod * is_pv;
             albedo = mix(albedo, vec3(0.72, 0.78, 0.86), clamp(busbar * 0.42 + finger * 0.18, 0.0, 0.55));
             roughness = clamp(roughness + busbar * 0.24, 0.04, 0.35);
             solar_fresnel_boost = 0.65;
@@ -956,14 +1160,19 @@ void main() {
             bump_u = grain * 0.055;
             bump_v = streak * 0.04;
         } else if (mat_id == 12) {
-            // MAT_REGOLITH: rocky micro-grain, ZERO metal panels!
-            float rock_coarse = (tri_noise(v_local_pos * 3.4, bw) - 0.5) * detail_lod;
-            float rock_fine = (tri_noise(v_local_pos * 15.0, bw) - 0.5) * detail_lod;
-            albedo *= 1.0 + rock_coarse * 0.18 + rock_fine * 0.10;
+            // MAT_REGOLITH: craggy fractured rock relief from a true height gradient, ZERO metal panels!
+            vec3 lu = normalize(cross(abs(ln.y) < 0.94 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), ln));
+            vec3 lv = cross(ln, lu);
+            const float E = 0.022;
+            float h0 = rock_height(v_local_pos);
+            float gu = (rock_height(v_local_pos + lu * E) - h0) / E;
+            float gv = (rock_height(v_local_pos + lv * E) - h0) / E;
+            float rock_coarse = (h0 - 0.44) * detail_lod;
+            albedo *= 1.0 + rock_coarse * 0.55;
             roughness = clamp(roughness + rock_coarse * 0.04, 0.86, 0.99);
-            micro_ao = 1.0 - clamp(-rock_coarse, 0.0, 0.5) * 0.20;
-            bump_u = rock_fine * 0.16;
-            bump_v = rock_coarse * 0.15;
+            micro_ao = clamp(0.94 + rock_coarse * 0.9, 0.60, 1.0);
+            bump_u = clamp(-gu * 0.17, -0.8, 0.8) * detail_lod;
+            bump_v = clamp(-gv * 0.17, -0.8, 0.8) * detail_lod;
         } else if (mat_id == 14) {
             // MAT_NOZZLE_INNER: subtle concentric inner-wall machining texture
             float soot = (tri_noise(v_local_pos * 10.0, bw) - 0.5) * detail_lod;
@@ -1003,8 +1212,12 @@ void main() {
         emissive = 0.0;
     }
 
+    // Faint warm cabin light behind crew window panes
+    mat_emissive_hdr += vec3(0.085, 0.060, 0.034) * is_pane;
+
     // --- Real-Time 2048x2048 9-Tap Rotated Vogel-Disk PCF Directional Shadow ---
-    float shadow = sample_shadow_pcf(v_light_space_pos, n, l);
+    // (combined with the analytic self-shadowing of machined isogrid pockets)
+    float shadow = sample_shadow_pcf(v_light_space_pos, n, l) * micro_sun;
     float sv = clamp(u_sun_vis, 0.0, 1.0);
 
     float ndotl_raw = dot(shaded_n, l);
@@ -1014,6 +1227,9 @@ void main() {
     vec3 f0 = mix(vec3(0.045), albedo * 0.88 + vec3(0.12), metallic);
     if (mat_id == 9) {
         f0 = vec3(0.08, 0.10, 0.14);
+    } else if (mat_id == 7) {
+        // Vapour-deposited gold / aluminized Kapton reflectance, dimmed by baked AO & creases
+        f0 = vec3(1.0, 0.78, 0.32) * clamp(max(albedo.r, albedo.g) / 0.86, 0.0, 1.0);
     }
 
     // Raised metallic HDR specular peak clamp (24.0) so sun glints sparkle under AgX + bloom
@@ -1032,6 +1248,8 @@ void main() {
         spec_peak
     );
     vec3 direct = sun_brdf * sun_color * ndotl * shadow * sv;
+    // Sub-pixel wrinkles of crumpled foil always find some facets aimed at the sun
+    direct += f0 * sun_color * (foil_scatter * max(dot(n, l) * 0.8 + 0.2 * ndotl, 0.0) * shadow * sv);
 
     // --- 4-Spot Night Pad / VAB Floodlight Loop ---
     vec3 spot_lit = vec3(0.0);
@@ -1116,7 +1334,9 @@ void main() {
     vec3 planetshine = albedo * planet_bounce_tint * nadir_facing * u_earthshine_strength * 0.28 * micro_ao;
 
     // Reentry / aerodynamic heating glow: honor both explicit GPU heat tint & high-alt hot albedo
-    float heat_alt = smoothstep(0.06, 0.22, u_space_blend);
+    // (only untagged legacy meshes or heat-tinted parts: gold foil & hazard paint must not self-glow in orbit)
+    float heat_alt = smoothstep(0.06, 0.22, u_space_blend)
+        * ((v_mat_id == 0 || (v_tint.a > 0.001 && v_tint.a <= 1.0)) ? 1.0 : 0.0);
     float heat_sig = smoothstep(0.38, 0.72, albedo.r - albedo.b) * smoothstep(0.72, 0.96, albedo.r);
     vec3 heat_emissive = vec3(1.25, 0.42, 0.08) * heat_sig * mix(0.32, 0.95, u_hdr_enabled) * u_earthshine_strength * heat_alt;
 
@@ -1367,29 +1587,34 @@ void main() {
 // Procedural 3D Planetary Surface Rock & Ice Crystal Scatter Mesh Builders
 // ============================================================================
 
-/// Build a deterministic organic perturbed icosahedron boulder or crystalline spire mesh (~40 tris).
+/// Build a deterministic craggy boulder or crystalline ice spire from a once-subdivided icosahedron
+/// (20 -> 80 flat-shaded faces).
 ///
-/// - `is_ice == false`: angular weathered planetary regolith boulder (`MAT_REGOLITH`)
-/// - `is_ice == true`: faceted semi-translucent glacial ice crystal (`MAT_SOLAR_GLASS`)
+/// - `is_ice == false`: fractured planetary boulder (`MAT_REGOLITH`) with chipped cleavage planes,
+///   tilted strata ledges and dark indentations
+/// - `is_ice == true`: faceted glacial ice crystal (`MAT_SOLAR_GLASS`)
 ///
-/// Vertex colors use neutral high-value shading with subtle facet AO so `TINT_MODE_SCATTER_TINT`
-/// or biome albedo overrides modulate cleanly without darkening.
+/// Vertex colours carry neutral rock/ice luminance times baked cavity AO; `TINT_MODE_SCATTER_TINT`
+/// replaces the hue with the biome albedo while keeping that luminance.
 pub fn build_scatter_boulder_mesh(is_ice: bool) -> Vec<MeshVertex> {
     let phi = (1.0_f32 + 5.0_f32.sqrt()) * 0.5;
-    let raw_verts: [Vec3; 12] = [
-        Vec3::new(-1.0, phi, 0.0),
-        Vec3::new(1.0, phi, 0.0),
-        Vec3::new(-1.0, -phi, 0.0),
-        Vec3::new(1.0, -phi, 0.0),
-        Vec3::new(0.0, -1.0, phi),
-        Vec3::new(0.0, 1.0, phi),
-        Vec3::new(0.0, -1.0, -phi),
-        Vec3::new(0.0, 1.0, -phi),
-        Vec3::new(phi, 0.0, -1.0),
-        Vec3::new(phi, 0.0, 1.0),
-        Vec3::new(-phi, 0.0, -1.0),
-        Vec3::new(-phi, 0.0, 1.0),
-    ];
+    let mut dirs: Vec<Vec3> = [
+        [-1.0, phi, 0.0],
+        [1.0, phi, 0.0],
+        [-1.0, -phi, 0.0],
+        [1.0, -phi, 0.0],
+        [0.0, -1.0, phi],
+        [0.0, 1.0, phi],
+        [0.0, -1.0, -phi],
+        [0.0, 1.0, -phi],
+        [phi, 0.0, -1.0],
+        [phi, 0.0, 1.0],
+        [-phi, 0.0, -1.0],
+        [-phi, 0.0, 1.0],
+    ]
+    .iter()
+    .map(|&v| Vec3::from_array(v).normalize())
+    .collect();
 
     const ICO_FACES: [[usize; 3]; 20] = [
         [0, 11, 5],
@@ -1414,107 +1639,98 @@ pub fn build_scatter_boulder_mesh(is_ice: bool) -> Vec<MeshVertex> {
         [9, 8, 1],
     ];
 
-    let perturb = |dir: Vec3| -> Vec3 {
-        let n = dir.normalize();
-        let w1 = (n.x * 3.7 + n.y * 2.3 - n.z * 4.1).sin();
-        let w2 = (n.y * 5.3 + n.z * 3.1 - n.x * 2.7).cos();
-        let w3 = (n.z * 6.1 - n.x * 4.7 + n.y * 1.9).sin();
-        if is_ice {
-            // Faceted crystal cluster: taller vertical spire with angular beveled ridges
-            let ridge = 0.78 + 0.24 * w1.abs() + 0.14 * w2 + 0.08 * w3;
-            let mut p = Vec3::new(n.x * 0.72, n.y * 1.32, n.z * 0.76) * ridge;
-            if p.y < -0.25 {
-                p.y = -0.25 + (p.y + 0.25) * 0.35;
-            }
-            p.y += 0.32;
-            p
-        } else {
-            // Squat weathered boulder slightly flattened on bottom so it seats naturally into terrain
-            let lump = 0.80 + 0.18 * w1 + 0.11 * w2 + 0.06 * w3;
-            let mut p = Vec3::new(n.x * 1.12, n.y * 0.78, n.z * 1.04) * lump;
-            if p.y < -0.22 {
-                p.y = -0.22 + (p.y + 0.22) * 0.30;
-            }
-            p.y += 0.24;
-            p
-        }
+    // One 1 -> 4 subdivision with shared edge midpoints keeps the rock watertight
+    let mut midpoints: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut mid = |a: usize, b: usize| {
+        *midpoints.entry((a.min(b), a.max(b))).or_insert_with(|| {
+            dirs.push((dirs[a] + dirs[b]).normalize());
+            dirs.len() - 1
+        })
     };
+    let mut faces: Vec<[usize; 3]> = Vec::with_capacity(80);
+    for [a, b, c] in ICO_FACES {
+        let (ab, bc, ca) = (mid(a, b), mid(b, c), mid(c, a));
+        faces.extend([[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]);
+    }
 
-    let base_verts: Vec<Vec3> = raw_verts.iter().map(|&v| perturb(v)).collect();
-    let mat = if is_ice { MAT_SOLAR_GLASS } else { MAT_REGOLITH };
-    let mat_alpha = pack_mat_alpha(mat, 0.0);
+    let pts: Vec<Vec3> = dirs.iter().map(|&d| if is_ice { sculpt_ice(d) } else { sculpt_rock(d) }).collect();
+    let alpha = pack_mat_alpha(if is_ice { MAT_SOLAR_GLASS } else { MAT_REGOLITH }, 0.0);
+    let mean_r = pts.iter().map(|p| p.length()).sum::<f32>() / pts.len() as f32;
 
-    // Split each of the 20 icosahedron faces into 2 triangles (40 triangles total, 120 vertices)
-    // by inserting a perturbed midpoint on the longest edge for natural jagged rocky silhouettes.
-    let mut out = Vec::with_capacity(40 * 3);
-    for &[i0, i1, i2] in &ICO_FACES {
-        let p0 = base_verts[i0];
-        let p1 = base_verts[i1];
-        let p2 = base_verts[i2];
-
-        let e01 = (p1 - p0).length_squared();
-        let e12 = (p2 - p1).length_squared();
-        let e20 = (p0 - p2).length_squared();
-
-        let (a, b, c) = if e01 >= e12 && e01 >= e20 {
-            (p0, p1, p2)
-        } else if e12 >= e20 {
-            (p1, p2, p0)
-        } else {
-            (p2, p0, p1)
-        };
-
-        let mid_dir = (a + b) * 0.5;
-        let mid_raw = if mid_dir.length_squared() > 1e-6 {
-            perturb(mid_dir)
-        } else {
-            mid_dir
-        };
-        let mid = mid_raw.lerp((a + b) * 0.5, 0.35);
-
-        let sub_tris = [[a, mid, c], [mid, b, c]];
-        for tri in sub_tris {
-            let mut normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
-            if normal.length_squared() > 1e-8 {
-                normal = normal.normalize();
-            } else {
-                normal = Vec3::Y;
-            }
-            let centroid = (tri[0] + tri[1] + tri[2]) / 3.0;
-            // Ensure outward-facing winding
-            let (v0, v1, v2, n_out) = if normal.dot(centroid - Vec3::new(0.0, 0.25, 0.0)) < 0.0 {
-                (tri[0], tri[2], tri[1], -normal)
-            } else {
-                (tri[0], tri[1], tri[2], normal)
-            };
-
-            let shade = (0.86 + 0.14 * n_out.y.clamp(-1.0, 1.0)).clamp(0.72, 1.0);
-            let rgb = if is_ice {
-                [0.78 * shade, 0.90 * shade, 0.98 * shade]
-            } else {
-                [0.76 * shade, 0.74 * shade, 0.71 * shade]
-            };
-            let color = [rgb[0], rgb[1], rgb[2], mat_alpha];
-            let n_arr = n_out.to_array();
+    let mut out = Vec::with_capacity(faces.len() * 3);
+    for [a, b, c] in faces {
+        let n = (pts[b] - pts[a]).cross(pts[c] - pts[a]).normalize_or(Vec3::Y);
+        let centre = (pts[a] + pts[b] + pts[c]) / 3.0;
+        // Per-facet mineral variation; indentations below the mean radius collect dark dust
+        let grain = (centre.dot(Vec3::new(41.3, 17.9, 29.7)).sin() * 43_758.547).fract().abs();
+        let facet = 0.94 + 0.12 * grain + 0.06 * n.y;
+        for i in [a, b, c] {
+            let hollow = ((mean_r - pts[i].length()) / mean_r * 1.9).clamp(0.0, 0.38);
+            let k = facet * (1.0 - hollow);
+            let base = if is_ice { [0.76, 0.88, 0.96] } else { [0.52, 0.50, 0.48] };
             out.push(MeshVertex {
-                pos: v0.to_array(),
-                normal: n_arr,
-                color,
-            });
-            out.push(MeshVertex {
-                pos: v1.to_array(),
-                normal: n_arr,
-                color,
-            });
-            out.push(MeshVertex {
-                pos: v2.to_array(),
-                normal: n_arr,
-                color,
+                pos: pts[i].to_array(),
+                normal: n.to_array(),
+                color: [base[0] * k, base[1] * k, base[2] * k, alpha],
             });
         }
     }
-
+    bake_mesh_cavity_ao(&mut out);
     out
+}
+
+/// Displace a unit direction into a fractured, stratified boulder resting near `y = 0`.
+fn sculpt_rock(d: Vec3) -> Vec3 {
+    let lump = 0.17 * (d.x * 3.1 + d.y * 2.3 - d.z * 2.7).sin()
+        + 0.12 * (d.y * 4.9 + d.z * 3.7 - d.x * 2.1).cos()
+        + 0.09 * (d.z * 7.3 - d.x * 6.1 + d.y * 5.2).sin()
+        + 0.06 * (d.x * 11.7 + d.y * 13.1 + d.z * 9.4).sin();
+    let mut p = d * Vec3::new(1.16, 0.88, 1.02) * (1.0 + lump);
+
+    // Conchoidal cleavage: shear off everything proud of a few fracture planes
+    for (n, keep) in [
+        (Vec3::new(0.82, 0.48, 0.30), 0.80),
+        (Vec3::new(-0.52, 0.66, 0.54), 0.74),
+        (Vec3::new(-0.74, -0.06, -0.67), 0.86),
+        (Vec3::new(0.20, 0.35, -0.92), 0.78),
+        (Vec3::new(0.36, 0.05, 0.93), 0.88),
+    ] {
+        let n = n.normalize();
+        let over = p.dot(n) - keep;
+        if over > 0.0 {
+            p -= n * over * 0.88;
+        }
+    }
+    // Tilted sedimentary / impact-melt ledges step the flanks in and out
+    let bed = Vec3::new(0.22, 0.95, -0.21).normalize();
+    let layer = (p.dot(bed) * 4.2).rem_euclid(1.0);
+    let side = (1.0 - d.y * d.y).max(0.0).sqrt();
+    p += Vec3::new(d.x, 0.0, d.z) * (layer - 0.5) * 0.20 * side;
+
+    // Flattened, slightly buried foot
+    if p.y < -0.30 {
+        p.y = -0.30 + (p.y + 0.30) * 0.30;
+    }
+    p + Vec3::Y * 0.24
+}
+
+/// Displace a unit direction into an angular vertical ice crystal.
+fn sculpt_ice(d: Vec3) -> Vec3 {
+    let ridge = 0.80 + 0.24 * (d.x * 3.7 + d.y * 2.3 - d.z * 4.1).sin().abs() + 0.13 * (d.y * 5.3 + d.z * 3.1 - d.x * 2.7).cos();
+    let mut p = d * Vec3::new(0.72, 1.34, 0.76) * ridge;
+    // Hexagonal prism faces with a cleaved, off-axis tip
+    for k in 0..6 {
+        let a = std::f32::consts::TAU * k as f32 / 6.0 + 0.3;
+        let n = Vec3::new(a.cos(), 0.26, a.sin()).normalize();
+        let over = p.dot(n) - 0.56;
+        if over > 0.0 {
+            p -= n * over * 0.85;
+        }
+    }
+    if p.y < -0.25 {
+        p.y = -0.25 + (p.y + 0.25) * 0.35;
+    }
+    p + Vec3::Y * 0.32
 }
 
 // ============================================================================
@@ -1718,13 +1934,10 @@ impl InstancedPartGfx {
     /// ice crystal (`SCATTER_MESH_ICE_ID`) static GPU meshes are uploaded once with `SCATTER_MESH_REV`.
     #[allow(dead_code)]
     pub fn ensure_scatter_meshes(&mut self, gl: &glow::Context) {
-        if !self.has_mesh(SCATTER_MESH_ROCK_ID, SCATTER_MESH_REV) {
-            let rock_verts = build_scatter_boulder_mesh(false);
-            self.ensure_mesh(gl, SCATTER_MESH_ROCK_ID, SCATTER_MESH_REV, &rock_verts);
-        }
-        if !self.has_mesh(SCATTER_MESH_ICE_ID, SCATTER_MESH_REV) {
-            let ice_verts = build_scatter_boulder_mesh(true);
-            self.ensure_mesh(gl, SCATTER_MESH_ICE_ID, SCATTER_MESH_REV, &ice_verts);
+        for (id, is_ice) in [(SCATTER_MESH_ROCK_ID, false), (SCATTER_MESH_ICE_ID, true)] {
+            if !self.has_mesh(id, SCATTER_MESH_REV) {
+                self.ensure_mesh(gl, id, SCATTER_MESH_REV, &build_scatter_boulder_mesh(is_ice));
+            }
         }
     }
 
@@ -1732,7 +1945,7 @@ impl InstancedPartGfx {
     ///
     /// - Subsequent calls for the same `(part_id, catalog_rev)` are O(1) zero-alloc no-ops.
     /// - When `catalog_rev` advances (TOML hot-reload `R`), all stale-revision VAOs/VBOs are
-    ///   automatically destroyed and evicted from GPU memory (preserving persistent scatter meshes).
+    ///   automatically destroyed and evicted from GPU memory (preserving reserved procedural meshes).
     pub fn ensure_mesh(
         &self,
         gl: &glow::Context,
@@ -1753,8 +1966,8 @@ impl InstancedPartGfx {
         }
 
         // Purge stale catalog revisions whenever a newer TOML revision arrives
-        // (never advance `latest_catalog_rev` for the sentinel `SCATTER_MESH_REV`!)
-        if catalog_rev != SCATTER_MESH_REV && catalog_rev > self.latest_catalog_rev.get() {
+        // (never advance `latest_catalog_rev` for reserved procedural revisions!)
+        if !is_reserved_mesh_rev(catalog_rev) && catalog_rev > self.latest_catalog_rev.get() {
             self.purge_stale_revisions(gl, catalog_rev);
             self.latest_catalog_rev.set(catalog_rev);
         }
@@ -1821,12 +2034,12 @@ impl InstancedPartGfx {
     }
 
     /// Delete and remove all cached GPU meshes whose `catalog_rev != active_rev`
-    /// (always preserving persistent procedural scatter meshes tagged with `SCATTER_MESH_REV`).
+    /// (always preserving built-in procedural meshes, see [`RESERVED_MESH_REV_BASE`]).
     pub fn purge_stale_revisions(&self, gl: &glow::Context, active_rev: u64) {
         let mut cache = self.mesh_cache.borrow_mut();
         unsafe {
             cache.retain(|_, (rev, mesh)| {
-                if *rev != active_rev && *rev != SCATTER_MESH_REV {
+                if *rev != active_rev && !is_reserved_mesh_rev(*rev) {
                     gl.delete_vertex_array(mesh.vao);
                     gl.delete_buffer(mesh.vbo);
                     false
@@ -1852,7 +2065,7 @@ impl InstancedPartGfx {
 
         if let Some(max_rev) = batches
             .iter()
-            .filter(|b| b.catalog_rev != SCATTER_MESH_REV)
+            .filter(|b| !is_reserved_mesh_rev(b.catalog_rev))
             .map(|b| b.catalog_rev)
             .max()
         {
@@ -2605,28 +2818,74 @@ mod tests {
     }
 
     #[test]
-    fn scatter_boulder_meshes_have_40_tris_and_proper_material_ids() {
+    fn detail_cell_encoding_and_relief_shaders_stay_in_sync_with_part_meshes() {
+        for needle in [
+            "void isogrid_relief(",
+            "vec3 foil_facet(",
+            "cells = floor(emissive * 500.0 + 0.5);", // part_meshes::mt_cells packs n * 0.002
+            "vec3(1.0, 0.78, 0.32)",
+            "in vec3 v_local_n;",
+            "flat in float v_lathe_r;",
+        ] {
+            assert!(INSTANCED_SOLID_FRAG_SRC.contains(needle), "fragment shader lost `{needle}`");
+        }
+        for needle in ["out vec3 v_local_n;", "flat out float v_lathe_r;", "flat out vec3 v_axis_y;"] {
+            assert!(INSTANCED_SOLID_VERT_SRC.contains(needle), "vertex shader lost `{needle}`");
+        }
+    }
+
+    #[test]
+    fn reserved_procedural_revisions_survive_catalog_reloads() {
+        use crate::scene::part_meshes::EVA_ASTRONAUT_MESH_REV;
+
+        for rev in [SCATTER_MESH_REV, EVA_ASTRONAUT_MESH_REV, RESERVED_MESH_REV_BASE] {
+            assert!(is_reserved_mesh_rev(rev));
+        }
+        // TOML catalog revisions count up from 1 on every hot-reload
+        for rev in [0, 1, 2, 10_000] {
+            assert!(!is_reserved_mesh_rev(rev));
+        }
+        for id in [SCATTER_MESH_ROCK_ID, SCATTER_MESH_ICE_ID, EVA_ASTRONAUT_MESH_ID] {
+            assert!(build_reserved_mesh(id).is_some_and(|v| !v.is_empty()), "{id}");
+        }
+        assert!(build_reserved_mesh("tank_methalox_small").is_none());
+    }
+
+    #[test]
+    fn scatter_boulder_meshes_have_80_craggy_watertight_faces() {
         use crate::scene::part_meshes::unpack_mat_alpha;
 
-        let rock = build_scatter_boulder_mesh(false);
-        let ice = build_scatter_boulder_mesh(true);
-        assert_eq!(rock.len(), 120); // 40 triangles
-        assert_eq!(ice.len(), 120);
+        for (is_ice, want) in [(false, MAT_REGOLITH), (true, MAT_SOLAR_GLASS)] {
+            let mesh = build_scatter_boulder_mesh(is_ice);
+            assert_eq!(mesh.len(), 80 * 3);
 
-        for v in &rock {
-            let (mat, em) = unpack_mat_alpha(v.color[3]);
-            assert_eq!(mat, MAT_REGOLITH);
-            assert!(em.abs() < 1e-4);
-            let n_len = Vec3::from_array(v.normal).length();
-            assert!((n_len - 1.0).abs() < 1e-3);
-        }
-
-        for v in &ice {
-            let (mat, em) = unpack_mat_alpha(v.color[3]);
-            assert_eq!(mat, MAT_SOLAR_GLASS);
-            assert!(em.abs() < 1e-4);
-            let n_len = Vec3::from_array(v.normal).length();
-            assert!((n_len - 1.0).abs() < 1e-3);
+            let mut edges: HashMap<[[u32; 3]; 2], i32> = HashMap::new();
+            let (mut darkest, mut brightest) = (f32::MAX, 0.0_f32);
+            for t in mesh.as_chunks::<3>().0 {
+                let p = [0, 1, 2].map(|k| Vec3::from_array(t[k].pos));
+                let face = (p[1] - p[0]).cross(p[2] - p[0]);
+                assert!(face.length() > 1e-4, "degenerate facet");
+                for (k, v) in t.iter().enumerate() {
+                    let (mat, em) = unpack_mat_alpha(v.color[3]);
+                    assert_eq!(mat, want);
+                    assert!(em.abs() < 1e-4);
+                    let n = Vec3::from_array(v.normal);
+                    assert!((n.length() - 1.0).abs() < 1e-3);
+                    assert!(n.dot(face.normalize()) > 0.999, "facets are flat shaded");
+                    darkest = darkest.min(v.color[1]);
+                    brightest = brightest.max(v.color[1]);
+                    // Each directed edge must be cancelled by its opposite twin
+                    let (a, b) = (t[k].pos.map(f32::to_bits), t[(k + 1) % 3].pos.map(f32::to_bits));
+                    if a < b {
+                        *edges.entry([a, b]).or_default() += 1;
+                    } else {
+                        *edges.entry([b, a]).or_default() -= 1;
+                    }
+                }
+            }
+            assert_eq!(edges.len(), 120);
+            assert!(edges.values().all(|&n| n == 0), "mesh must be closed and consistently wound");
+            assert!(brightest > darkest * 1.25, "indentations must read darker: {darkest}..{brightest}");
         }
 
         let scatter_tint = PartInstanceGpu::pack_scatter_tint([0.62, 0.34, 0.22]);

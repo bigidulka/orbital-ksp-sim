@@ -105,9 +105,13 @@ impl OrbitalSimApp {
         }
 
         // Fix #1: Esc opens/closes Pause Menu (or closes Settings first) instead of kicking to VAB!
+        // In Pure Cinematic HUD mode the first Esc simply restores the full HUD.
         if esc_pressed {
             if self.settings_open {
                 self.settings_open = false;
+            } else if self.hud_mode == 2 && !self.pause_menu_open {
+                self.hud_mode = 0;
+                self.toast_message = "HUD: Full".into();
             } else {
                 self.pause_menu_open = !self.pause_menu_open;
             }
@@ -143,13 +147,26 @@ impl OrbitalSimApp {
             self.audio.trigger(SoundEvent::UiClick);
         }
 
-        // F5 Quicksave / F9 Quickload
-        let (f5_pressed, f9_pressed) = ctx.input(|i| {
+        // F2 cycles the SFS-style HUD mode (Full → Minimal → Cinematic); F3 toggles the 2D Ground Track
+        // window (and brings the full HUD back so the window is visible); F5 Quicksave / F9 Quickload
+        let (f2_pressed, f3_pressed, f5_pressed, f9_pressed) = ctx.input(|i| {
             (
+                i.key_pressed(egui::Key::F2),
+                i.key_pressed(egui::Key::F3),
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::F9),
             )
         });
+        if f2_pressed {
+            self.cycle_hud_mode();
+        }
+        if f3_pressed {
+            self.show_ground_track = !self.show_ground_track;
+            if self.show_ground_track {
+                self.hud_mode = 0;
+            }
+            self.audio.trigger(SoundEvent::UiClick);
+        }
         if f5_pressed {
             self.trigger_quicksave();
         }
@@ -346,5 +363,59 @@ impl OrbitalSimApp {
         if staged_now || ui_clicked {
             self.audio.trigger(SoundEvent::UiClick);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::flight_hud::drum_distance;
+    use super::super::ground_track_hud::docking_alignment_for;
+    use super::super::{OrbitalSimApp, StartupScene};
+    use eframe::egui::{self, Pos2, Rect, Vec2};
+    use glam::DVec3;
+
+    fn data_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("data")
+    }
+
+    #[test]
+    fn headless_flight_hud_paints_full_minimal_and_cinematic_modes() {
+        let mut app = OrbitalSimApp::new_headless(data_dir(), StartupScene::Orbit).expect("headless orbit app");
+        app.show_ground_track = true;
+        let world = app.world.as_mut().expect("world");
+        let (pos, vel) = (world.vessel.pos, world.vessel.vel);
+        let station = world.spawn_leo_station(135_000.0, 0.02).expect("station");
+        let target = world.universe.vessels.iter_mut().find(|v| v.id == station).expect("target");
+        (target.vessel.pos, target.vessel.vel) = (pos + DVec3::new(40.0, 25.0, -60.0), vel + DVec3::new(0.2, 0.0, 0.4));
+        assert!(docking_alignment_for(world).is_some_and(|al| al.range_m < 1500.0));
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let paint = |app: &mut OrbitalSimApp, time: f64| -> usize {
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+            let out = ctx.run(input, |ctx| app.draw_flight_hud(ctx, screen, glam::Mat4::IDENTITY));
+            ctx.tessellate(out.shapes, out.pixels_per_point).iter().map(|prim| match &prim.primitive {
+                egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                egui::epaint::Primitive::Callback(_) => 0,
+            }).sum()
+        };
+        let mut verts = [0usize; 3];
+        for mode in 0..3u8 {
+            app.hud_mode = mode;
+            for frame in 0..3 {
+                verts[mode as usize] = paint(&mut app, mode as f64 + frame as f64 * 0.016);
+            }
+        }
+        assert!(verts[0] > verts[1] && verts[1] > verts[2] && verts[2] > 0, "full > minimal > cinematic hint: {verts:?}");
+        assert_eq!(paint(&mut app, 60.0), 0, "cinematic mode is 100% clean once the corner hint has faded");
+        assert!(ctx.tex_manager().read().num_allocated() >= 2, "TRK window uploaded its cached terrain texture");
+
+        // F2 cycle order, crash-summary auto-restore and drum formatting
+        app.hud_mode = 0;
+        let cycle: Vec<u8> = (0..3).map(|_| { app.cycle_hud_mode(); app.hud_mode }).collect();
+        assert_eq!(cycle, [1, 2, 0]);
+        (app.hud_mode, app.mission_summary_open) = (2, true);
+        assert!(paint(&mut app, 61.0) > 0 && app.hud_mode == 0, "mission summary forces the full HUD back");
+        assert_eq!((drum_distance(135_240.0), drum_distance(-595_300.0).0, drum_distance(f64::INFINITY).0), (("0135.2".to_string(), "KM"), "-595.3".to_string(), "ESCAPE".to_string()));
     }
 }

@@ -1,9 +1,10 @@
-use super::snapping::compute_snap_offset;
+use super::snapping::{compute_snap_offset, fit_offset_to_scale};
 use super::{
     collect_subtree_preorder, sanitize_symmetry, wrap_angle_deg, DetachedSubtree, HangarState,
     SnapTarget,
 };
-use sim_data::{AttachMode, AttachNodeKind, GameCatalog, PartInstance};
+use sim_core::craft::rescale_attach_offset;
+use sim_data::{AttachMode, AttachNodeKind, GameCatalog, PartInstance, PartScale};
 use std::collections::{HashMap, HashSet};
 
 impl HangarState {
@@ -78,11 +79,19 @@ impl HangarState {
             part_id: part_id.to_string(),
             parent_uid: Some(parent_uid),
             attach_mode: mode,
-            local_offset: offset,
+            local_offset: fit_offset_to_scale(
+                offset,
+                mode,
+                &parent_inst,
+                (new_def, PartScale::UNIT),
+                catalog,
+            ),
             local_rotation_deg: self.held_rotation_deg,
             symmetry_count: sym,
             stage_index,
             fuel_fill_ratio: 1.0,
+            radius_scale: 1.0,
+            height_scale: 1.0,
         });
         if mode != AttachMode::Radial {
             self.selected_uid = Some(uid);
@@ -139,6 +148,8 @@ impl HangarState {
             symmetry_count: sym,
             stage_index,
             fuel_fill_ratio: 1.0,
+            radius_scale: 1.0,
+            height_scale: 1.0,
         });
         self.selected_uid = Some(uid);
         self.status_message = format!(
@@ -237,11 +248,20 @@ impl HangarState {
                     part_id: orig.part_id.clone(),
                     parent_uid: Some(clone_parent_uid),
                     attach_mode: clone_mode,
-                    local_offset: clone_offset,
+                    // Radial clones copy a live offset; freshly snapped ones are still catalog-size.
+                    local_offset: match by_uid.get(&clone_parent_uid) {
+                        Some(parent) if orig.attach_mode != AttachMode::Radial => {
+                            let child = (target_def, orig.scale_for(target_def));
+                            fit_offset_to_scale(clone_offset, clone_mode, parent, child, catalog)
+                        }
+                        _ => clone_offset,
+                    },
                     local_rotation_deg: orig.local_rotation_deg,
                     symmetry_count: sym,
                     stage_index: orig.stage_index,
                     fuel_fill_ratio: orig.fuel_fill_ratio,
+                    radius_scale: orig.radius_scale,
+                    height_scale: orig.height_scale,
                 });
             } else {
                 let mapped_parent = orig
@@ -258,6 +278,8 @@ impl HangarState {
                     symmetry_count: orig.symmetry_count,
                     stage_index: orig.stage_index,
                     fuel_fill_ratio: orig.fuel_fill_ratio,
+                    radius_scale: orig.radius_scale,
+                    height_scale: orig.height_scale,
                 });
             }
         }
@@ -516,6 +538,19 @@ impl HangarState {
         placed_parts[0].attach_mode = snap.attach_mode;
         placed_parts[0].local_offset = snap.local_offset;
         placed_parts[0].symmetry_count = sym;
+        // `snap` was computed for a catalog-size root part; re-seat it if the held tank is scaled.
+        let parent = self.blueprint.parts.iter().find(|p| p.uid == snap.parent_uid);
+        let parent = parent.and_then(|p| Some((catalog.part(&p.part_id)?, p)));
+        if let (Some((pd, p)), Some(cd)) = (parent, catalog.part(&placed_parts[0].part_id)) {
+            let (ps, cs) = (p.scale_for(pd), placed_parts[0].scale_for(cd));
+            placed_parts[0].local_offset = rescale_attach_offset(
+                snap.local_offset,
+                snap.attach_mode,
+                [0.0; 3],
+                (pd, ps, ps),
+                (cd, PartScale::UNIT, cs),
+            );
+        }
         if self.held_rotation_deg != [0.0, 0.0, 0.0] {
             let extra_quat = Self::euler_deg_to_quat(self.held_rotation_deg);
             for (idx, p) in placed_parts.iter_mut().enumerate() {

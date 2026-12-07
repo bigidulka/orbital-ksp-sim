@@ -8,15 +8,19 @@
 //! - Seamless true-tangent central-difference vertex normals across patch & cube-face edges,
 //!   deeper T-junction skirts, real `TerrainSample` + `BiomePalette` shading, and deterministic
 //!   close-range 3D boulders/scatters (`ScatterDef`) strictly excluded from `FlattenSite` radius.
+//! - Non-blocking rebuilds: the first mesh of a body is built synchronously (never a blank planet);
+//!   every later cache miss is built on one reusable background worker thread while the previous
+//!   mesh is re-projected into the current floating-origin frame, then swapped in seamlessly.
 
 use crate::scene::MeshVertex;
 use bytemuck::{Pod, Zeroable};
-use glam::{DMat3, DVec3, Quat, Vec3};
+use glam::{DMat3, DVec3, Mat3, Quat, Vec3};
 use sim_core::{terrain_height_at, terrain_sample_at, TerrainSample};
 use sim_data::{BodyDef, TerrainMod};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::{mpsc, Arc};
 
 pub const FACE_POS_X: u8 = 0;
 pub const FACE_NEG_X: u8 = 1;
@@ -30,6 +34,17 @@ pub const DEFAULT_SPLIT_FACTOR: f64 = 2.4;
 
 /// Maximum deterministic close-range surface scatter instances emitted per frame.
 pub const MAX_SCATTER_INSTANCES: usize = 1200;
+
+/// Close-range boulder tiers `(lattice cell m, reach m, min size m, max size m, occupancy)`:
+/// small rocks around the lander, medium boulders, and sparse hero blocks out to 1.2 km.
+const CLOSE_BOULDER_TIERS: [(f64, f64, f32, f32, f64); 3] = [
+    (14.0, 170.0, 0.25, 0.85, 0.80),
+    (52.0, 560.0, 0.90, 2.80, 0.68),
+    (180.0, 1200.0, 3.20, 9.00, 0.50),
+];
+
+/// Camera height above ground below which the close-range boulder tiers are generated.
+const CLOSE_BOULDER_MAX_AGL_M: f64 = 1_500.0;
 
 /// Encoded terrain material class (`12`) stored in `MeshVertex.color[3]` (`12.0` -> regolith/ground).
 pub const TERRAIN_MAT_CLASS: f32 = 12.0;
@@ -74,7 +89,8 @@ pub struct QuadtreeRenderData {
     pub indices: Vec<u32>,
     /// Non-indexed `MeshVertex` fallback (with `color[3] = TERRAIN_MAT_CLASS`) if needed.
     pub fallback_mesh_vertices: Vec<MeshVertex>,
-    /// Deterministic boulders / crystals within 2500 m of camera (`<= 1200` instances).
+    /// Deterministic boulders / crystals: small, medium & hero tiers within 1.2 km plus TOML
+    /// scatters out to 2500 m of the camera (`<= 1200` instances, never inside `FlattenSite`).
     pub boulder_transforms: Vec<BoulderInstance>,
 }
 
@@ -466,16 +482,223 @@ struct CachedBfBoulder {
     mat_kind: u8,
 }
 
-struct CachedQuadtreeEntry {
+/// Structural identity of a build request. Any change (another body, different caller LOD settings
+/// or launch-pad frame) forces a synchronous rebuild instead of re-projecting an unrelated mesh.
+#[derive(Debug, Clone, PartialEq)]
+struct BuildSignature {
+    body_id: String,
+    radius_m: f64,
+    terrain_seed: Option<u64>,
+    pad_dir_bits: [u64; 3],
+    max_depth: u8,
+    grid_res: usize,
+    max_leaves: usize,
+}
+
+/// Everything a (foreground or background) patch build needs besides the `BodyDef` itself.
+#[derive(Debug, Clone)]
+struct BuildSpec {
     key: QuadtreeCacheKey,
+    signature: BuildSignature,
+    pad_dir: DVec3,
+    /// Body-fixed camera position the LOD selection & horizon culling are computed for.
+    cam_bf: DVec3,
+    cam_agl_m: f64,
+    /// Body-fixed anchor (vessel position at request time) the f32 vertices are relative to.
     anchor_bf: DVec3,
+}
+
+struct CachedQuadtreeEntry {
+    spec: BuildSpec,
     bf_verts: Vec<CachedBfVert>,
     indices: Vec<u32>,
     bf_boulders: Vec<CachedBfBoulder>,
 }
 
+impl CachedQuadtreeEntry {
+    /// `true` while this mesh (built for an earlier camera position) still covers the camera well
+    /// enough to be re-projected for the few frames the background worker needs: identical build
+    /// signature, the current horizon still inside the culling margin the mesh was built with, and
+    /// the camera has neither drifted out of nor dived below the densely tessellated zone.
+    fn can_stand_in_for(&self, signature: &BuildSignature, cam_bf: DVec3, cam_agl_m: f64) -> bool {
+        if self.spec.signature != *signature {
+            return false;
+        }
+        let radius = signature.radius_m.max(1.0);
+        let horizon = |cam: DVec3| (radius / cam.length().max(radius)).clamp(-1.0, 1.0).acos();
+        let built_dir = self.spec.cam_bf.normalize_or(DVec3::X);
+        let lateral_rad = built_dir.dot(cam_bf.normalize_or(DVec3::X)).clamp(-1.0, 1.0).acos();
+        horizon(cam_bf) + lateral_rad <= horizon(self.spec.cam_bf) + 0.06
+            && lateral_rad * radius <= (0.9 * self.spec.cam_agl_m).max(300.0)
+            && cam_agl_m >= 0.5 * self.spec.cam_agl_m - 60.0
+    }
+}
+
+struct BuildJob {
+    generation: u64,
+    body: Arc<BodyDef>,
+    spec: BuildSpec,
+}
+
+/// Handle to the single reusable background patch-builder thread of this (render) thread.
+struct PatchBuilder {
+    jobs: mpsc::Sender<BuildJob>,
+    done: mpsc::Receiver<(u64, CachedQuadtreeEntry)>,
+    busy: bool,
+}
+
+fn spawn_patch_builder() -> Option<PatchBuilder> {
+    let (jobs, job_rx) = mpsc::channel::<BuildJob>();
+    let (done_tx, done) = mpsc::channel::<(u64, CachedQuadtreeEntry)>();
+    std::thread::Builder::new()
+        .name("cdlod-patch-builder".to_string())
+        .spawn(move || {
+            // Exits cleanly when the owning thread drops its `Sender` (or stops listening).
+            while let Ok(job) = job_rx.recv() {
+                let entry = build_cached_entry(&job.body, job.spec);
+                if done_tx.send((job.generation, entry)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some(PatchBuilder { jobs, done, busy: false })
+}
+
+/// Counters describing how this thread's CDLOD cache has been served (diagnostics & tests).
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QuadtreeBuildStats {
+    /// Blocking builds on the calling thread (first frame of a body, teleports, config changes).
+    pub sync_builds: u64,
+    /// Rebuild jobs handed to the background worker.
+    pub async_dispatches: u64,
+    /// Finished background meshes swapped into the cache.
+    pub async_swaps: u64,
+    /// Frames served by re-projecting the previous mesh while the worker was building.
+    pub reprojected_frames: u64,
+}
+
+struct QuadtreeState {
+    entry: Option<CachedQuadtreeEntry>,
+    builder: Option<PatchBuilder>,
+    /// Bumped by every synchronous build so late results of superseded jobs are discarded.
+    generation: u64,
+    stats: QuadtreeBuildStats,
+}
+
+impl QuadtreeState {
+    /// Swap in a mesh the background worker has finished (if it is not superseded).
+    fn poll_builder(&mut self) {
+        let Some(builder) = self.builder.as_mut() else {
+            return;
+        };
+        let mut worker_gone = false;
+        loop {
+            match builder.done.try_recv() {
+                Ok((generation, entry)) => {
+                    builder.busy = false;
+                    if generation == self.generation {
+                        self.entry = Some(entry);
+                        self.stats.async_swaps += 1;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    worker_gone = true;
+                    break;
+                }
+            }
+        }
+        if worker_gone {
+            self.builder = None;
+        }
+    }
+
+    /// Hand a rebuild to the background worker (spawned lazily, one job in flight at a time).
+    /// Returns `false` only when no worker is available, so the caller builds synchronously.
+    fn dispatch(&mut self, body: &BodyDef, spec: &BuildSpec) -> bool {
+        if self.builder.is_none() {
+            self.builder = spawn_patch_builder();
+        }
+        let Some(builder) = self.builder.as_mut() else {
+            return false;
+        };
+        if builder.busy {
+            return true;
+        }
+        let job = BuildJob {
+            generation: self.generation,
+            body: Arc::new(body.clone()),
+            spec: spec.clone(),
+        };
+        if builder.jobs.send(job).is_err() {
+            self.builder = None;
+            return false;
+        }
+        builder.busy = true;
+        self.stats.async_dispatches += 1;
+        true
+    }
+}
+
 thread_local! {
-    static QUADTREE_CACHE: RefCell<Option<CachedQuadtreeEntry>> = const { RefCell::new(None) };
+    static QUADTREE_STATE: RefCell<QuadtreeState> = const {
+        RefCell::new(QuadtreeState {
+            entry: None,
+            builder: None,
+            generation: 0,
+            stats: QuadtreeBuildStats {
+                sync_builds: 0,
+                async_dispatches: 0,
+                async_swaps: 0,
+                reprojected_frames: 0,
+            },
+        })
+    };
+    static SHADING_FRAME: Cell<Option<SurfaceShadingFrame>> = const { Cell::new(None) };
+}
+
+/// Snapshot of this thread's CDLOD cache counters.
+#[allow(dead_code)]
+pub fn quadtree_build_stats() -> QuadtreeBuildStats {
+    QUADTREE_STATE.with(|cell| cell.borrow().stats)
+}
+
+/// Exact body-fixed shading frame for `planet_surface.frag`, derived in f64 so procedural craters,
+/// regolith and waves neither swim (f32 spin angle) nor collapse (float hashes) on 600 km worlds:
+/// `body_pos_m = lattice_hi + lattice_lo + bf_from_local * render_pos`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceShadingFrame {
+    /// Rotation from floating-origin render space into the body-fixed frame.
+    pub bf_from_local: Mat3,
+    /// Body-fixed render origin snapped down to the 4096 m lattice (exactly representable in f32).
+    pub lattice_hi: Vec3,
+    /// Remainder of the body-fixed render origin inside its lattice cell, in `[0, 4096)` m.
+    pub lattice_lo: Vec3,
+}
+
+impl SurfaceShadingFrame {
+    /// Edge of the shading lattice in metres (every procedural cell size is a power of two below it).
+    pub const LATTICE_M: f64 = 4096.0;
+
+    pub fn from_body_frame(bf_from_local: DMat3, origin_bf: DVec3) -> Self {
+        let hi = (origin_bf / Self::LATTICE_M).floor() * Self::LATTICE_M;
+        Self {
+            bf_from_local: Mat3::from_cols(
+                bf_from_local.x_axis.as_vec3(),
+                bf_from_local.y_axis.as_vec3(),
+                bf_from_local.z_axis.as_vec3(),
+            ),
+            lattice_hi: hi.as_vec3(),
+            lattice_lo: (origin_bf - hi).as_vec3(),
+        }
+    }
+}
+
+/// Shading frame of the most recent quadtree build on this thread (`None` before the first one).
+pub fn latest_surface_shading_frame() -> Option<SurfaceShadingFrame> {
+    SHADING_FRAME.with(Cell::get)
 }
 
 fn make_cache_key(
@@ -642,22 +865,61 @@ fn build_quadtree_internal(
         max_leaves
     };
 
-    let cache_key = make_cache_key(body, cam_body_fixed, eff_max_depth, res, eff_max_leaves);
+    let spec = BuildSpec {
+        key: make_cache_key(body, cam_body_fixed, eff_max_depth, res, eff_max_leaves),
+        signature: BuildSignature {
+            body_id: body.id.clone(),
+            radius_m: body.radius_m,
+            terrain_seed: body.terrain.as_ref().map(|t| t.seed),
+            pad_dir_bits: pad_dir.to_array().map(f64::to_bits),
+            max_depth,
+            grid_res: res,
+            max_leaves,
+        },
+        pad_dir,
+        cam_bf: cam_body_fixed,
+        cam_agl_m: cam_alt_agl,
+        anchor_bf: body_rot_inv * vessel_pos_w,
+    };
     let bf_to_local_d = world_to_local * body_rot_mat;
-    let bf_to_local_f = glam::Mat3::from_cols(
+    let bf_to_local_f = Mat3::from_cols(
         bf_to_local_d.x_axis.as_vec3(),
         bf_to_local_d.y_axis.as_vec3(),
         bf_to_local_d.z_axis.as_vec3(),
     );
     let bf_to_local_q = Quat::from_mat3(&bf_to_local_f);
+    SHADING_FRAME.with(|frame| {
+        frame.set(Some(SurfaceShadingFrame::from_body_frame(
+            bf_to_local_d.transpose(),
+            spec.anchor_bf,
+        )));
+    });
 
-    let cached = QUADTREE_CACHE.with(|cell| {
-        let borrow = cell.borrow();
-        let entry = borrow.as_ref()?;
-        if entry.key != cache_key {
-            return None;
+    QUADTREE_STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.poll_builder();
+        let exact = state
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.spec.key == spec.key && e.spec.signature == spec.signature);
+        if !exact {
+            // Same body & settings and the previous mesh still covers the view: rebuild off-thread
+            // and keep rendering the previous mesh re-projected into this frame (zero stall).
+            let stand_in = state
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.can_stand_in_for(&spec.signature, spec.cam_bf, spec.cam_agl_m));
+            if stand_in && state.dispatch(body, &spec) {
+                state.stats.reprojected_frames += 1;
+            } else {
+                // First frame of a body / teleport / settings change: build once, right now.
+                state.generation += 1;
+                state.stats.sync_builds += 1;
+                state.entry = Some(build_cached_entry(body, spec));
+            }
         }
-        Some(project_cached_entry(
+        let entry = state.entry.as_ref().expect("quadtree cache entry was just ensured");
+        project_cached_entry(
             entry,
             body_rot_mat,
             vessel_pos_w,
@@ -665,19 +927,26 @@ fn build_quadtree_internal(
             bf_to_local_f,
             bf_to_local_q,
             include_scatters,
-        ))
-    });
-    if let Some(data) = cached {
-        return data;
-    }
+        )
+    })
+}
+
+/// Pure patch build (no thread-local state): LOD leaf selection, PQS sampling, seamless normals,
+/// skirts and deterministic scatters. Runs on the caller for the first mesh of a body and on the
+/// `cdlod-patch-builder` worker for every later rebuild.
+fn build_cached_entry(body: &BodyDef, spec: BuildSpec) -> CachedQuadtreeEntry {
+    let res = spec.key.grid_res;
+    let pad_dir = spec.pad_dir;
+    let cam_body_fixed = spec.cam_bf;
+    let anchor_bf = spec.anchor_bf;
 
     let leaves = select_lod_leaves_for_body(
         Some(body),
         pad_dir,
         cam_body_fixed,
         body.radius_m,
-        eff_max_depth,
-        eff_max_leaves,
+        spec.key.max_depth,
+        spec.key.max_leaves,
         DEFAULT_SPLIT_FACTOR,
     );
 
@@ -688,8 +957,20 @@ fn build_quadtree_internal(
     let mut indices: Vec<u32> = Vec::with_capacity(leaves.len() * idx_per_patch);
     let mut bf_boulders: Vec<CachedBfBoulder> = Vec::new();
 
-    let anchor_bf = body_rot_inv * vessel_pos_w;
     let flatten_excl_m = flatten_site_exclusion_m(body);
+
+    // Close-range small / medium / hero boulder tiers claim their share of the instance budget
+    // first (they sit right around the lander); TOML leaf scatters fill the remainder out to 2.5 km.
+    if spec.cam_agl_m < CLOSE_BOULDER_MAX_AGL_M {
+        generate_close_range_boulders(
+            body,
+            pad_dir,
+            flatten_excl_m,
+            cam_body_fixed,
+            anchor_bf,
+            &mut bf_boulders,
+        );
+    }
 
     let mut grid_pos_bf_rel = vec![Vec3::ZERO; side * side];
     let mut grid_dir_bf = vec![DVec3::X; side * side];
@@ -773,7 +1054,7 @@ fn build_quadtree_internal(
             &grid_meta,
         );
 
-        // 5. Deterministic close-range 3D boulders / surface scatter within 2500 m of camera
+        // 5. Deterministic TOML leaf scatters within 2500 m of camera
         if bf_boulders.len() < MAX_SCATTER_INSTANCES {
             generate_leaf_scatters(
                 body,
@@ -787,24 +1068,12 @@ fn build_quadtree_internal(
         }
     }
 
-    let entry = CachedQuadtreeEntry {
-        key: cache_key,
-        anchor_bf,
+    CachedQuadtreeEntry {
+        spec,
         bf_verts,
         indices,
         bf_boulders,
-    };
-    let result = project_cached_entry(
-        &entry,
-        body_rot_mat,
-        vessel_pos_w,
-        world_to_local,
-        bf_to_local_f,
-        bf_to_local_q,
-        include_scatters,
-    );
-    QUADTREE_CACHE.with(|cell| *cell.borrow_mut() = Some(entry));
-    result
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -813,11 +1082,11 @@ fn project_cached_entry(
     body_rot_mat: DMat3,
     vessel_pos_w: DVec3,
     world_to_local: DMat3,
-    bf_to_local_f: glam::Mat3,
+    bf_to_local_f: Mat3,
     bf_to_local_q: Quat,
     include_scatters: bool,
 ) -> QuadtreeRenderData {
-    let anchor_w = body_rot_mat * entry.anchor_bf;
+    let anchor_w = body_rot_mat * entry.spec.anchor_bf;
     let anchor_rel_local = (world_to_local * (anchor_w - vessel_pos_w)).as_vec3();
 
     let mut vertices = Vec::with_capacity(entry.bf_verts.len());
@@ -947,6 +1216,181 @@ fn scatter_style_to_mat_kind(style: &str) -> u8 {
         "ice_crystal" => 2,
         "boulder" => 3,
         _ => 0, // basalt / rock
+    }
+}
+
+/// Varied small / medium / hero boulders within 1.2 km of the camera.
+///
+/// Instances live on body-fixed 3D lattices (one lattice per tier) sliced by the datum sphere, so a
+/// rock keeps its exact position, size and tint no matter how the quadtree re-splits around it or
+/// which thread builds the patch. Rocks cluster into boulder fields, thicken on crater-rim ejecta,
+/// scale in smoothly at the edge of their tier, and are strictly excluded from `FlattenSite`,
+/// oceans and slopes steeper than the body's primary `ScatterDef` allows.
+fn generate_close_range_boulders(
+    body: &BodyDef,
+    pad_dir: DVec3,
+    flatten_excl_m: f64,
+    cam_body_fixed: DVec3,
+    anchor_bf: DVec3,
+    out: &mut Vec<CachedBfBoulder>,
+) {
+    let Some(profile) = body.terrain.as_ref() else {
+        return;
+    };
+    // Bodies without any scatter definition opt out of surface rocks entirely.
+    let Some(base) = profile.scatters.first() else {
+        return;
+    };
+    let radius = body.radius_m;
+    let cam_dir = cam_body_fixed.normalize_or(DVec3::X);
+    let centre = (cam_dir * radius).to_array();
+    let max_cos_slope = base.max_slope_deg.clamp(5.0, 80.0).to_radians().cos();
+    let base_kind = scatter_style_to_mat_kind(&base.style);
+
+    // Walk the two lattice axes most tangent to the ground and solve the third on the datum sphere.
+    let abs_dir = cam_dir.abs();
+    let axis = if abs_dir.x >= abs_dir.y && abs_dir.x >= abs_dir.z {
+        0
+    } else if abs_dir.y >= abs_dir.z {
+        1
+    } else {
+        2
+    };
+    let (ua, va) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+
+    for (tier, &(cell, reach, size_min, size_max, occupancy)) in CLOSE_BOULDER_TIERS.iter().enumerate() {
+        let pad_excl = flatten_excl_m.max(base.min_pad_dist_m);
+        let tier_seed = splitmix64(profile.seed ^ 0xB0A1_DE25_7E11_A7C3 ^ ((tier as u64 + 1) << 56));
+        let cell_range = |c: f64| (((c - reach) / cell).floor() as i64, ((c + reach) / cell).floor() as i64);
+        let (u_lo, u_hi) = cell_range(centre[ua]);
+        let (v_lo, v_hi) = cell_range(centre[va]);
+        for iu in u_lo..=u_hi {
+            for iv in v_lo..=v_hi {
+                let pu = (iu as f64 + 0.5) * cell;
+                let pv = (iv as f64 + 0.5) * cell;
+                let w2 = radius * radius - pu * pu - pv * pv;
+                if w2 <= 0.0 {
+                    continue;
+                }
+                let iw_mid = (w2.sqrt().copysign(centre[axis]) / cell).floor() as i64;
+                for iw in (iw_mid - 2)..=(iw_mid + 2) {
+                    if out.len() >= MAX_SCATTER_INSTANCES {
+                        return;
+                    }
+                    let mut idx = [0_i64; 3];
+                    idx[ua] = iu;
+                    idx[va] = iv;
+                    idx[axis] = iw;
+                    let lattice_hash = |i: [i64; 3]| {
+                        splitmix64(
+                            tier_seed
+                                ^ (i[0] as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ (i[1] as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                                ^ (i[2] as u64).wrapping_mul(0x1656_67B1_9E37_79F9),
+                        )
+                    };
+                    let h0 = lattice_hash(idx);
+                    let h1 = splitmix64(h0);
+                    let h2 = splitmix64(h1);
+                    let pos = DVec3::new(
+                        (idx[0] as f64 + hash_u01(h0)) * cell,
+                        (idx[1] as f64 + hash_u01(h1)) * cell,
+                        (idx[2] as f64 + hash_u01(h2)) * cell,
+                    );
+                    // Exactly one lattice layer hugs the datum sphere
+                    let r = pos.length();
+                    if (r - radius).abs() >= 0.5 * cell {
+                        continue;
+                    }
+                    let dir_bf = pos / r;
+                    let ground_dist_m = (dir_bf - cam_dir).length() * radius;
+                    if ground_dist_m >= reach {
+                        continue;
+                    }
+                    // Strictly exclude the launch-site FlattenSite / pad clearance radius
+                    if pad_excl > 0.0 {
+                        let pad_arc_m = dir_bf.dot(pad_dir).clamp(-1.0, 1.0).acos() * radius;
+                        if pad_arc_m < pad_excl + size_max as f64 {
+                            continue;
+                        }
+                    }
+
+                    let sample = terrain_sample_at(body, dir_bf, pad_dir);
+                    if sample.ocean_depth_m > 0.0
+                        || sample.height_m < base.min_alt_m
+                        || sample.height_m > base.max_alt_m
+                    {
+                        continue;
+                    }
+                    // Boulder fields (coarse 4-cell clusters) + extra blocks on crater-rim ejecta
+                    let h3 = splitmix64(h2);
+                    let field = hash_u01(lattice_hash([idx[0] >> 2, idx[1] >> 2, idx[2] >> 2]) ^ 0x5851_F42D);
+                    let chance = occupancy * (0.30 + 1.25 * field) + 0.45 * sample.crater_rim as f64;
+                    if hash_u01(h3) >= chance {
+                        continue;
+                    }
+
+                    let up_bf = dir_bf.as_vec3().normalize_or(Vec3::Y);
+                    let n_bf = if tier == 0 {
+                        up_bf
+                    } else {
+                        compute_seamless_terrain_normal(body, dir_bf, pad_dir, 4.0).as_vec3()
+                    };
+                    if n_bf.dot(up_bf) < max_cos_slope {
+                        continue;
+                    }
+
+                    // Smooth scale-in over the outer 30 % of the tier so rocks never pop
+                    let fade_t = ((reach - ground_dist_m) / (0.3 * reach)).clamp(0.0, 1.0) as f32;
+                    let fade = fade_t * fade_t * (3.0 - 2.0 * fade_t);
+                    let h4 = splitmix64(h3);
+                    let h5 = splitmix64(h4);
+                    let h6 = splitmix64(h5);
+                    let unit = |h: u64| hash_u01(h) as f32;
+                    let size = (size_min + (size_max - size_min) * unit(h4).powf(2.2)) * fade;
+                    if size < 0.06 {
+                        continue;
+                    }
+                    // Hero blocks are squat tilted slabs, smaller rocks are chunkier
+                    let (flat_lo, flat_span, lean_max) = if tier == 2 {
+                        (0.42, 0.38, 0.22)
+                    } else {
+                        (0.55, 0.55, 0.10)
+                    };
+                    let scale = Vec3::new(
+                        size * (0.78 + 0.44 * unit(h5)),
+                        size * (flat_lo + flat_span * unit(h6)),
+                        size * (0.78 + 0.44 * unit(h5 ^ h6)),
+                    );
+                    let yaw = unit(h4 ^ h1) * std::f32::consts::TAU;
+                    let lean = (unit(h6 ^ h2) - 0.5) * 2.0 * lean_max;
+                    let rot_bf = (Quat::from_rotation_arc(Vec3::Y, n_bf)
+                        * Quat::from_rotation_y(yaw)
+                        * Quat::from_rotation_x(lean))
+                    .normalize();
+
+                    // Sink the base ~20 % into the regolith so rocks never float on slopes
+                    let pos_settled = dir_bf * (radius + sample.height_m - (scale.y * 0.20) as f64);
+                    let tint = (0.78 + 0.36 * unit(h3 ^ h5)) * if tier == 0 { 1.06 } else { 1.0 };
+                    let c = base.color_tint;
+                    out.push(CachedBfBoulder {
+                        rel_bf: (pos_settled - anchor_bf).as_vec3().to_array(),
+                        scale,
+                        rot_bf,
+                        color: [
+                            (c[0] * tint).clamp(0.04, 0.96),
+                            (c[1] * tint).clamp(0.04, 0.96),
+                            (c[2] * tint).clamp(0.04, 0.96),
+                        ],
+                        mat_kind: if tier == 2 && base_kind == 0 { 3 } else { base_kind },
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1340,5 +1784,189 @@ mod tests {
             let arc_m = world_p.normalize().dot(DVec3::X).clamp(-1.0, 1.0).acos() * terran.radius_m;
             assert!(arc_m >= 1800.0, "boulder spawned inside KSC FlattenSite at {arc_m:.1} m!");
         }
+    }
+    /// Low-altitude Selene request over body-fixed direction `dir` (identity rotation & local frame).
+    fn selene_close_build(selene: &BodyDef, dir: DVec3, agl_m: f64) -> (DVec3, QuadtreeRenderData) {
+        let dir = dir.normalize();
+        let vessel_pos = dir * (selene.radius_m + terrain_height_at(selene, dir, DVec3::X) + agl_m);
+        let data = build_quadtree_surface_mesh_and_scatters(
+            selene, DVec3::X, DMat3::IDENTITY, vessel_pos, DMat3::IDENTITY, Vec3::ZERO, 9, 8, 40,
+        );
+        (vessel_pos, data)
+    }
+
+    #[test]
+    fn first_build_is_synchronous_then_same_body_misses_rebuild_on_the_background_worker() {
+        let catalog = load_catalog();
+        let selene = catalog.body("selene").unwrap();
+
+        // 1. First frame of a body: built right here, never a blank planet
+        let (pos_a, mesh_a) = selene_close_build(selene, DVec3::new(1.0, 0.02, 0.01), 80.0);
+        assert!(!mesh_a.vertices.is_empty() && !mesh_a.indices.is_empty());
+        let stats = quadtree_build_stats();
+        assert_eq!((stats.sync_builds, stats.async_dispatches, stats.async_swaps), (1, 0, 0));
+
+        // 2. Same body, camera ~170 m further along the surface -> cache miss handled off-thread:
+        //    the call returns the previous mesh re-projected into the new floating-origin frame.
+        let dir_b = DVec3::new(1.0, 0.02, 0.01).normalize() + DVec3::new(0.0, 0.0, 170.0 / selene.radius_m);
+        let (pos_b, mesh_b) = selene_close_build(selene, dir_b, 80.0);
+        let stats = quadtree_build_stats();
+        assert_eq!(stats.sync_builds, 1, "a same-body cache miss must not rebuild on the calling thread");
+        assert_eq!((stats.async_dispatches, stats.reprojected_frames), (1, 1));
+        assert_eq!(mesh_b.vertices.len(), mesh_a.vertices.len());
+        assert_eq!(mesh_b.indices, mesh_a.indices);
+        for (va, vb) in mesh_a.vertices.iter().zip(&mesh_b.vertices).step_by(37) {
+            // Identical body-fixed surface points, expressed relative to the two vessel positions
+            let world_a = pos_a + Vec3::from_array(va.pos).as_dvec3();
+            let world_b = pos_b + Vec3::from_array(vb.pos).as_dvec3();
+            assert!((world_a - world_b).length() < 0.05, "re-projection drifted: {world_a} vs {world_b}");
+        }
+
+        // 3. The worker finishes off-thread and its mesh is swapped in on a later frame
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mesh_c = loop {
+            let (_, mesh) = selene_close_build(selene, dir_b, 80.0);
+            if quadtree_build_stats().async_swaps >= 1 {
+                break mesh;
+            }
+            assert!(std::time::Instant::now() < deadline, "background CDLOD build never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let stats = quadtree_build_stats();
+        assert_eq!((stats.sync_builds, stats.async_dispatches, stats.async_swaps), (1, 1, 1));
+        assert!(!mesh_c.vertices.is_empty());
+        // The swapped-in mesh is exactly what a synchronous build for that camera produces
+        let reference = std::thread::spawn({
+            let selene = selene.clone();
+            move || selene_close_build(&selene, dir_b, 80.0).1
+        })
+        .join()
+        .unwrap();
+        assert_eq!(mesh_c.indices, reference.indices);
+        assert_eq!(mesh_c.vertices.len(), reference.vertices.len());
+        for (vc, vr) in mesh_c.vertices.iter().zip(&reference.vertices) {
+            assert!((Vec3::from_array(vc.pos) - Vec3::from_array(vr.pos)).length() < 1e-3);
+        }
+        // Cache hit afterwards: no further work of any kind
+        let _ = selene_close_build(selene, dir_b, 80.0);
+        assert_eq!(quadtree_build_stats(), stats);
+
+        // 4. Teleport to the far side: the old mesh cannot stand in -> one synchronous build
+        let (_, far_mesh) = selene_close_build(selene, DVec3::new(-1.0, 0.1, 0.0), 80.0);
+        assert!(!far_mesh.vertices.is_empty());
+        let stats = quadtree_build_stats();
+        assert_eq!((stats.sync_builds, stats.async_dispatches), (2, 1));
+        let nearest = far_mesh
+            .vertices
+            .iter()
+            .map(|v| Vec3::from_array(v.pos).length())
+            .fold(f32::INFINITY, f32::min);
+        assert!(nearest < 400.0, "terrain missing under the teleported camera ({nearest} m)");
+    }
+
+    #[test]
+    fn close_range_boulder_tiers_are_varied_lod_independent_and_capped() {
+        let catalog = load_catalog();
+        let selene = catalog.body("selene").unwrap().clone();
+        let dir = DVec3::new(0.6, 0.5, -0.62).normalize();
+        // Two independent threads (separate caches) at different heights over the same ground point
+        let build = |agl: f64| {
+            let selene = selene.clone();
+            std::thread::spawn(move || selene_close_build(&selene, dir, agl)).join().unwrap()
+        };
+        let (pos_low, low) = build(40.0);
+        let (pos_high, high) = build(420.0);
+        let (pos_again, again) = build(40.0);
+
+        assert!(low.boulder_transforms.len() <= MAX_SCATTER_INSTANCES);
+        assert!(low.boulder_transforms.len() >= 150, "only {} close-range boulders", low.boulder_transforms.len());
+        let sizes: Vec<f32> = low.boulder_transforms.iter().map(|b| b.scale.max_element()).collect();
+        let (small, medium, hero) = (
+            sizes.iter().filter(|s| **s < 1.0).count(),
+            sizes.iter().filter(|s| (1.0..3.4).contains(*s)).count(),
+            sizes.iter().filter(|s| **s >= 3.4).count(),
+        );
+        assert!(small >= 40 && medium >= 20 && hero >= 3, "tiers: {small} small / {medium} medium / {hero} hero");
+        for b in &low.boulder_transforms {
+            assert!(b.scale.min_element() > 0.0 && b.scale.is_finite());
+            assert!((b.rot_quat.length() - 1.0).abs() < 1e-3);
+            assert!(b.pos_rel_m.length() < 2_700.0);
+            assert!(b.color.iter().all(|c| (0.0..=1.0).contains(c)) && b.mat_kind <= 3);
+        }
+
+        // Deterministic: an identical request on a fresh thread reproduces every instance
+        assert_eq!(again.boulder_transforms.len(), low.boulder_transforms.len());
+        for (a, b) in low.boulder_transforms.iter().zip(&again.boulder_transforms) {
+            assert!((pos_low + a.pos_rel_m.as_dvec3() - pos_again - b.pos_rel_m.as_dvec3()).length() < 1e-3);
+            assert_eq!(a.scale, b.scale);
+        }
+
+        // LOD-independent: lattice hero blocks (`mat_kind == 3` on basalt worlds) near the sub-camera
+        // point keep their body-fixed spot and size when the quadtree is rebuilt for a higher camera
+        let ground = pos_low - dir * 40.0;
+        let heroes_low: Vec<_> = low
+            .boulder_transforms
+            .iter()
+            .filter(|b| b.mat_kind == 3)
+            .map(|b| (pos_low + b.pos_rel_m.as_dvec3(), b.scale))
+            .filter(|(p, _)| (*p - ground).length() < 600.0)
+            .collect();
+        assert!(!heroes_low.is_empty());
+        for (p, scale) in &heroes_low {
+            let twin = high
+                .boulder_transforms
+                .iter()
+                .find(|b| (pos_high + b.pos_rel_m.as_dvec3() - *p).length() < 0.05);
+            let twin = twin.unwrap_or_else(|| panic!("hero boulder at {p} vanished after an LOD change"));
+            assert!((twin.scale - *scale).length() < 1e-3);
+        }
+
+        // Launch-site world: nothing spawns inside the FlattenSite even when hovering at its edge
+        let terran = catalog.body("terran").unwrap();
+        let edge_dir = DVec3::new(1.0, 0.0, -1_950.0 / terran.radius_m).normalize();
+        let edge_pos = edge_dir * (terran.radius_m + terrain_height_at(terran, edge_dir, DVec3::X) + 30.0);
+        let td = build_quadtree_surface_mesh_and_scatters(
+            terran, DVec3::X, DMat3::IDENTITY, edge_pos, DMat3::IDENTITY, Vec3::ZERO, 9, 8, 64,
+        );
+        for b in &td.boulder_transforms {
+            let world_p = edge_pos + b.pos_rel_m.as_dvec3();
+            let arc_m = world_p.normalize().dot(DVec3::X).clamp(-1.0, 1.0).acos() * terran.radius_m;
+            assert!(arc_m >= 1800.0, "boulder spawned inside KSC FlattenSite at {arc_m:.1} m!");
+        }
+    }
+
+    #[test]
+    fn shading_frame_reconstructs_exact_body_fixed_positions() {
+        let catalog = load_catalog();
+        let selene = catalog.body("selene").unwrap();
+        // Rotated planet + tilted local frame, vessel far from the lattice origin
+        let rot = DMat3::from_rotation_y(1.234_567);
+        let world_to_local = DMat3::from_rotation_z(0.4) * DMat3::from_rotation_x(-0.9);
+        let dir_bf = DVec3::new(-0.52, 0.31, 0.79).normalize();
+        let pos_bf = dir_bf * (selene.radius_m + terrain_height_at(selene, dir_bf, DVec3::X) + 55.0);
+        let vessel_pos_w = rot * pos_bf;
+        let data = build_quadtree_surface_mesh_and_scatters(
+            selene, DVec3::X, rot, vessel_pos_w, world_to_local, Vec3::ZERO, 9, 8, 40,
+        );
+        let frame = latest_surface_shading_frame().expect("frame stashed by the build");
+        for c in frame.lattice_hi.to_array() {
+            assert_eq!(c as f64 % SurfaceShadingFrame::LATTICE_M, 0.0);
+        }
+        let origin = frame.lattice_hi.as_dvec3() + frame.lattice_lo.as_dvec3();
+        assert!((origin - pos_bf).length() < 2e-3, "lattice origin off by {}", (origin - pos_bf).length());
+
+        // Every vertex maps back onto the PQS surface through the exact shader formula
+        let mut checked = 0;
+        for v in data.vertices.iter().step_by(53) {
+            let local = Vec3::from_array(v.pos);
+            if local.length() > 3_000.0 {
+                continue;
+            }
+            let bf = frame.lattice_hi.as_dvec3() + (frame.lattice_lo + frame.bf_from_local * local).as_dvec3();
+            let truth = rot.transpose() * (vessel_pos_w + world_to_local.transpose() * local.as_dvec3());
+            assert!((bf - truth).length() < 0.01, "shading position error {} m", (bf - truth).length());
+            checked += 1;
+        }
+        assert!(checked > 10);
     }
 }

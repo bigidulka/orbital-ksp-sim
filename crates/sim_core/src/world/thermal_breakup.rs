@@ -162,7 +162,7 @@ impl SimWorld {
                         let thermal_mass = if is_shield {
                             (def.dry_mass_kg * 120.0).max(12_000.0)
                         } else {
-                            (def.dry_mass_kg * 22.0).max(2_200.0)
+                            (def.dry_mass_kg * p.scale().dry_mass() * 22.0).max(2_200.0)
                         };
                         p.temperature_k = step_part_temperature(
                             p.temperature_k,
@@ -170,7 +170,7 @@ impl SimWorld {
                             0.0,
                             emiss,
                             thermal_mass,
-                            def.cross_section_m2,
+                            p.cross_section_m2(def),
                             dt,
                         );
                         max_temp = max_temp.max(p.temperature_k);
@@ -221,9 +221,10 @@ impl SimWorld {
             }
 
             let rep_pos = representative_windward_pos(p.vessel_pos, p.symmetry_count, v_hat_body);
-            let is_fin = def.dimensions.kind == ShapeKind::Fin;
-            let r_max = def.dimensions.max_radius().max(0.06);
-            let h = def.dimensions.height.max(0.05);
+            let dims = p.dimensions(def);
+            let is_fin = dims.kind == ShapeKind::Fin;
+            let r_max = dims.max_radius().max(0.06);
+            let h = dims.height.max(0.05);
 
             // Effective cross-section radius perpendicular to incoming airflow:
             // axial bodies project `r_max` nose-on and `r_max + 0.5*h*sin(theta)` broadside;
@@ -340,7 +341,7 @@ impl SimWorld {
             let thermal_mass = if pi.is_shield {
                 (def.dry_mass_kg * 120.0).max(12_000.0)
             } else {
-                (def.dry_mass_kg * 22.0).max(2_200.0)
+                (def.dry_mass_kg * p.scale().dry_mass() * 22.0).max(2_200.0)
             };
 
             p.temperature_k = step_part_temperature(
@@ -349,7 +350,7 @@ impl SimWorld {
                 aero.heat_flux_w_m2 * flux_factor,
                 pi.emissivity,
                 thermal_mass,
-                def.cross_section_m2,
+                p.cross_section_m2(def),
                 dt,
             );
             max_temp = max_temp.max(p.temperature_k);
@@ -520,6 +521,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -531,6 +534,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -542,6 +547,8 @@ mod tests {
                     symmetry_count: 4,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
             ],
@@ -627,6 +634,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 0.2,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -638,6 +647,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
                 PartInstance {
@@ -649,6 +660,8 @@ mod tests {
                     symmetry_count: 1,
                     stage_index: 0,
                     fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
                     local_rotation_deg: [0.0; 3],
                 },
             ],
