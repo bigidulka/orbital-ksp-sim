@@ -47,6 +47,37 @@ pub struct SoftParticle {
     pub params: [f32; 4],
 }
 
+/// Optional scene depth & lighting environment for soft depth-faded volumetric particles.
+/// Pass to [`ParticleGfx::draw_with_env`] or [`ParticleGfx::draw_with_depth`] so smoke, steam,
+/// and vapor clouds smoothly fade where they intersect opaque launchpad/rocket geometry and pick
+/// up incandescent under-lighting from active rocket engines.
+#[derive(Debug, Clone, Copy)]
+pub struct ParticleRenderEnv {
+    /// Dedicated resolved scene depth texture (`DEPTH_COMPONENT24`) from
+    /// `PostFxPipeline::resolved_depth_texture()`. When `None`, depth-fade is cleanly bypassed.
+    pub depth_tex: Option<glow::Texture>,
+    /// Camera clip planes `(near, far)` in meters used to linearize depth.
+    pub near_far: (f32, f32),
+    /// Active render target dimensions `(width, height)` in pixels.
+    pub viewport: (f32, f32),
+    /// Active engine nozzle / exhaust light position in local render coordinates.
+    pub engine_light_pos: Vec3,
+    /// Active engine exhaust HDR light RGB color (`Vec3::ZERO` when engines are off).
+    pub engine_light_color: Vec3,
+}
+
+impl Default for ParticleRenderEnv {
+    fn default() -> Self {
+        Self {
+            depth_tex: None,
+            near_far: (0.2, 2500.0),
+            viewport: (1.0, 1.0),
+            engine_light_pos: Vec3::ZERO,
+            engine_light_color: Vec3::ZERO,
+        }
+    }
+}
+
 /// Static 2-triangle unit quad covering `[-1, +1]` in XY.
 const UNIT_QUAD_VERTS: [[f32; 2]; 6] = [
     [-1.0, -1.0],
@@ -79,6 +110,7 @@ out vec3 v_cam_right;
 out vec3 v_cam_up;
 out vec3 v_cam_fwd;
 out float v_cam_dist;
+out float v_radius;
 
 vec3 safe_normalize(vec3 v, vec3 fallback) {
     float len2 = dot(v, v);
@@ -136,6 +168,7 @@ void main() {
     v_cam_up = up;
     v_cam_fwd = view_to_cam;
     v_cam_dist = cam_dist;
+    v_radius = max(a_radius, 0.01);
 
     gl_Position = u_view_proj * vec4(world_p, 1.0);
 }
@@ -151,19 +184,61 @@ in vec3 v_cam_right;
 in vec3 v_cam_up;
 in vec3 v_cam_fwd;
 in float v_cam_dist;
+in float v_radius;
 
 uniform sampler2D u_noise_tex;
+uniform sampler2D u_depth_tex;
+uniform int u_has_depth;
+uniform vec2 u_near_far;
+uniform vec2 u_viewport_size;
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
+uniform vec3 u_engine_light_pos;
+uniform vec3 u_engine_light_color;
 uniform float u_time_s;
 
 out vec4 frag_color;
+
+// Cancellation-free depth linearization matching PostFxPipeline (wide flight frustums)
+float linearize_depth(float d) {
+    float n = u_near_far.x;
+    float f = u_near_far.y;
+    return (n * f) / max(f * (1.0 - d) + n * d, 1e-5);
+}
+
+// Compute soft depth-fade against opaque scene geometry (eliminates hard flat quad intersections
+// on the launchpad concrete deck, umbilical tower, and rocket hull).
+float compute_depth_fade(float r2) {
+    if (u_has_depth == 0) {
+        return 1.0;
+    }
+    vec2 screen_uv = clamp(gl_FragCoord.xy / max(u_viewport_size, vec2(1.0)), vec2(0.0005), vec2(0.9995));
+    float scene_d = texture(u_depth_tex, screen_uv).r;
+    // Sky/far-plane background -> no solid intersection to fade against
+    if (scene_d >= 0.99985) {
+        return 1.0;
+    }
+    float scene_z = linearize_depth(scene_d);
+    float frag_z = linearize_depth(gl_FragCoord.z);
+    // Spherical billboard thickness offset pushes volumetric surface slightly toward camera
+    // proportionally to puff thickness at this UV coordinate
+    float sphere_half_thick = sqrt(max(0.0, 1.0 - r2)) * v_radius;
+    float delta_z = (scene_z - frag_z) + sphere_half_thick * 0.35;
+    float fade_dist = max(v_radius * 0.85, 0.15);
+    return smoothstep(0.0, fade_dist, delta_z);
+}
 
 // Henyey-Greenstein phase function (normalized-ish for volumetric silver lining)
 float hg_phase(float cos_theta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.04);
     return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
+}
+
+// Dual-lobe Henyey-Greenstein phase function: crisp forward silver-lining lobe (g_fwd)
+// plus soft back-scatter fill lobe (g_back) for photographic clouds & exhaust steam.
+float dual_lobe_hg(float cos_theta, float g_fwd, float g_back, float w_fwd) {
+    return mix(hg_phase(cos_theta, g_back), hg_phase(cos_theta, g_fwd), w_fwd);
 }
 
 vec2 rotate2d(vec2 p, float a) {
@@ -189,6 +264,12 @@ void main() {
         discard;
     }
 
+    // Soft depth-fade against opaque scene geometry (bypassed when u_has_depth == 0)
+    float depth_fade = compute_depth_fade(r2);
+    if (depth_fade < 0.005) {
+        discard;
+    }
+
     // Deterministic per-puff noise offset & slow billowing swirl
     vec2 seed_ofs = vec2(
         fract(seed * 0.1373),
@@ -208,7 +289,9 @@ void main() {
         float halo = exp(-r2 * 5.2) * 0.42;
         float flicker = 0.78 + 0.22 * sin(u_time_s * 34.0 + seed * 6.2831);
         float intensity = (core + halo) * flicker;
-        float alpha = clamp(intensity * v_color.a, 0.0, 1.0) * near_fade;
+        // Keep sparks crisp while still softly blending at hard geometry contact
+        float spark_depth = mix(1.0, depth_fade, 0.65);
+        float alpha = clamp(intensity * v_color.a, 0.0, 1.0) * near_fade * spark_depth;
         if (alpha < 0.01) {
             discard;
         }
@@ -229,14 +312,14 @@ void main() {
         float gauss = exp(-r2 * (2.25 + 0.45 / softness));
         float edge_tatter = smoothstep(0.24, 0.82, wisp * 0.72 + fine * 0.28 + gauss * 0.42 - r2 * 0.35);
         float density = gauss * edge_tatter;
-        float alpha = clamp(density * v_color.a * 1.15, 0.0, 0.82) * near_fade;
+        float alpha = clamp(density * v_color.a * 1.15, 0.0, 0.82) * near_fade * depth_fade;
         if (alpha < 0.01) {
             discard;
         }
 
         vec3 sun_dir = normalize(u_sun_dir + vec3(1e-6));
         vec3 view_dir = normalize(v_world_pos - u_camera_pos);
-        float forward_scatter = clamp(hg_phase(dot(view_dir, sun_dir), 0.58) * 1.45, 0.0, 2.2);
+        float forward_scatter = clamp(dual_lobe_hg(dot(view_dir, sun_dir), 0.68, -0.22, 0.78) * 1.85, 0.0, 2.6);
 
         float nz = sqrt(max(0.0, 1.0 - r2));
         vec3 n_world = normalize(
@@ -278,7 +361,7 @@ void main() {
         float wisp_mask = smoothstep(0.24, 0.78, base_shape * 0.84 + n0 * 0.58 - r2 * 0.34);
         float density = base_shape * wisp_mask;
         float border_fade = smoothstep(0.96, 0.42, r2);
-        float alpha = clamp(density * border_fade * v_color.a * 1.15, 0.0, 0.88) * near_fade;
+        float alpha = clamp(density * border_fade * v_color.a * 1.15, 0.0, 0.88) * near_fade * depth_fade;
         if (alpha < 0.01) {
             discard;
         }
@@ -287,7 +370,7 @@ void main() {
         vec2 grad = (c_s.gb * 2.0 - 1.0) * 1.45;
         vec3 sun_dir = normalize(u_sun_dir + vec3(1e-6));
         vec3 view_dir = normalize(v_world_pos - u_camera_pos);
-        float forward_scatter = clamp(hg_phase(dot(view_dir, sun_dir), 0.58) * 1.45, 0.0, 2.2);
+        float forward_scatter = clamp(dual_lobe_hg(dot(view_dir, sun_dir), 0.72, -0.24, 0.76) * 2.0, 0.0, 2.8);
 
         float nz = sqrt(max(0.0, 1.0 - r2));
         vec3 n_world = normalize(
@@ -300,14 +383,14 @@ void main() {
         float top_grad = smoothstep(-0.70, 0.65, v_uv.y + (n0 - 0.5) * 0.38);
 
         float powder = 1.0 - exp(-density * 3.0);
-        float rim_silver = (1.0 - density * 0.55) * (0.25 + 0.75 * forward_scatter);
+        float rim_silver = (1.0 - density * 0.55) * (0.22 + 0.78 * forward_scatter);
 
         vec3 belly_col = vec3(0.46, 0.54, 0.68);
         vec3 sunlit_col = vec3(1.08, 1.04, 0.98);
         float lit_factor = clamp(sun_wrap * 0.68 + top_grad * 0.38, 0.0, 1.0);
         vec3 col = v_color.rgb * mix(belly_col, sunlit_col, lit_factor);
         col *= mix(0.86, 1.08, powder);
-        col += vec3(0.32, 0.30, 0.27) * rim_silver * smoothstep(0.15, 0.85, lit_factor);
+        col += vec3(0.36, 0.34, 0.30) * rim_silver * smoothstep(0.08, 0.85, lit_factor);
         col += v_glow_color.rgb * (0.35 + 0.65 * top_grad);
 
         frag_color = vec4(col, alpha);
@@ -335,16 +418,17 @@ void main() {
 
     float life_in = smoothstep(0.0, 0.08, age);
     float life_out = 1.0 - smoothstep(0.68, 1.0, age);
-    float alpha = clamp(density * life_in * life_out * v_color.a * 1.45, 0.0, 0.96) * near_fade;
+    float alpha = clamp(density * life_in * life_out * v_color.a * 1.45, 0.0, 0.96) * near_fade * depth_fade;
     if (alpha < 0.01) {
         discard;
     }
 
-    // Early-out passed: compute volumetric fire-lit smoke normal & scattering!
+    // Early-out passed: compute volumetric backlit Sun + Engine dual-lobe phase scattering!
     vec2 fbm_grad = (n_s.gb * 2.0 - 1.0) * 1.65;
     vec3 sun_dir = normalize(u_sun_dir + vec3(1e-6));
     vec3 view_dir = normalize(v_world_pos - u_camera_pos);
-    float forward_scatter = clamp(hg_phase(dot(view_dir, sun_dir), 0.58) * 1.45, 0.0, 2.2);
+    // Dual-lobe Henyey-Greenstein: sharp forward silver lining when backlit by Sun + soft ambient back-scatter
+    float sun_phase = clamp(dual_lobe_hg(dot(view_dir, sun_dir), 0.74, -0.25, 0.80) * 2.15, 0.0, 3.0);
 
     float nz = sqrt(max(0.0, 1.0 - r2));
     vec3 n_world = normalize(
@@ -354,15 +438,35 @@ void main() {
     );
 
     float ndotl = dot(n_world, sun_dir);
-    float sun_wrap = smoothstep(-0.32, 0.88, ndotl);
+    float sun_wrap = smoothstep(-0.35, 0.88, ndotl);
     float vert_amb = smoothstep(-0.80, 0.75, v_uv.y + (fbm - 0.5) * 0.35);
 
+    // Beer-Lambert-inspired thin-edge transmission boosts backlit silver lining at wispy cloud edges
+    float edge_trans = (1.0 - density * 0.62) * (0.45 + 0.55 * fbm);
     vec3 shadow_col = vec3(0.42, 0.47, 0.56);
     vec3 lit_col = vec3(1.06, 1.02, 0.96);
     vec3 smoke_col = v_color.rgb * mix(shadow_col, lit_col, clamp(sun_wrap * 0.72 + vert_amb * 0.34, 0.0, 1.0));
 
-    float edge_scatter = (1.0 - density * 0.50) * forward_scatter;
-    smoke_col += vec3(0.28, 0.26, 0.23) * edge_scatter * smoothstep(0.10, 0.85, sun_wrap);
+    // Sunlit backlit silver lining (warm solar rim through thin billowing edges)
+    smoke_col += vec3(0.36, 0.33, 0.28) * edge_trans * sun_phase * (0.28 + 0.72 * sun_wrap);
+
+    // Warm incandescent under-lighting & internal scatter from active rocket engine nozzle
+    float eng_power = max(u_engine_light_color.r, max(u_engine_light_color.g, u_engine_light_color.b));
+    if (eng_power > 0.005) {
+        vec3 to_eng = u_engine_light_pos - v_world_pos;
+        float dist2 = dot(to_eng, to_eng);
+        // Wide volumetric scatter radius across the launchpad steam cloud (~28m half-power)
+        float atten = 1.0 / (1.0 + dist2 / 780.0);
+        if (atten > 0.004) {
+            vec3 eng_dir = to_eng * inversesqrt(max(dist2, 1e-4));
+            // Dual-lobe HG phase for engine glow seen through smoke + wrapped under-lighting normal
+            float eng_phase = clamp(dual_lobe_hg(dot(view_dir, -eng_dir), 0.62, -0.18, 0.72) * 1.9, 0.15, 2.8);
+            float eng_wrap = clamp(dot(n_world, eng_dir) * 0.65 + 0.35, 0.0, 1.0);
+            float under_scatter = (0.45 + 0.55 * edge_trans) * (0.50 * eng_wrap + 0.50 * eng_phase);
+            // Warm incandescent engine radiance illuminating the smoke cloud from below
+            smoke_col += v_color.rgb * u_engine_light_color * atten * under_scatter * 1.35;
+        }
+    }
 
     float core_weight = exp(-r2 * 1.85);
     float lower_bias = smoothstep(0.65, -0.75, v_uv.y + (fbm - 0.5) * 0.40);
@@ -462,9 +566,15 @@ fn build_tileable_noise_rgba8() -> Vec<u8> {
 
 struct ParticleUniforms {
     noise_tex: Option<glow::UniformLocation>,
+    depth_tex: Option<glow::UniformLocation>,
+    has_depth: Option<glow::UniformLocation>,
+    near_far: Option<glow::UniformLocation>,
+    viewport_size: Option<glow::UniformLocation>,
     view_proj: Option<glow::UniformLocation>,
     camera_pos: Option<glow::UniformLocation>,
     sun_dir: Option<glow::UniformLocation>,
+    engine_light_pos: Option<glow::UniformLocation>,
+    engine_light_color: Option<glow::UniformLocation>,
     time_s: Option<glow::UniformLocation>,
 }
 
@@ -490,9 +600,15 @@ impl ParticleGfx {
             let program = compile_particle_program(gl, PARTICLE_VERT_SRC, PARTICLE_FRAG_SRC)?;
             let uniforms = ParticleUniforms {
                 noise_tex: gl.get_uniform_location(program, "u_noise_tex"),
+                depth_tex: gl.get_uniform_location(program, "u_depth_tex"),
+                has_depth: gl.get_uniform_location(program, "u_has_depth"),
+                near_far: gl.get_uniform_location(program, "u_near_far"),
+                viewport_size: gl.get_uniform_location(program, "u_viewport_size"),
                 view_proj: gl.get_uniform_location(program, "u_view_proj"),
                 camera_pos: gl.get_uniform_location(program, "u_camera_pos"),
                 sun_dir: gl.get_uniform_location(program, "u_sun_dir"),
+                engine_light_pos: gl.get_uniform_location(program, "u_engine_light_pos"),
+                engine_light_color: gl.get_uniform_location(program, "u_engine_light_color"),
                 time_s: gl.get_uniform_location(program, "u_time_s"),
             };
 
@@ -604,7 +720,9 @@ impl ParticleGfx {
         }
     }
 
-    /// Sort particles back-to-front relative to `camera_pos` and draw them in one instanced call.
+    /// Sort particles back-to-front relative to `camera_pos` and draw them in one instanced call
+    /// (compatible API without scene depth-fade or engine nozzle lighting).
+    #[allow(dead_code)]
     pub fn draw(
         &self,
         gl: &glow::Context,
@@ -613,6 +731,46 @@ impl ParticleGfx {
         sun_dir: Vec3,
         time_s: f32,
         particles: &[SoftParticle],
+    ) {
+        self.draw_with_env(
+            gl,
+            view_proj,
+            camera_pos,
+            sun_dir,
+            time_s,
+            particles,
+            &ParticleRenderEnv::default(),
+        );
+    }
+
+    /// Sort particles back-to-front relative to `camera_pos` and draw them with optional
+    /// true scene depth-fade (`u_depth_tex`) and rocket engine under-lighting.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn draw_with_depth(
+        &self,
+        gl: &glow::Context,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        sun_dir: Vec3,
+        time_s: f32,
+        particles: &[SoftParticle],
+        env: &ParticleRenderEnv,
+    ) {
+        self.draw_with_env(gl, view_proj, camera_pos, sun_dir, time_s, particles, env);
+    }
+
+    /// Full-featured particle draw accepting a [`ParticleRenderEnv`] for scene depth-fade
+    /// and dynamic engine nozzle under-lighting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_env(
+        &self,
+        gl: &glow::Context,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        sun_dir: Vec3,
+        time_s: f32,
+        particles: &[SoftParticle],
+        env: &ParticleRenderEnv,
     ) {
         if particles.is_empty() {
             return;
@@ -654,6 +812,34 @@ impl ParticleGfx {
             .unwrap_or_else(|| Vec3::new(0.75, 0.35, 0.56).normalize());
         let vp = view_proj.to_cols_array();
 
+        let has_depth = env.depth_tex.is_some()
+            && env.viewport.0.is_finite()
+            && env.viewport.1.is_finite()
+            && env.viewport.0 >= 1.0
+            && env.viewport.1 >= 1.0;
+        let near_p = if env.near_far.0.is_finite() {
+            env.near_far.0.max(0.05)
+        } else {
+            0.2
+        };
+        let far_p = if env.near_far.1.is_finite() {
+            env.near_far.1.max(near_p + 1.0)
+        } else {
+            2500.0
+        };
+        let vp_w = env.viewport.0.max(1.0);
+        let vp_h = env.viewport.1.max(1.0);
+        let eng_pos = if env.engine_light_pos.is_finite() {
+            env.engine_light_pos
+        } else {
+            Vec3::ZERO
+        };
+        let eng_col = if env.engine_light_color.is_finite() {
+            env.engine_light_color.max(Vec3::ZERO)
+        } else {
+            Vec3::ZERO
+        };
+
         unsafe {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LESS);
@@ -668,6 +854,22 @@ impl ParticleGfx {
             if let Some(loc) = &self.uniforms.noise_tex {
                 gl.uniform_1_i32(Some(loc), 2);
             }
+            if has_depth {
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, env.depth_tex);
+            }
+            if let Some(loc) = &self.uniforms.depth_tex {
+                gl.uniform_1_i32(Some(loc), 3);
+            }
+            if let Some(loc) = &self.uniforms.has_depth {
+                gl.uniform_1_i32(Some(loc), if has_depth { 1 } else { 0 });
+            }
+            if let Some(loc) = &self.uniforms.near_far {
+                gl.uniform_2_f32(Some(loc), near_p, far_p);
+            }
+            if let Some(loc) = &self.uniforms.viewport_size {
+                gl.uniform_2_f32(Some(loc), vp_w, vp_h);
+            }
             if let Some(loc) = &self.uniforms.view_proj {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, &vp);
             }
@@ -676,6 +878,12 @@ impl ParticleGfx {
             }
             if let Some(loc) = &self.uniforms.sun_dir {
                 gl.uniform_3_f32(Some(loc), sun.x, sun.y, sun.z);
+            }
+            if let Some(loc) = &self.uniforms.engine_light_pos {
+                gl.uniform_3_f32(Some(loc), eng_pos.x, eng_pos.y, eng_pos.z);
+            }
+            if let Some(loc) = &self.uniforms.engine_light_color {
+                gl.uniform_3_f32(Some(loc), eng_col.x, eng_col.y, eng_col.z);
             }
             if let Some(loc) = &self.uniforms.time_s {
                 gl.uniform_1_f32(Some(loc), time_s);
@@ -697,6 +905,10 @@ impl ParticleGfx {
 
             gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6, count);
 
+            if has_depth {
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
@@ -1486,5 +1698,29 @@ mod tests {
             &mut vacuum,
         );
         assert!(vacuum.is_empty(), "expected zero ascent clouds in vacuum/orbit");
+    }
+
+    #[test]
+    fn test_particle_render_env_default_safe() {
+        let env = ParticleRenderEnv::default();
+        assert!(env.depth_tex.is_none());
+        assert!(env.near_far.0 > 0.0 && env.near_far.1 > env.near_far.0);
+        assert!(env.viewport.0 >= 1.0 && env.viewport.1 >= 1.0);
+        assert_eq!(env.engine_light_pos, Vec3::ZERO);
+        assert_eq!(env.engine_light_color, Vec3::ZERO);
+    }
+
+    #[test]
+    fn test_particle_shaders_contain_depth_fade_and_dual_lobe_scatter() {
+        assert!(PARTICLE_VERT_SRC.contains("out float v_radius;"));
+        assert!(PARTICLE_FRAG_SRC.contains("uniform sampler2D u_depth_tex;"));
+        assert!(PARTICLE_FRAG_SRC.contains("uniform int u_has_depth;"));
+        assert!(PARTICLE_FRAG_SRC.contains("uniform vec2 u_near_far;"));
+        assert!(PARTICLE_FRAG_SRC.contains("uniform vec2 u_viewport_size;"));
+        assert!(PARTICLE_FRAG_SRC.contains("uniform vec3 u_sun_dir;"));
+        assert!(PARTICLE_FRAG_SRC.contains("uniform vec3 u_engine_light_pos;"));
+        assert!(PARTICLE_FRAG_SRC.contains("uniform vec3 u_engine_light_color;"));
+        assert!(PARTICLE_FRAG_SRC.contains("compute_depth_fade"));
+        assert!(PARTICLE_FRAG_SRC.contains("dual_lobe_hg"));
     }
 }

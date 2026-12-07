@@ -11,6 +11,7 @@ cross_section_m2 = 1.23
 max_temp_k = 2400.0
 color_rgb = [0.84, 0.86, 0.89]
 accent_rgb = [0.13, 0.15, 0.19]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -48,6 +49,7 @@ cross_section_m2 = 4.91
 max_temp_k = 2800.0
 color_rgb = [0.89, 0.90, 0.93]
 accent_rgb = [0.13, 0.16, 0.22]
+material = "thermal_blanket"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -85,6 +87,7 @@ cross_section_m2 = 0.78
 max_temp_k = 1900.0
 color_rgb = [0.78, 0.64, 0.26]
 accent_rgb = [0.14, 0.16, 0.20]
+material = "gold_foil"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -122,6 +125,7 @@ cross_section_m2 = 2.54
 max_temp_k = 2100.0
 color_rgb = [0.82, 0.81, 0.78]
 accent_rgb = [0.72, 0.56, 0.24]
+material = "thermal_blanket"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -164,6 +168,7 @@ cross_section_m2 = 4.91
 max_temp_k = 3100.0
 color_rgb = [0.74, 0.78, 0.83]
 accent_rgb = [0.12, 0.14, 0.18]
+material = "stainless"
 
 [parts.dimensions]
 kind = "Cone"

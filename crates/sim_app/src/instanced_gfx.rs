@@ -11,6 +11,7 @@
 //!   `glDrawArraysInstanced` — rendering a 500-part rocket in ~10–30 draw calls at 100+ FPS.
 //! - Stale `catalog_rev` GPU buffers/VAOs are purged automatically on TOML hot-reload (`R`).
 
+use crate::scene::part_meshes::{pack_mat_alpha, MAT_REGOLITH, MAT_SOLAR_GLASS};
 use crate::scene::MeshVertex;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -33,6 +34,43 @@ pub const TINT_MODE_HOVERED: f32 = 3.0;
 /// Tint mode: VAB placement ghost preview (`rgb` = valid green or invalid red tint, `a = 4.0`).
 #[allow(dead_code)]
 pub const TINT_MODE_GHOST: f32 = 4.0;
+/// Tint mode: 3D surface boulder/crystal scatter (`rgb` = biome albedo tint, `a = 5.0`).
+#[allow(dead_code)]
+pub const TINT_MODE_SCATTER_TINT: f32 = 5.0;
+
+/// Reserved static GPU mesh keys for deterministic planetary surface boulders/crystals.
+#[allow(dead_code)]
+pub const SCATTER_MESH_ROCK_ID: &str = "__scatter_boulder_rock";
+#[allow(dead_code)]
+pub const SCATTER_MESH_ICE_ID: &str = "__scatter_boulder_ice";
+#[allow(dead_code)]
+pub const SCATTER_MESH_REV: u64 = 0x5CA7_7E20;
+
+/// Per-frame shared lighting environment passed into [`InstancedPartGfx::draw_solid_pass`].
+#[derive(Debug, Clone, Copy)]
+pub struct InstancedLightEnv {
+    pub planet_bounce: Vec3,
+    pub sun_vis: f32,
+    pub engine_throttle: f32,
+    pub spot_pos: [Vec3; 4],
+    pub spot_dir: [Vec3; 4],
+    pub spot_color: Vec3,
+    pub spot_count: i32,
+}
+
+impl Default for InstancedLightEnv {
+    fn default() -> Self {
+        Self {
+            planet_bounce: Vec3::new(0.24, 0.54, 0.96),
+            sun_vis: 1.0,
+            engine_throttle: 0.0,
+            spot_pos: [Vec3::ZERO; 4],
+            spot_dir: [Vec3::NEG_Y; 4],
+            spot_color: Vec3::ZERO,
+            spot_count: 0,
+        }
+    }
+}
 
 /// Real-time reentry plasma shell & directional thermal-glow parameters supplied per frame.
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +170,17 @@ impl PartInstanceGpu {
         } else {
             [0.95, 0.20, 0.18, TINT_MODE_GHOST]
         }
+    }
+
+    /// Pack biome RGB albedo override for instanced 3D surface boulders / ice crystals (`a = 5.0`).
+    #[inline]
+    pub fn pack_scatter_tint(rgb: [f32; 3]) -> [f32; 4] {
+        [
+            rgb[0].clamp(0.02, 1.0),
+            rgb[1].clamp(0.02, 1.0),
+            rgb[2].clamp(0.02, 1.0),
+            TINT_MODE_SCATTER_TINT,
+        ]
     }
 
     /// Pack a custom additive RGB glow with strength `strength_01` in `(0.0..=1.0]`.
@@ -263,7 +312,8 @@ void main() {
 "#;
 
 /// Instanced aerospace PBR vertex shader: transforms local-space static part vertices on GPU
-/// using per-instance `a_model` (locs 3..6) and forwards `a_tint` (loc 7) to the fragment shader.
+/// using per-instance `a_model` (locs 3..6), decodes packed `(mat_id, emissive)` from `a_color.a`,
+/// and forwards `a_tint` (loc 7) to the fragment shader.
 pub const INSTANCED_SOLID_VERT_SRC: &str = r#"#version 330 core
 layout (location = 0) in vec3 a_pos;
 layout (location = 1) in vec3 a_normal;
@@ -282,6 +332,8 @@ out vec4 v_color;
 out vec4 v_tint;
 out vec3 v_view_dir;
 out vec4 v_light_space_pos;
+flat out int v_mat_id;
+out float v_emissive;
 
 void main() {
     vec4 world_pos4 = a_model * vec4(a_pos, 1.0);
@@ -295,6 +347,10 @@ void main() {
     mat3 normal_mat = mat3(c0, c1, c2);
     vec3 world_n = normalize(normal_mat * a_normal);
 
+    int mid = clamp(int(floor(a_color.a * 0.5 + 0.0001)), 0, 15);
+    v_mat_id = mid;
+    v_emissive = clamp(a_color.a - 2.0 * float(mid), 0.0, 1.0);
+
     v_world_pos = world_pos;
     v_local_pos = a_pos;
     v_normal = world_n;
@@ -306,9 +362,10 @@ void main() {
 }
 "#;
 
-/// Instanced full PBR / Procedural Tri-Planar Aerospace Detail / IBL / 3×3 PCF Shadow /
-/// Engine Firelight fragment shader matching `renderer.rs::SOLID_FRAG_SRC` quality,
-/// with GPU-side `v_tint` heat glow, VAB selection/hover highlight, and placement ghost modes.
+/// Instanced full 15-Material Aerospace PBR / Dynamic Planetshine IBL / 4-Spot Night Floodlights /
+/// Rotated 9-Tap Vogel-Disk PCF Shadow / Engine Firelight fragment shader,
+/// with GPU-side `v_tint` heat glow, VAB selection/hover highlight, Fresnel hologram ghost,
+/// and 3D biome scatter tinting.
 pub const INSTANCED_SOLID_FRAG_SRC: &str = r#"#version 330 core
 in vec3 v_world_pos;
 in vec3 v_local_pos;
@@ -317,6 +374,8 @@ in vec4 v_color;
 in vec4 v_tint;
 in vec3 v_view_dir;
 in vec4 v_light_space_pos;
+flat in int v_mat_id;
+in float v_emissive;
 
 uniform vec3 u_sun_dir;
 uniform vec3 u_earth_up;
@@ -329,6 +388,13 @@ uniform float u_shadow_enabled;
 uniform float u_time_s;
 uniform vec3 u_airflow_dir;
 uniform float u_heat_dir_strength;
+uniform vec3 u_planet_bounce;
+uniform float u_sun_vis;
+uniform float u_engine_throttle;
+uniform vec3 u_spot_pos[4];
+uniform vec3 u_spot_dir[4];
+uniform vec3 u_spot_color;
+uniform int u_spot_count;
 uniform sampler2D u_shadow_map;
 
 out vec4 frag_color;
@@ -342,7 +408,7 @@ vec3 aces_tonemap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-// Fast deterministic 2D hash & value noise for procedural aerospace metal grain & patina
+// Fast deterministic 2D hash & value noise for procedural aerospace micro-surfaces
 float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
     p += dot(p, p + 45.32);
@@ -360,14 +426,29 @@ float vnoise2(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+float tri_noise(vec3 p, vec3 bw) {
+    float n_x = bw.x > 0.04 ? vnoise2(p.zy) * bw.x : 0.0;
+    float n_y = bw.y > 0.04 ? vnoise2(p.xz) * bw.y : 0.0;
+    float n_z = bw.z > 0.04 ? vnoise2(p.xy) * bw.z : 0.0;
+    return n_x + n_y + n_z;
+}
+
 // Analytic Procedural IBL Environment Reflection along R = reflect(-V, N)
-// - VAB Hangar (`space_blend < -0.5`): bright overhead skylights, industrial steel walls, concrete bounce
-// - Atmosphere (`space_blend ~ 0..0.5`): azure sky zenith, luminous horizon glow, olive/coastal ground bounce
-// - Orbit / Space (`space_blend ~ 1.0`): pitch-black sky above, vivid blue-and-white Earthshine hemisphere below
-vec3 sample_env_ibl(vec3 r_dir, float roughness, vec3 sun_dir, vec3 up_dir, float space_blend) {
+// Driven by dynamic u_planet_bounce + u_sun_vis so every planet/moon reflects its true albedo!
+vec3 sample_env_ibl(
+    vec3 r_dir,
+    float roughness,
+    vec3 sun_dir,
+    vec3 up_dir,
+    float space_blend,
+    vec3 planet_bounce,
+    float sun_vis
+) {
     float r_up = dot(r_dir, up_dir);
     float r_sun = max(dot(r_dir, sun_dir), 0.0);
-    float blur = clamp(roughness, 0.06, 0.95);
+    float blur = clamp(roughness, 0.05, 0.96);
+    float sv = clamp(sun_vis, 0.0, 1.0);
+    vec3 pb = max(planet_bounce, vec3(0.01));
 
     if (space_blend < -0.5) {
         vec3 floor_col = vec3(0.24, 0.25, 0.27);
@@ -388,38 +469,46 @@ vec3 sample_env_ibl(vec3 r_dir, float roughness, vec3 sun_dir, vec3 up_dir, floa
     }
 
     float sp = clamp(space_blend, 0.0, 1.0);
-    float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir));
+    float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir)) * sv;
 
     vec3 atmo_env = vec3(0.0);
     if (sp < 0.999) {
-        vec3 atmo_zenith  = vec3(0.14, 0.36, 0.76) * (0.35 + 0.65 * sun_lit);
-        vec3 atmo_horizon = vec3(0.66, 0.80, 0.96) * (0.30 + 0.70 * sun_lit);
-        vec3 atmo_ground  = vec3(0.16, 0.19, 0.15) * (0.25 + 0.75 * sun_lit);
+        vec3 sky_tint = mix(vec3(0.28, 0.48, 0.80), pb * 0.65 + vec3(0.22), 0.35);
+        vec3 atmo_zenith  = sky_tint * (0.12 + 0.88 * sun_lit);
+        vec3 atmo_horizon = mix(vec3(0.76, 0.82, 0.90), pb * 0.55 + vec3(0.45), 0.35) * (0.10 + 0.90 * sun_lit);
+        vec3 atmo_ground  = mix(vec3(0.26, 0.27, 0.25), pb * 0.35 + vec3(0.16), 0.40) * (0.14 + 0.86 * sun_lit);
         float h_band = exp(-abs(r_up) * mix(11.0, 2.4, blur));
         atmo_env = mix(atmo_ground, atmo_zenith, smoothstep(-0.08 - blur * 0.2, 0.12 + blur * 0.25, r_up));
-        atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.86 - blur * 0.28));
+        atmo_env = mix(atmo_env, atmo_horizon, h_band * (0.82 - blur * 0.28));
     }
 
     vec3 orbit_env = vec3(0.0);
     if (sp > 0.001) {
-        vec3 space_sky = vec3(0.012, 0.018, 0.032);
+        vec3 space_sky = vec3(0.010, 0.015, 0.026);
         float cloud_swirl = smoothstep(0.35, 0.75, 0.5 + 0.5 * sin(r_dir.x * 5.2 + r_dir.z * 3.8));
-        vec3 earth_ocean = mix(vec3(0.08, 0.20, 0.44), vec3(0.32, 0.62, 1.06), sun_lit);
-        vec3 earth_cloud = mix(vec3(0.16, 0.26, 0.42), vec3(0.76, 0.86, 0.98), sun_lit);
-        vec3 earth_hemi = mix(earth_ocean, earth_cloud, cloud_swirl * (0.38 * (1.0 - blur * 0.6)));
-        float limb_glow = exp(-abs(r_up + 0.16) * mix(12.0, 3.0, blur)) * (0.35 + 0.65 * sun_lit);
-        orbit_env = mix(earth_hemi, space_sky, smoothstep(-0.22 - blur * 0.22, 0.04 + blur * 0.22, r_up));
-        orbit_env += vec3(0.46, 0.78, 1.22) * limb_glow * (0.82 - blur * 0.35);
+        vec3 body_base = pb * mix(0.24, 1.12, sun_lit);
+        vec3 body_hi   = mix(pb * 1.35 + vec3(0.12), vec3(0.82, 0.88, 0.96), 0.32) * mix(0.22, 1.02, sun_lit);
+        vec3 body_hemi = mix(body_base, body_hi, cloud_swirl * (0.36 * (1.0 - blur * 0.6)));
+        float limb_glow = exp(-abs(r_up + 0.16) * mix(12.0, 3.0, blur)) * (0.20 + 0.80 * sun_lit);
+        orbit_env = mix(body_hemi, space_sky, smoothstep(-0.22 - blur * 0.22, 0.04 + blur * 0.22, r_up));
+        orbit_env += (pb * 1.15 + vec3(0.14, 0.18, 0.24)) * limb_glow * (0.78 - blur * 0.35);
     }
 
     vec3 env = mix(atmo_env, orbit_env, sp);
-    float sun_exp = mix(110.0, 10.0, blur);
-    env += vec3(1.55, 1.46, 1.32) * pow(r_sun, sun_exp) * mix(1.25, 0.18, blur);
+    float sun_exp = mix(140.0, 10.0, blur);
+    env += vec3(1.85, 1.72, 1.54) * pow(r_sun, sun_exp) * mix(1.45, 0.18, blur) * sv;
     return env;
 }
 
-// Fast analytical hemisphere diffuse IBL (skips expensive trig/exp/pow in diffuse irradiance)
-vec3 sample_env_diffuse_hemi(vec3 n_dir, vec3 sun_dir, vec3 up_dir, float space_blend) {
+// Fast analytical hemisphere diffuse IBL driven by dynamic u_planet_bounce + u_sun_vis
+vec3 sample_env_diffuse_hemi(
+    vec3 n_dir,
+    vec3 sun_dir,
+    vec3 up_dir,
+    float space_blend,
+    vec3 planet_bounce,
+    float sun_vis
+) {
     float n_up = dot(n_dir, up_dir);
     float t_up = smoothstep(-0.55, 0.65, n_up);
     if (space_blend < -0.5) {
@@ -428,18 +517,21 @@ vec3 sample_env_diffuse_hemi(vec3 n_dir, vec3 sun_dir, vec3 up_dir, float space_
         return mix(floor_col, ceil_col, t_up);
     }
     float sp = clamp(space_blend, 0.0, 1.0);
-    float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir));
-    vec3 atmo_g = vec3(0.18, 0.21, 0.17) * (0.25 + 0.75 * sun_lit);
-    vec3 atmo_s = vec3(0.32, 0.52, 0.84) * (0.32 + 0.68 * sun_lit);
+    float sv = clamp(sun_vis, 0.0, 1.0);
+    float sun_lit = smoothstep(-0.22, 0.45, dot(up_dir, sun_dir)) * sv;
+    vec3 pb = max(planet_bounce, vec3(0.01));
+
+    vec3 atmo_g = mix(vec3(0.28, 0.29, 0.27), pb * 0.36 + vec3(0.16), 0.38) * (0.14 + 0.86 * sun_lit);
+    vec3 atmo_s = mix(vec3(0.50, 0.60, 0.76), pb * 0.55 + vec3(0.32), 0.35) * (0.12 + 0.88 * sun_lit);
     vec3 atmo_d = mix(atmo_g, atmo_s, t_up);
 
-    vec3 earth_d = mix(vec3(0.10, 0.22, 0.46), vec3(0.42, 0.68, 1.04), sun_lit);
-    vec3 space_d = vec3(0.015, 0.022, 0.038);
-    vec3 orbit_d = mix(earth_d, space_d, smoothstep(-0.35, 0.35, n_up));
+    vec3 body_d = pb * mix(0.18, 1.08, sun_lit);
+    vec3 space_d = vec3(0.012, 0.018, 0.032);
+    vec3 orbit_d = mix(body_d, space_d, smoothstep(-0.35, 0.35, n_up));
     return mix(atmo_d, orbit_d, sp);
 }
 
-// Procedural aerospace sheet-metal panel seams, rivets, and brushed grain on one 2D projection plane
+// Procedural machined aluminum aerospace panel seams, rivets, and brushed grain on one 2D projection plane
 vec4 panel_detail_2d(vec2 uv, float metallic) {
     vec2 cell_uv = uv * vec2(0.85, 0.58);
     vec2 g = fract(cell_uv);
@@ -467,7 +559,7 @@ vec4 panel_detail_2d(vec2 uv, float metallic) {
     return vec4(seam, rivets, grain, bevel);
 }
 
-// 9-tap (3x3) PCF shadow sampling with normal-offset slope bias & soft border fade
+// 9-tap rotated Vogel-disk PCF shadow sampling with tight normal/slope bias & soft frustum border fade
 float sample_shadow_pcf(vec4 light_space_pos, vec3 n, vec3 l) {
     if (u_shadow_enabled < 0.5) {
         return 1.0;
@@ -480,17 +572,25 @@ float sample_shadow_pcf(vec4 light_space_pos, vec3 n, vec3 l) {
     }
 
     float ndotl = max(dot(n, l), 0.0);
-    float bias = max(0.00055, 0.0024 * (1.0 - ndotl));
+    float bias = max(0.00045 * (1.0 - ndotl), 0.00018);
 
     vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
-    float shadow = 0.0;
+    float angle = hash21(gl_FragCoord.xy) * 6.2831853;
+    float ca = cos(angle);
+    float sa = sin(angle);
+    mat2 rot = mat2(ca, -sa, sa, ca);
 
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            vec2 offset = vec2(float(x), float(y)) * texel * 1.15;
-            float pcf_depth = texture(u_shadow_map, proj.xy + offset).r;
-            shadow += (proj.z - bias <= pcf_depth) ? 1.0 : 0.0;
-        }
+    float shadow = 0.0;
+    const float GOLDEN_ANGLE = 2.39996323;
+    const float FILTER_RADIUS = 1.65;
+
+    for (int i = 0; i < 9; ++i) {
+        float r = sqrt((float(i) + 0.5) / 9.0) * FILTER_RADIUS;
+        float theta = float(i) * GOLDEN_ANGLE;
+        vec2 disk = vec2(cos(theta), sin(theta)) * r;
+        vec2 offset = (rot * disk) * texel;
+        float pcf_depth = texture(u_shadow_map, proj.xy + offset).r;
+        shadow += (proj.z - bias <= pcf_depth) ? 1.0 : 0.0;
     }
     shadow /= 9.0;
 
@@ -499,31 +599,89 @@ float sample_shadow_pcf(vec4 light_space_pos, vec3 n, vec3 l) {
     return mix(1.0, shadow, edge_fade);
 }
 
-// Apply per-instance GPU tint (heat glow, VAB selection/hover highlight, or placement ghost)
+// GGX microfacet specular BRDF helper (shared by sun + night floodlight spot lights)
+vec3 ggx_direct_brdf(
+    vec3 albedo,
+    float metallic,
+    float roughness,
+    vec3 f0,
+    vec3 n,
+    vec3 v,
+    vec3 l,
+    float ndotv,
+    float ndotl,
+    float spec_clamp
+) {
+    vec3 h = normalize(l + v);
+    float ndoth = max(dot(n, h), 0.0);
+    float vdoth = max(dot(v, h), 0.0);
+
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    float d_ggx = a2 / (3.14159265 * denom * denom + 1e-5);
+    float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+    float g_v = ndotv / (ndotv * (1.0 - k) + k);
+    float g_l = ndotl / (ndotl * (1.0 - k) + k);
+    float g_smith = g_v * g_l;
+
+    float omvh = 1.0 - vdoth;
+    float omvh2 = omvh * omvh;
+    vec3 fresnel = f0 + (1.0 - f0) * (omvh2 * omvh2 * omvh);
+
+    vec3 spec_brdf = (d_ggx * g_smith * fresnel) / max(4.0 * ndotv * ndotl, 0.015);
+    vec3 spec_clamped = min(spec_brdf, vec3(spec_clamp));
+    vec3 kd = (vec3(1.0) - fresnel) * (1.0 - metallic * 0.65);
+    return kd * albedo * 0.96 + spec_clamped * 0.86;
+}
+
+// Apply per-instance GPU tint (scatter tint, Fresnel hologram ghost, selection/hover, or heat glow)
 void apply_instance_tint(
     inout vec3 albedo,
     inout float emissive,
+    inout int mat_id,
     out vec3 extra_glow,
+    out bool is_ghost,
     vec4 tint,
     vec3 n,
+    vec3 world_pos,
     float ndotv,
     float time_s
 ) {
     extra_glow = vec3(0.0);
+    is_ghost = false;
     float mode = tint.a;
     if (mode <= 0.001) {
         return;
     }
 
-    if (mode >= 3.5) {
-        // VAB Placement Ghost preview (valid green / invalid red holographic pulse)
-        float luma = clamp(dot(albedo, vec3(0.30, 0.59, 0.11)), 0.25, 0.95);
-        float pulse = 0.92 + 0.08 * sin(time_s * 5.0);
-        float fresnel = pow(1.0 - clamp(ndotv, 0.0, 1.0), 2.2);
-        albedo = clamp(tint.rgb * luma + tint.rgb * 0.18, 0.0, 1.0);
-        emissive = max(emissive, 0.52);
-        extra_glow = tint.rgb * (0.22 + 0.45 * fresnel) * pulse;
-    } else if (mode >= 2.5) {
+    if (abs(mode - 5.0) < 0.25) {
+        // TINT_MODE_SCATTER_TINT: biome RGB albedo override for 3D boulders / ice crystals
+        albedo = tint.rgb;
+        if (mat_id != 9) {
+            mat_id = 12; // MAT_REGOLITH
+        }
+        return;
+    }
+
+    if (abs(mode - 4.0) < 0.25) {
+        // TINT_MODE_GHOST: crisp translucent-feel Fresnel hologram (cyan/emerald valid, coral-red invalid)
+        is_ghost = true;
+        bool is_valid = tint.g >= tint.r;
+        vec3 holo_core = is_valid ? vec3(0.05, 0.34, 0.30) : vec3(0.40, 0.08, 0.07);
+        vec3 holo_rim  = is_valid ? vec3(0.18, 1.32, 0.96) : vec3(1.48, 0.28, 0.22);
+        float fresnel = pow(1.0 - clamp(ndotv, 0.0, 1.0), 2.15);
+        float scan_wave = 0.5 + 0.5 * sin(world_pos.y * 28.0 - time_s * 6.5);
+        float scanlines = smoothstep(0.55, 0.95, scan_wave) * (is_valid ? 0.16 : 0.30);
+        float pulse = 0.92 + 0.08 * sin(time_s * 5.2);
+        float luma = clamp(dot(albedo, vec3(0.30, 0.59, 0.11)), 0.22, 0.95);
+        albedo = mix(holo_core * (0.55 + 0.45 * luma), holo_rim, fresnel * 0.65);
+        emissive = max(emissive, 0.28 + 0.42 * fresnel);
+        extra_glow = holo_rim * (0.16 + 1.15 * fresnel + scanlines) * pulse;
+        return;
+    }
+
+    if (mode >= 2.5) {
         // VAB Hovered cyan-green highlight
         albedo = clamp(albedo * vec3(0.75, 0.82, 0.85) + tint.rgb, 0.0, 1.0);
         emissive = min(emissive + 0.12, 0.55);
@@ -581,23 +739,69 @@ void main() {
     vec3 l = normalize(u_sun_dir);
     vec3 up_dir = normalize(u_earth_up);
     vec3 albedo = v_color.rgb;
-    float emissive = clamp(v_color.a, 0.0, 1.0);
+    float emissive = clamp(v_emissive, 0.0, 1.0);
+    int mat_id = v_mat_id;
 
     vec3 tint_glow;
-    apply_instance_tint(albedo, emissive, tint_glow, v_tint, n, max(dot(n, v), 0.001), u_time_s);
+    bool is_ghost;
+    apply_instance_tint(
+        albedo,
+        emissive,
+        mat_id,
+        tint_glow,
+        is_ghost,
+        v_tint,
+        n,
+        v_world_pos,
+        max(dot(n, v), 0.001),
+        u_time_s
+    );
 
-    // Infer plausible spacecraft material properties (metallic fuselage/nozzles vs matte painted tanks)
-    float max_c = max(albedo.r, max(albedo.g, albedo.b));
-    float min_c = min(albedo.r, min(albedo.g, albedo.b));
-    float sat = (max_c - min_c) / max(max_c, 1e-4);
-    float metallic = clamp((1.0 - sat * 1.45) * smoothstep(0.18, 0.88, max_c), 0.10, 0.88);
-    float roughness = mix(0.48, 0.17, metallic);
-
-    // --- Procedural Tri-Planar Aerospace Surface Micro-Detail (zero aliasing via distance LOD) ---
-    // Uses v_local_pos so panel seams & rivets stay rock-solid locked onto spinning/moving rocket parts!
-    float detail_lod = (1.0 - smoothstep(18.0, 92.0, cam_dist)) * (1.0 - emissive * 0.85);
+    // --- 15-Material Aerospace PBR Lookup (mat_id = 0..14) ---
+    float metallic = 0.08;
+    float roughness = 0.50;
     float micro_ao = 1.0;
     vec3 shaded_n = n;
+    vec3 mat_emissive_hdr = vec3(0.0);
+    float solar_fresnel_boost = 0.0;
+
+    if (mat_id == 0) {
+        metallic = 0.08; roughness = 0.50;
+    } else if (mat_id == 1) {
+        metallic = 0.00; roughness = 0.42; // MAT_WHITE_PAINT
+    } else if (mat_id == 2) {
+        metallic = 0.00; roughness = 0.86; // MAT_SOFI_FOAM
+    } else if (mat_id == 3) {
+        metallic = 1.00; roughness = 0.26; // MAT_STAINLESS
+    } else if (mat_id == 4) {
+        metallic = 0.92; roughness = 0.36; // MAT_ALUMINUM
+    } else if (mat_id == 5) {
+        metallic = 0.94; roughness = 0.33; // MAT_NOZZLE_METAL
+    } else if (mat_id == 6) {
+        metallic = 0.00; roughness = 0.92; // MAT_HEATSHIELD
+    } else if (mat_id == 7) {
+        metallic = 1.00; roughness = 0.22; // MAT_GOLD_FOIL
+    } else if (mat_id == 8) {
+        metallic = 0.00; roughness = 0.64; // MAT_THERMAL_BLANKET
+    } else if (mat_id == 9) {
+        metallic = 0.04; roughness = 0.06; // MAT_SOLAR_GLASS
+    } else if (mat_id == 10) {
+        metallic = 0.00; roughness = 0.90; // MAT_CONCRETE
+    } else if (mat_id == 11) {
+        metallic = 0.22; roughness = 0.48; // MAT_TOWER_STEEL
+    } else if (mat_id == 12) {
+        metallic = 0.00; roughness = 0.95; // MAT_REGOLITH
+    } else if (mat_id == 13) {
+        metallic = 0.00; roughness = 0.25; // MAT_EMISSIVE_LAMP
+    } else if (mat_id == 14) {
+        metallic = 0.85; roughness = 0.40; // MAT_NOZZLE_INNER
+    }
+
+    // Distance-faded procedural micro-surface detail (skip on emissive lamps & hologram ghosts)
+    float detail_lod = (1.0 - smoothstep(18.0, 96.0, cam_dist)) * (is_ghost ? 0.0 : 1.0);
+    if (mat_id == 13) {
+        detail_lod = 0.0;
+    }
 
     if (detail_lod > 0.01) {
         vec3 bw = abs(n);
@@ -605,76 +809,269 @@ void main() {
         bw = bw2 * bw2;
         bw /= max(bw.x + bw.y + bw.z, 1e-5);
 
-        vec4 det = vec4(0.0);
-        if (bw.x > 0.04) det += panel_detail_2d(v_local_pos.zy, metallic) * bw.x;
-        if (bw.y > 0.04) det += panel_detail_2d(v_local_pos.xz, metallic) * bw.y;
-        if (bw.z > 0.04) det += panel_detail_2d(v_local_pos.xy, metallic) * bw.z;
-
-        float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(n.y)) * 0.65;
-        float sat_damp = 1.0 - smoothstep(0.22, 0.58, sat) * 0.78;
-        float seam_scale = detail_lod * horiz_damp * sat_damp;
-
-        float seam = det.x * seam_scale;
-        float rivets = det.y * seam_scale;
-        float grain = det.z * detail_lod * mix(1.0, 0.45, smoothstep(0.30, 0.65, sat));
-        float bevel = det.w * seam_scale;
-
-        float horiz_band = 1.0 - smoothstep(0.008, 0.024, abs(fract(v_local_pos.y * 0.52) - 0.5));
-        float weld_seam = horiz_band * (1.0 - abs(n.y)) * seam_scale * 0.45;
-        float total_seam = clamp(seam * 0.68 + weld_seam, 0.0, 1.0);
-
-        float foam_tex = (vnoise2(v_local_pos.xz * 7.5 + v_local_pos.y * 5.2) - 0.5) * (1.0 - metallic) * detail_lod * 0.55;
-        float dark_metal = smoothstep(0.40, 0.15, max_c) * (1.0 - sat);
-        float patina = vnoise2(v_local_pos.xy * 2.8 + v_local_pos.zy * 2.8) * dark_metal * detail_lod;
-
-        albedo *= 1.0 - total_seam * 0.070 - rivets * 0.032 + bevel * 0.022 + grain * 0.055 - patina * 0.075;
-        albedo = max(albedo, vec3(0.01));
-
-        roughness = clamp(
-            roughness + total_seam * 0.13 + rivets * 0.05 + foam_tex * 0.08 - grain * 0.065 * metallic + patina * 0.09,
-            0.08,
-            0.86
-        );
-        micro_ao = 1.0 - total_seam * 0.09 - rivets * 0.035;
-
         vec3 up_ref = abs(n.y) < 0.94 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 t_u = normalize(cross(up_ref, n));
         vec3 t_v = cross(n, t_u);
-        float bump_u = (grain * 0.075 + foam_tex * 0.07) * (0.35 + 0.65 * detail_lod);
-        float bump_v = ((bevel - total_seam * 0.42) * 0.09 + rivets * 0.06) * detail_lod;
+        float bump_u = 0.0;
+        float bump_v = 0.0;
+
+        if (mat_id == 1) {
+            // MAT_WHITE_PAINT: subtle orange-peel grain + rare horizontal tank weld seam (NO brick grid!)
+            float peel = (tri_noise(v_local_pos * 18.0, bw) - 0.5) * detail_lod;
+            float ring = 1.0 - smoothstep(0.005, 0.016, abs(fract(v_local_pos.y * 0.28 + 0.5) - 0.5));
+            float weld = ring * (1.0 - smoothstep(0.65, 0.92, abs(n.y))) * detail_lod;
+            albedo *= 1.0 + peel * 0.025 - weld * 0.045;
+            roughness = clamp(roughness + peel * 0.05 + weld * 0.08, 0.28, 0.62);
+            micro_ao = 1.0 - weld * 0.06;
+            bump_u = peel * 0.04;
+            bump_v = -weld * 0.055;
+        } else if (mat_id == 2) {
+            // MAT_SOFI_FOAM: rich granular spray-foam roughness & albedo noise (ZERO metal seams!)
+            float coarse = tri_noise(v_local_pos * 7.5, bw) - 0.5;
+            float fine = tri_noise(v_local_pos * 26.0, bw) - 0.5;
+            float granule = (coarse * 0.60 + fine * 0.40) * detail_lod;
+            albedo *= 1.0 + granule * 0.14;
+            roughness = clamp(roughness + coarse * 0.11 * detail_lod - fine * 0.06 * detail_lod, 0.72, 0.97);
+            micro_ao = 1.0 - clamp(-granule, 0.0, 0.5) * 0.18;
+            bump_u = fine * 0.14 * detail_lod;
+            bump_v = coarse * 0.12 * detail_lod;
+        } else if (mat_id == 3) {
+            // MAT_STAINLESS: brushed circumferential anisotropic sheen + horizontal ring welds + sheet variation
+            float az = atan(v_local_pos.z, v_local_pos.x);
+            float ring_id = floor(v_local_pos.y * 0.58);
+            float ring_f = fract(v_local_pos.y * 0.58);
+            float ring_weld = (1.0 - smoothstep(0.004, 0.015, min(ring_f, 1.0 - ring_f)))
+                * (1.0 - smoothstep(0.65, 0.92, abs(n.y))) * detail_lod;
+            float brush_circ = (vnoise2(vec2(az * 5.0, v_local_pos.y * 54.0)) - 0.5) * detail_lod;
+            float sheet_var = (hash21(vec2(ring_id, floor(az * 1.91))) - 0.5) * 0.06 * detail_lod;
+            albedo *= 1.0 + sheet_var + brush_circ * 0.045 - ring_weld * 0.065;
+            roughness = clamp(roughness - brush_circ * 0.075 + ring_weld * 0.14 + sheet_var * 0.45, 0.14, 0.48);
+            micro_ao = 1.0 - ring_weld * 0.08;
+            bump_u = brush_circ * 0.055;
+            bump_v = -ring_weld * 0.085 + brush_circ * 0.025;
+        } else if (mat_id == 4) {
+            // MAT_ALUMINUM: machined aerospace panel seams + subtle rivets in v_local_pos
+            vec4 det = vec4(0.0);
+            if (bw.x > 0.04) det += panel_detail_2d(v_local_pos.zy, metallic) * bw.x;
+            if (bw.y > 0.04) det += panel_detail_2d(v_local_pos.xz, metallic) * bw.y;
+            if (bw.z > 0.04) det += panel_detail_2d(v_local_pos.xy, metallic) * bw.z;
+            float horiz_damp = 1.0 - smoothstep(0.75, 0.96, abs(n.y)) * 0.55;
+            float seam_scale = detail_lod * horiz_damp;
+            float seam = det.x * seam_scale;
+            float rivets = det.y * seam_scale;
+            float grain = det.z * detail_lod;
+            float bevel = det.w * seam_scale;
+            albedo *= 1.0 - seam * 0.065 - rivets * 0.032 + bevel * 0.024 + grain * 0.055;
+            roughness = clamp(roughness + seam * 0.12 + rivets * 0.05 - grain * 0.06, 0.18, 0.62);
+            micro_ao = 1.0 - seam * 0.085 - rivets * 0.035;
+            bump_u = grain * 0.07;
+            bump_v = (bevel - seam * 0.42) * 0.085 + rivets * 0.06;
+        } else if (mat_id == 5) {
+            // MAT_NOZZLE_METAL: fine vertical regenerative cooling channel fluting + subtle thermal patina
+            float az = atan(v_local_pos.z, v_local_pos.x);
+            float flute = sin(az * 48.0);
+            float flute_deriv = cos(az * 48.0);
+            float flute_mask = (1.0 - smoothstep(0.60, 0.90, abs(n.y))) * detail_lod;
+            float patina = tri_noise(v_local_pos * 3.8, bw) * detail_lod;
+            vec3 thermal_tint = mix(vec3(1.0), vec3(0.94, 0.87, 0.82), patina * 0.45);
+            albedo = albedo * thermal_tint * (1.0 + flute * 0.038 * flute_mask - patina * 0.05);
+            roughness = clamp(roughness + patina * 0.09 - flute * 0.03 * flute_mask, 0.18, 0.56);
+            micro_ao = 1.0 - clamp(-flute, 0.0, 1.0) * 0.07 * flute_mask;
+            bump_u = flute_deriv * 0.095 * flute_mask;
+            bump_v = (patina - 0.5) * 0.04;
+        } else if (mat_id == 6) {
+            // MAT_HEATSHIELD: crisp 18 cm thermal tile grid + dark charcoal tile variation
+            vec2 tile_uv = (bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy)) / 0.18;
+            vec2 tile_id = floor(tile_uv);
+            vec2 tf = fract(tile_uv);
+            float gap_x = 1.0 - smoothstep(0.035, 0.085, min(tf.x, 1.0 - tf.x));
+            float gap_y = 1.0 - smoothstep(0.035, 0.085, min(tf.y, 1.0 - tf.y));
+            float tile_gap = max(gap_x, gap_y) * detail_lod;
+            float tile_var = (hash21(tile_id) - 0.5) * 0.14 * detail_lod;
+            float char_grain = (tri_noise(v_local_pos * 22.0, bw) - 0.5) * 0.08 * detail_lod;
+            albedo *= 1.0 + tile_var + char_grain - tile_gap * 0.24;
+            roughness = clamp(roughness + tile_gap * 0.06 - tile_var * 0.20, 0.78, 0.98);
+            micro_ao = 1.0 - tile_gap * 0.22;
+            bump_u = ((tf.x - 0.5) * tile_gap * 0.12 + char_grain * 0.5);
+            bump_v = ((tf.y - 0.5) * tile_gap * 0.12 + tile_var * 0.25);
+        } else if (mat_id == 7) {
+            // MAT_GOLD_FOIL: crumpled Kapton MLI crinkled normal perturbation
+            float c1 = tri_noise(v_local_pos * 14.0, bw);
+            float c2 = tri_noise(v_local_pos * 29.0 + vec3(4.1, 7.3, 2.9), bw);
+            float c3 = tri_noise(v_local_pos * 14.0 + vec3(0.11, 0.0, 0.0), bw);
+            float c4 = tri_noise(v_local_pos * 14.0 + vec3(0.0, 0.11, 0.0), bw);
+            float crinkle_u = (c3 - c1) * 4.5 + (c2 - 0.5) * 0.55;
+            float crinkle_v = (c4 - c1) * 4.5 - (c2 - 0.5) * 0.45;
+            albedo *= 1.0 + (c1 - 0.5) * 0.08 * detail_lod;
+            roughness = clamp(roughness + (c2 - 0.5) * 0.08 * detail_lod, 0.12, 0.36);
+            bump_u = crinkle_u * 0.22 * detail_lod;
+            bump_v = crinkle_v * 0.22 * detail_lod;
+        } else if (mat_id == 8) {
+            // MAT_THERMAL_BLANKET: quilted diamond thermal stitch pattern
+            vec2 b_uv = (bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy)) * 4.2;
+            vec2 d_uv = vec2(b_uv.x + b_uv.y, b_uv.x - b_uv.y);
+            vec2 df = fract(d_uv);
+            float sx = 1.0 - smoothstep(0.03, 0.09, min(df.x, 1.0 - df.x));
+            float sy = 1.0 - smoothstep(0.03, 0.09, min(df.y, 1.0 - df.y));
+            float stitch = max(sx, sy) * detail_lod;
+            float puff_x = (df.x - 0.5) * (1.0 - stitch);
+            float puff_y = (df.y - 0.5) * (1.0 - stitch);
+            float weave = (tri_noise(v_local_pos * 28.0, bw) - 0.5) * 0.05 * detail_lod;
+            albedo *= 1.0 - stitch * 0.12 + weave;
+            roughness = clamp(roughness + stitch * 0.14, 0.50, 0.85);
+            micro_ao = 1.0 - stitch * 0.14;
+            bump_u = puff_x * 0.14 * detail_lod;
+            bump_v = puff_y * 0.14 * detail_lod;
+        } else if (mat_id == 9) {
+            // MAT_SOLAR_GLASS: PV wafer cell grid + crisp Fresnel sky/sun reflection
+            vec2 g_uv = (bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy)) * 5.5;
+            vec2 gf = fract(g_uv);
+            float bus_x = 1.0 - smoothstep(0.025, 0.06, min(gf.x, 1.0 - gf.x));
+            float bus_y = 1.0 - smoothstep(0.025, 0.06, min(gf.y, 1.0 - gf.y));
+            float busbar = max(bus_x, bus_y) * detail_lod;
+            float finger = (1.0 - smoothstep(0.04, 0.11, abs(fract(g_uv.x * 6.0) - 0.5))) * 0.25 * detail_lod;
+            albedo = mix(albedo, vec3(0.72, 0.78, 0.86), clamp(busbar * 0.42 + finger * 0.18, 0.0, 0.55));
+            roughness = clamp(roughness + busbar * 0.24, 0.04, 0.35);
+            solar_fresnel_boost = 0.65;
+        } else if (mat_id == 10) {
+            // MAT_CONCRETE: 6 m expansion joints + scorch/weathering
+            vec2 c_uv = v_world_pos.xz / 6.0;
+            vec2 cf = fract(c_uv);
+            float jx = 1.0 - smoothstep(0.004, 0.013, min(cf.x, 1.0 - cf.x));
+            float jy = 1.0 - smoothstep(0.004, 0.013, min(cf.y, 1.0 - cf.y));
+            float joint = max(jx, jy) * detail_lod * smoothstep(0.35, 0.85, abs(n.y));
+            float weather = (tri_noise(v_world_pos * 0.42, bw) - 0.5) * detail_lod;
+            float agg = (tri_noise(v_world_pos * 5.5, bw) - 0.5) * detail_lod;
+            albedo *= 1.0 + weather * 0.14 + agg * 0.07 - joint * 0.22;
+            roughness = clamp(roughness + weather * 0.06 + joint * 0.06, 0.78, 0.98);
+            micro_ao = 1.0 - joint * 0.18;
+            bump_u = agg * 0.08;
+            bump_v = weather * 0.06 - joint * 0.08;
+        } else if (mat_id == 11) {
+            // MAT_TOWER_STEEL: painted structural steel grain
+            float grain = (tri_noise(v_local_pos * 9.0, bw) - 0.5) * detail_lod;
+            float streak = (vnoise2(vec2(v_local_pos.x * 4.0 + v_local_pos.z * 4.0, v_local_pos.y * 1.4)) - 0.5) * detail_lod;
+            albedo *= 1.0 + grain * 0.06 + streak * 0.05;
+            roughness = clamp(roughness + grain * 0.08 - streak * 0.04, 0.34, 0.68);
+            bump_u = grain * 0.055;
+            bump_v = streak * 0.04;
+        } else if (mat_id == 12) {
+            // MAT_REGOLITH: rocky micro-grain, ZERO metal panels!
+            float rock_coarse = (tri_noise(v_local_pos * 3.4, bw) - 0.5) * detail_lod;
+            float rock_fine = (tri_noise(v_local_pos * 15.0, bw) - 0.5) * detail_lod;
+            albedo *= 1.0 + rock_coarse * 0.18 + rock_fine * 0.10;
+            roughness = clamp(roughness + rock_coarse * 0.04, 0.86, 0.99);
+            micro_ao = 1.0 - clamp(-rock_coarse, 0.0, 0.5) * 0.20;
+            bump_u = rock_fine * 0.16;
+            bump_v = rock_coarse * 0.15;
+        } else if (mat_id == 14) {
+            // MAT_NOZZLE_INNER: subtle concentric inner-wall machining texture
+            float soot = (tri_noise(v_local_pos * 10.0, bw) - 0.5) * detail_lod;
+            albedo *= 1.0 + soot * 0.08;
+            roughness = clamp(roughness + soot * 0.08, 0.28, 0.60);
+        } else {
+            // MAT_LEGACY (0): subtle neutral grain without aggressive brick seams
+            float micro = (tri_noise(v_local_pos * 14.0, bw) - 0.5) * detail_lod;
+            albedo *= 1.0 + micro * 0.045;
+            roughness = clamp(roughness + micro * 0.05, 0.20, 0.85);
+            bump_u = micro * 0.04;
+        }
+
+        albedo = max(albedo, vec3(0.01));
         shaded_n = normalize(n + t_u * bump_u + t_v * bump_v);
+    } else if (mat_id == 9) {
+        solar_fresnel_boost = 0.65;
     }
 
-    // --- Real-Time 2048x2048 3x3 PCF Directional Shadow ---
+    // Material-specific HDR emissive channels (MAT_EMISSIVE_LAMP & MAT_NOZZLE_INNER)
+    if (mat_id == 13) {
+        // MAT_EMISSIVE_LAMP: crisp HDR floodlight / beacon LED
+        mat_emissive_hdr = albedo * (5.0 + emissive * 5.0);
+    } else if (mat_id == 14) {
+        // MAT_NOZZLE_INNER: incandescent blackbody inner throat glow driven by throttle * emissive
+        float throat_t = clamp(u_engine_throttle, 0.0, 1.0) * clamp(emissive, 0.0, 1.0);
+        if (throat_t > 0.01) {
+            vec3 bb_orange = vec3(1.15, 0.28, 0.03);
+            vec3 bb_hot    = vec3(1.55, 1.12, 0.45);
+            vec3 bb_white  = vec3(1.85, 1.68, 1.32);
+            vec3 throat_col = mix(bb_orange, bb_hot, smoothstep(0.18, 0.68, throat_t));
+            throat_col = mix(throat_col, bb_white, smoothstep(0.68, 1.0, throat_t));
+            float hdr_power = mix(4.0, 14.0, throat_t * throat_t);
+            mat_emissive_hdr = throat_col * (throat_t * hdr_power);
+        }
+        // Prevent generic legacy emissive blend from washing out unlit dark steel throat when throttle == 0
+        emissive = 0.0;
+    }
+
+    // --- Real-Time 2048x2048 9-Tap Rotated Vogel-Disk PCF Directional Shadow ---
     float shadow = sample_shadow_pcf(v_light_space_pos, n, l);
+    float sv = clamp(u_sun_vis, 0.0, 1.0);
 
     float ndotl_raw = dot(shaded_n, l);
     float ndotl = max(ndotl_raw, 0.0);
     float ndotv = max(dot(shaded_n, v), 0.001);
-    vec3 h = normalize(l + v);
-    float ndoth = max(dot(shaded_n, h), 0.0);
-    float vdoth = max(dot(v, h), 0.0);
-
-    // GGX microfacet specular + Schlick Fresnel for crisp aerospace metallic highlights
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
-    float d_ggx = a2 / (3.14159265 * denom * denom + 1e-5);
-    float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
-    float g_v = ndotv / (ndotv * (1.0 - k) + k);
-    float g_l = ndotl / (ndotl * (1.0 - k) + k);
-    float g_smith = g_v * g_l;
 
     vec3 f0 = mix(vec3(0.045), albedo * 0.88 + vec3(0.12), metallic);
-    float omvh = 1.0 - vdoth;
-    float omvh2 = omvh * omvh;
-    vec3 fresnel = f0 + (1.0 - f0) * (omvh2 * omvh2 * omvh);
+    if (mat_id == 9) {
+        f0 = vec3(0.08, 0.10, 0.14);
+    }
 
-    vec3 spec_brdf = (d_ggx * g_smith * fresnel) / max(4.0 * ndotv * ndotl, 0.02);
-    vec3 spec_clamped = min(spec_brdf, vec3(mix(2.2, 4.2, u_hdr_enabled)));
-    vec3 kd = (vec3(1.0) - fresnel) * (1.0 - metallic * 0.65);
+    // Raised metallic HDR specular peak clamp (24.0) so sun glints sparkle under AgX + bloom
+    float spec_peak = mix(3.2, 24.0, u_hdr_enabled);
     vec3 sun_color = vec3(1.08, 1.03, 0.96);
-    vec3 direct = (kd * albedo * 0.96 + spec_clamped * 0.82) * sun_color * ndotl * shadow;
+    vec3 sun_brdf = ggx_direct_brdf(
+        albedo,
+        metallic,
+        roughness,
+        f0,
+        shaded_n,
+        v,
+        l,
+        ndotv,
+        ndotl,
+        spec_peak
+    );
+    vec3 direct = sun_brdf * sun_color * ndotl * shadow * sv;
+
+    // --- 4-Spot Night Pad / VAB Floodlight Loop ---
+    vec3 spot_lit = vec3(0.0);
+    int scount = min(max(u_spot_count, 0), 4);
+    if (scount > 0) {
+        float spot_spec_peak = mix(2.4, 12.0, u_hdr_enabled);
+        for (int i = 0; i < 4; ++i) {
+            if (i >= scount) {
+                break;
+            }
+            vec3 to_light = u_spot_pos[i] - v_world_pos;
+            float dist2 = dot(to_light, to_light);
+            float inv_dist = inversesqrt(max(dist2, 1e-4));
+            vec3 l_spot = to_light * inv_dist;
+            float s_ndotl = max(dot(shaded_n, l_spot), 0.0);
+            if (s_ndotl <= 0.0) {
+                continue;
+            }
+            vec3 s_dir = normalize(u_spot_dir[i]);
+            float cos_theta = dot(-l_spot, s_dir);
+            float cone = smoothstep(0.42, 0.86, cos_theta);
+            if (cone <= 0.001) {
+                continue;
+            }
+            float atten = 1.0 / (1.0 + 0.0012 * dist2);
+            vec3 spot_brdf = ggx_direct_brdf(
+                albedo,
+                metallic,
+                roughness,
+                f0,
+                shaded_n,
+                v,
+                l_spot,
+                ndotv,
+                s_ndotl,
+                spot_spec_peak
+            );
+            spot_lit += spot_brdf * u_spot_color * (s_ndotl * cone * atten);
+        }
+    }
 
     // --- Dynamic Engine Exhaust Point Light ---
     vec3 engine_lit = vec3(0.0);
@@ -697,38 +1094,50 @@ void main() {
     float omnv = 1.0 - ndotv;
     float omnv2 = omnv * omnv;
     float fresnel_view = omnv2 * omnv2;
-    float rim_sun = smoothstep(-0.25, 0.55, ndotl_raw);
-    vec3 rim_light = mix(vec3(0.42, 0.68, 1.0), sun_color, 0.55)
-        * fresnel_view * rim_sun * (0.14 + 0.24 * metallic) * (0.35 + 0.65 * shadow);
+    float rim_sun = smoothstep(-0.25, 0.55, ndotl_raw) * sv;
+    vec3 rim_light = mix(u_planet_bounce * 1.15 + vec3(0.10), sun_color, 0.55)
+        * fresnel_view * rim_sun * (0.14 + 0.24 * metallic + solar_fresnel_boost * 0.25) * (0.35 + 0.65 * shadow);
 
-    // --- Analytic Procedural IBL Diffuse (fast hemisphere) & Specular Environment Reflections ---
+    // --- Analytic Procedural IBL Diffuse & Specular Environment Reflections (Dynamic Planetshine!) ---
     vec3 r_dir = reflect(-v, shaded_n);
-    vec3 env_diffuse = sample_env_diffuse_hemi(shaded_n, l, up_dir, u_space_blend);
-    vec3 env_spec    = sample_env_ibl(r_dir, roughness, l, up_dir, u_space_blend);
+    vec3 env_diffuse = sample_env_diffuse_hemi(shaded_n, l, up_dir, u_space_blend, u_planet_bounce, sv);
+    vec3 env_spec    = sample_env_ibl(r_dir, roughness, l, up_dir, u_space_blend, u_planet_bounce, sv);
 
     vec3 fresnel_ibl = f0 + (max(vec3(1.0 - roughness), f0) - f0) * (fresnel_view * omnv);
     vec3 ambient = albedo * env_diffuse * (0.58 * (1.0 - metallic * 0.55)) * micro_ao;
-    ambient += fresnel_ibl * env_spec * mix(0.28, 0.78, metallic) * (1.0 - roughness * 0.55) * micro_ao;
+    float spec_ibl_weight = mix(0.28, 0.82, metallic) + solar_fresnel_boost * (0.35 + 0.65 * fresnel_view);
+    ambient += fresnel_ibl * env_spec * spec_ibl_weight * (1.0 - roughness * 0.55) * micro_ao;
 
-    // Extra crisp downward Earthshine fill in flight/orbit
+    // Extra crisp downward Planetshine fill in flight/orbit (neutral concrete near pad, vivid Planetshine in orbit)
     float nadir_facing = clamp(dot(shaded_n, -up_dir) * 0.72 + 0.28, 0.0, 1.0);
-    float planet_sunlit = smoothstep(-0.22, 0.45, dot(up_dir, l));
-    vec3 earth_bounce_tint = mix(vec3(0.08, 0.20, 0.40), vec3(0.24, 0.54, 0.96), planet_sunlit);
-    vec3 earthshine = albedo * earth_bounce_tint * nadir_facing * u_earthshine_strength * 0.28 * micro_ao;
+    float planet_sunlit = smoothstep(-0.22, 0.45, dot(up_dir, l)) * sv;
+    vec3 ground_or_planet = mix(vec3(0.34, 0.35, 0.33), max(u_planet_bounce, vec3(0.01)), clamp(u_space_blend, 0.0, 1.0));
+    vec3 planet_bounce_tint = ground_or_planet * mix(0.20, 1.02, planet_sunlit);
+    vec3 planetshine = albedo * planet_bounce_tint * nadir_facing * u_earthshine_strength * 0.28 * micro_ao;
 
     // Reentry / aerodynamic heating glow: honor both explicit GPU heat tint & high-alt hot albedo
     float heat_alt = smoothstep(0.06, 0.22, u_space_blend);
     float heat_sig = smoothstep(0.38, 0.72, albedo.r - albedo.b) * smoothstep(0.72, 0.96, albedo.r);
     vec3 heat_emissive = vec3(1.25, 0.42, 0.08) * heat_sig * mix(0.32, 0.95, u_hdr_enabled) * u_earthshine_strength * heat_alt;
 
-    vec3 hdr_lit = (ambient + direct + engine_lit + earthshine + rim_light + heat_emissive + tint_glow) * 1.04;
+    vec3 hdr_lit = (ambient + direct + spot_lit + engine_lit + planetshine + rim_light + heat_emissive + tint_glow) * 1.04 + mat_emissive_hdr;
+
+    if (mat_id == 13) {
+        // Pure HDR lamp/LED emission directly (avoid dimming via legacy mix)
+        if (u_hdr_enabled > 0.5) {
+            frag_color = vec4(max(mat_emissive_hdr + tint_glow * 0.5, vec3(0.0)), 1.0);
+        } else {
+            frag_color = vec4(aces_tonemap(mat_emissive_hdr + tint_glow * 0.5), 1.0);
+        }
+        return;
+    }
 
     if (u_hdr_enabled > 0.5) {
-        vec3 final_hdr = mix(hdr_lit, albedo * 1.45 + tint_glow * 0.55, emissive);
+        vec3 final_hdr = mix(hdr_lit, albedo * 1.45 + tint_glow * 0.55 + mat_emissive_hdr, emissive);
         frag_color = vec4(max(final_hdr, vec3(0.0)), 1.0);
     } else {
         vec3 lit = aces_tonemap(hdr_lit * 1.06);
-        vec3 final_rgb = mix(lit, clamp(albedo * 1.15 + tint_glow * 0.45, 0.0, 1.0), emissive);
+        vec3 final_rgb = mix(lit, clamp(albedo * 1.15 + tint_glow * 0.45 + aces_tonemap(mat_emissive_hdr), 0.0, 1.0), emissive);
         frag_color = vec4(clamp(final_rgb, 0.0, 1.0), 1.0);
     }
 }
@@ -762,15 +1171,24 @@ out vec3 v_world_n;
 void main() {
     vec3 world_pos = (a_model * vec4(a_pos, 1.0)).xyz;
 
-    // Exact cofactor/adjugate of upper 3x3 handles uniform & non-uniform scale cleanly
+    // Exact cofactor/adjugate of upper 3x3 handles uniform & non-uniform scale cleanly.
+    // Blend local extrusion direction smoothly toward local radial direction so flat-shaded
+    // hard-edge polygons NEVER tear apart into disconnected shards!
     mat3 m = mat3(a_model);
     vec3 c0 = cross(m[1], m[2]);
     vec3 c1 = cross(m[2], m[0]);
     vec3 c2 = cross(m[0], m[1]);
-    vec3 n_raw = mat3(c0, c1, c2) * a_normal;
+    mat3 normal_mat = mat3(c0, c1, c2);
+
+    vec3 n_raw = normal_mat * a_normal;
     vec3 world_n = normalize(length(n_raw) > 1e-6 ? n_raw : vec3(0.0, 1.0, 0.0));
 
-    float ndotv = dot(world_n, u_airflow_dir);
+    vec3 local_radial = normalize(a_pos + vec3(0.0, 0.001, 0.0));
+    vec3 local_extrude = normalize(mix(local_radial, a_normal, 0.35));
+    vec3 ext_raw = normal_mat * local_extrude;
+    vec3 extrude_n = normalize(length(ext_raw) > 1e-6 ? ext_raw : world_n);
+
+    float ndotv = dot(extrude_n, u_airflow_dir);
 
     // Per-part exposure weight from a_tint.a (0.0 < a <= 1.0 -> per-part real temp_k heat).
     // Leeward shadowed parts (low temp) get reduced bow-shock brightness & thickness;
@@ -799,7 +1217,7 @@ void main() {
     if (ndotv > 0.0) {
         float standoff = (0.06 + 0.24 * billig) * (0.5 + 0.5 * intensity) * layer_scale * part_scale;
         float wind_w = smoothstep(0.0, 0.35, ndotv);
-        extruded += (world_n * 0.72 + u_airflow_dir * 0.48) * standoff * (0.55 + 0.45 * wind_w);
+        extruded += (extrude_n * 0.72 + u_airflow_dir * 0.48) * standoff * (0.55 + 0.45 * wind_w);
     }
 
     // Flanks & leeward faces sweep downstream along -u_airflow_dir into a fiery plasma wake
@@ -809,16 +1227,16 @@ void main() {
         float wake_wave = 0.7 + 0.3 * sin(flow_phase + u_layer * 1.9);
         float wake_stretch = wake_t * (1.2 + 3.8 * intensity) * wake_wave * mix(0.75, 1.38, u_layer) * part_scale;
         float radial_expand = (0.10 + 0.25 * wake_t) * mix(0.85, 1.48, u_layer) * part_scale;
-        extruded += (-u_airflow_dir * wake_stretch + world_n * radial_expand) * flank_blend;
+        extruded += (-u_airflow_dir * wake_stretch + extrude_n * radial_expand) * flank_blend;
         // Small transitional lip expansion across 0.0..0.15 so bow & wake join seamlessly without pinching
-        extruded += world_n * (0.04 + 0.08 * billig) * layer_scale * (1.0 - flank_blend);
+        extruded += extrude_n * (0.04 + 0.08 * billig) * layer_scale * (1.0 - flank_blend);
     }
 
     v_ndotv = ndotv;
     v_wake_t = wake_t;
     v_part_heat = part_heat;
     v_world_pos = extruded;
-    v_world_n = world_n;
+    v_world_n = extrude_n;
 
     gl_Position = u_view_proj * vec4(extruded, 1.0);
 }
@@ -946,6 +1364,160 @@ void main() {
 "#;
 
 // ============================================================================
+// Procedural 3D Planetary Surface Rock & Ice Crystal Scatter Mesh Builders
+// ============================================================================
+
+/// Build a deterministic organic perturbed icosahedron boulder or crystalline spire mesh (~40 tris).
+///
+/// - `is_ice == false`: angular weathered planetary regolith boulder (`MAT_REGOLITH`)
+/// - `is_ice == true`: faceted semi-translucent glacial ice crystal (`MAT_SOLAR_GLASS`)
+///
+/// Vertex colors use neutral high-value shading with subtle facet AO so `TINT_MODE_SCATTER_TINT`
+/// or biome albedo overrides modulate cleanly without darkening.
+pub fn build_scatter_boulder_mesh(is_ice: bool) -> Vec<MeshVertex> {
+    let phi = (1.0_f32 + 5.0_f32.sqrt()) * 0.5;
+    let raw_verts: [Vec3; 12] = [
+        Vec3::new(-1.0, phi, 0.0),
+        Vec3::new(1.0, phi, 0.0),
+        Vec3::new(-1.0, -phi, 0.0),
+        Vec3::new(1.0, -phi, 0.0),
+        Vec3::new(0.0, -1.0, phi),
+        Vec3::new(0.0, 1.0, phi),
+        Vec3::new(0.0, -1.0, -phi),
+        Vec3::new(0.0, 1.0, -phi),
+        Vec3::new(phi, 0.0, -1.0),
+        Vec3::new(phi, 0.0, 1.0),
+        Vec3::new(-phi, 0.0, -1.0),
+        Vec3::new(-phi, 0.0, 1.0),
+    ];
+
+    const ICO_FACES: [[usize; 3]; 20] = [
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+
+    let perturb = |dir: Vec3| -> Vec3 {
+        let n = dir.normalize();
+        let w1 = (n.x * 3.7 + n.y * 2.3 - n.z * 4.1).sin();
+        let w2 = (n.y * 5.3 + n.z * 3.1 - n.x * 2.7).cos();
+        let w3 = (n.z * 6.1 - n.x * 4.7 + n.y * 1.9).sin();
+        if is_ice {
+            // Faceted crystal cluster: taller vertical spire with angular beveled ridges
+            let ridge = 0.78 + 0.24 * w1.abs() + 0.14 * w2 + 0.08 * w3;
+            let mut p = Vec3::new(n.x * 0.72, n.y * 1.32, n.z * 0.76) * ridge;
+            if p.y < -0.25 {
+                p.y = -0.25 + (p.y + 0.25) * 0.35;
+            }
+            p.y += 0.32;
+            p
+        } else {
+            // Squat weathered boulder slightly flattened on bottom so it seats naturally into terrain
+            let lump = 0.80 + 0.18 * w1 + 0.11 * w2 + 0.06 * w3;
+            let mut p = Vec3::new(n.x * 1.12, n.y * 0.78, n.z * 1.04) * lump;
+            if p.y < -0.22 {
+                p.y = -0.22 + (p.y + 0.22) * 0.30;
+            }
+            p.y += 0.24;
+            p
+        }
+    };
+
+    let base_verts: Vec<Vec3> = raw_verts.iter().map(|&v| perturb(v)).collect();
+    let mat = if is_ice { MAT_SOLAR_GLASS } else { MAT_REGOLITH };
+    let mat_alpha = pack_mat_alpha(mat, 0.0);
+
+    // Split each of the 20 icosahedron faces into 2 triangles (40 triangles total, 120 vertices)
+    // by inserting a perturbed midpoint on the longest edge for natural jagged rocky silhouettes.
+    let mut out = Vec::with_capacity(40 * 3);
+    for &[i0, i1, i2] in &ICO_FACES {
+        let p0 = base_verts[i0];
+        let p1 = base_verts[i1];
+        let p2 = base_verts[i2];
+
+        let e01 = (p1 - p0).length_squared();
+        let e12 = (p2 - p1).length_squared();
+        let e20 = (p0 - p2).length_squared();
+
+        let (a, b, c) = if e01 >= e12 && e01 >= e20 {
+            (p0, p1, p2)
+        } else if e12 >= e20 {
+            (p1, p2, p0)
+        } else {
+            (p2, p0, p1)
+        };
+
+        let mid_dir = (a + b) * 0.5;
+        let mid_raw = if mid_dir.length_squared() > 1e-6 {
+            perturb(mid_dir)
+        } else {
+            mid_dir
+        };
+        let mid = mid_raw.lerp((a + b) * 0.5, 0.35);
+
+        let sub_tris = [[a, mid, c], [mid, b, c]];
+        for tri in sub_tris {
+            let mut normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+            if normal.length_squared() > 1e-8 {
+                normal = normal.normalize();
+            } else {
+                normal = Vec3::Y;
+            }
+            let centroid = (tri[0] + tri[1] + tri[2]) / 3.0;
+            // Ensure outward-facing winding
+            let (v0, v1, v2, n_out) = if normal.dot(centroid - Vec3::new(0.0, 0.25, 0.0)) < 0.0 {
+                (tri[0], tri[2], tri[1], -normal)
+            } else {
+                (tri[0], tri[1], tri[2], normal)
+            };
+
+            let shade = (0.86 + 0.14 * n_out.y.clamp(-1.0, 1.0)).clamp(0.72, 1.0);
+            let rgb = if is_ice {
+                [0.78 * shade, 0.90 * shade, 0.98 * shade]
+            } else {
+                [0.76 * shade, 0.74 * shade, 0.71 * shade]
+            };
+            let color = [rgb[0], rgb[1], rgb[2], mat_alpha];
+            let n_arr = n_out.to_array();
+            out.push(MeshVertex {
+                pos: v0.to_array(),
+                normal: n_arr,
+                color,
+            });
+            out.push(MeshVertex {
+                pos: v1.to_array(),
+                normal: n_arr,
+                color,
+            });
+            out.push(MeshVertex {
+                pos: v2.to_array(),
+                normal: n_arr,
+                color,
+            });
+        }
+    }
+
+    out
+}
+
+// ============================================================================
 // GPU Resource Management & Instanced Render Passes
 // ============================================================================
 
@@ -968,6 +1540,13 @@ struct InstancedSolidUniforms {
     time_s: Option<glow::UniformLocation>,
     airflow_dir: Option<glow::UniformLocation>,
     heat_dir_strength: Option<glow::UniformLocation>,
+    planet_bounce: Option<glow::UniformLocation>,
+    sun_vis: Option<glow::UniformLocation>,
+    engine_throttle: Option<glow::UniformLocation>,
+    spot_pos: [Option<glow::UniformLocation>; 4],
+    spot_dir: [Option<glow::UniformLocation>; 4],
+    spot_color: Option<glow::UniformLocation>,
+    spot_count: Option<glow::UniformLocation>,
     shadow_map: Option<glow::UniformLocation>,
 }
 
@@ -1074,6 +1653,23 @@ impl InstancedPartGfx {
                 time_s: gl.get_uniform_location(solid_program, "u_time_s"),
                 airflow_dir: gl.get_uniform_location(solid_program, "u_airflow_dir"),
                 heat_dir_strength: gl.get_uniform_location(solid_program, "u_heat_dir_strength"),
+                planet_bounce: gl.get_uniform_location(solid_program, "u_planet_bounce"),
+                sun_vis: gl.get_uniform_location(solid_program, "u_sun_vis"),
+                engine_throttle: gl.get_uniform_location(solid_program, "u_engine_throttle"),
+                spot_pos: [
+                    gl.get_uniform_location(solid_program, "u_spot_pos[0]"),
+                    gl.get_uniform_location(solid_program, "u_spot_pos[1]"),
+                    gl.get_uniform_location(solid_program, "u_spot_pos[2]"),
+                    gl.get_uniform_location(solid_program, "u_spot_pos[3]"),
+                ],
+                spot_dir: [
+                    gl.get_uniform_location(solid_program, "u_spot_dir[0]"),
+                    gl.get_uniform_location(solid_program, "u_spot_dir[1]"),
+                    gl.get_uniform_location(solid_program, "u_spot_dir[2]"),
+                    gl.get_uniform_location(solid_program, "u_spot_dir[3]"),
+                ],
+                spot_color: gl.get_uniform_location(solid_program, "u_spot_color"),
+                spot_count: gl.get_uniform_location(solid_program, "u_spot_count"),
                 shadow_map: gl.get_uniform_location(solid_program, "u_shadow_map"),
             };
             let plasma_uniforms = PlasmaShellUniforms {
@@ -1118,11 +1714,25 @@ impl InstancedPartGfx {
         matches!(cache.get(part_id), Some((rev, _)) if *rev == catalog_rev)
     }
 
+    /// Ensure the deterministic procedural 3D surface boulder (`SCATTER_MESH_ROCK_ID`) and
+    /// ice crystal (`SCATTER_MESH_ICE_ID`) static GPU meshes are uploaded once with `SCATTER_MESH_REV`.
+    #[allow(dead_code)]
+    pub fn ensure_scatter_meshes(&mut self, gl: &glow::Context) {
+        if !self.has_mesh(SCATTER_MESH_ROCK_ID, SCATTER_MESH_REV) {
+            let rock_verts = build_scatter_boulder_mesh(false);
+            self.ensure_mesh(gl, SCATTER_MESH_ROCK_ID, SCATTER_MESH_REV, &rock_verts);
+        }
+        if !self.has_mesh(SCATTER_MESH_ICE_ID, SCATTER_MESH_REV) {
+            let ice_verts = build_scatter_boulder_mesh(true);
+            self.ensure_mesh(gl, SCATTER_MESH_ICE_ID, SCATTER_MESH_REV, &ice_verts);
+        }
+    }
+
     /// Upload a static local-space part mesh to the GPU **once** per `(part_id, catalog_rev)`.
     ///
     /// - Subsequent calls for the same `(part_id, catalog_rev)` are O(1) zero-alloc no-ops.
     /// - When `catalog_rev` advances (TOML hot-reload `R`), all stale-revision VAOs/VBOs are
-    ///   automatically destroyed and evicted from GPU memory.
+    ///   automatically destroyed and evicted from GPU memory (preserving persistent scatter meshes).
     pub fn ensure_mesh(
         &self,
         gl: &glow::Context,
@@ -1143,7 +1753,8 @@ impl InstancedPartGfx {
         }
 
         // Purge stale catalog revisions whenever a newer TOML revision arrives
-        if catalog_rev > self.latest_catalog_rev.get() {
+        // (never advance `latest_catalog_rev` for the sentinel `SCATTER_MESH_REV`!)
+        if catalog_rev != SCATTER_MESH_REV && catalog_rev > self.latest_catalog_rev.get() {
             self.purge_stale_revisions(gl, catalog_rev);
             self.latest_catalog_rev.set(catalog_rev);
         }
@@ -1209,12 +1820,13 @@ impl InstancedPartGfx {
         }
     }
 
-    /// Delete and remove all cached GPU meshes whose `catalog_rev != active_rev`.
+    /// Delete and remove all cached GPU meshes whose `catalog_rev != active_rev`
+    /// (always preserving persistent procedural scatter meshes tagged with `SCATTER_MESH_REV`).
     pub fn purge_stale_revisions(&self, gl: &glow::Context, active_rev: u64) {
         let mut cache = self.mesh_cache.borrow_mut();
         unsafe {
             cache.retain(|_, (rev, mesh)| {
-                if *rev != active_rev {
+                if *rev != active_rev && *rev != SCATTER_MESH_REV {
                     gl.delete_vertex_array(mesh.vao);
                     gl.delete_buffer(mesh.vbo);
                     false
@@ -1238,7 +1850,12 @@ impl InstancedPartGfx {
             return;
         }
 
-        if let Some(max_rev) = batches.iter().map(|b| b.catalog_rev).max() {
+        if let Some(max_rev) = batches
+            .iter()
+            .filter(|b| b.catalog_rev != SCATTER_MESH_REV)
+            .map(|b| b.catalog_rev)
+            .max()
+        {
             if max_rev > self.latest_catalog_rev.get() {
                 self.purge_stale_revisions(gl, max_rev);
                 self.latest_catalog_rev.set(max_rev);
@@ -1337,8 +1954,9 @@ impl InstancedPartGfx {
         }
     }
 
-    /// Instanced opaque PBR / Procedural IBL / 3×3 PCF Shadow / Engine-Light pass.
-    #[allow(clippy::too_many_arguments)]
+    /// Instanced opaque PBR / Procedural IBL / Vogel-Disk PCF Shadow / Engine-Light pass
+    /// (backwards-compatible wrapper forwarding `InstancedLightEnv::default()`).
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn draw_solid_pass(
         &self,
         gl: &glow::Context,
@@ -1357,6 +1975,53 @@ impl InstancedPartGfx {
         time_s: f32,
         airflow_dir: Vec3,
         heat_dir_strength: f32,
+        batches: &[PartInstanceBatch],
+    ) {
+        let default_env = InstancedLightEnv::default();
+        self.draw_solid_pass_with_env(
+            gl,
+            view_proj,
+            light_vp,
+            camera_pos,
+            sun_dir,
+            earth_up,
+            earthshine_strength,
+            space_blend,
+            engine_light_pos,
+            engine_light_col,
+            hdr_enabled,
+            shadow_enabled,
+            shadow_tex,
+            time_s,
+            airflow_dir,
+            heat_dir_strength,
+            &default_env,
+            batches,
+        );
+    }
+
+    /// Instanced opaque 15-Material PBR / Dynamic Planetshine IBL / 4-Spot Night Floodlights /
+    /// Rotated 9-Tap Vogel-Disk PCF Shadow / Engine-Light pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_solid_pass_with_env(
+        &self,
+        gl: &glow::Context,
+        view_proj: Mat4,
+        light_vp: Mat4,
+        camera_pos: Vec3,
+        sun_dir: Vec3,
+        earth_up: Vec3,
+        earthshine_strength: f32,
+        space_blend: f32,
+        engine_light_pos: Vec3,
+        engine_light_col: Vec3,
+        hdr_enabled: bool,
+        shadow_enabled: bool,
+        shadow_tex: Option<glow::Texture>,
+        time_s: f32,
+        airflow_dir: Vec3,
+        heat_dir_strength: f32,
+        env: &InstancedLightEnv,
         batches: &[PartInstanceBatch],
     ) {
         if batches.is_empty() {
@@ -1387,6 +2052,51 @@ impl InstancedPartGfx {
         } else {
             0.0
         };
+        let planet_bounce = Vec3::new(
+            if env.planet_bounce.x.is_finite() {
+                env.planet_bounce.x.max(0.0)
+            } else {
+                0.24
+            },
+            if env.planet_bounce.y.is_finite() {
+                env.planet_bounce.y.max(0.0)
+            } else {
+                0.54
+            },
+            if env.planet_bounce.z.is_finite() {
+                env.planet_bounce.z.max(0.0)
+            } else {
+                0.96
+            },
+        );
+        let sun_vis = if env.sun_vis.is_finite() {
+            env.sun_vis.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let engine_throttle = if env.engine_throttle.is_finite() {
+            env.engine_throttle.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let spot_count = env.spot_count.clamp(0, 4);
+        let spot_color = Vec3::new(
+            if env.spot_color.x.is_finite() {
+                env.spot_color.x.max(0.0)
+            } else {
+                0.0
+            },
+            if env.spot_color.y.is_finite() {
+                env.spot_color.y.max(0.0)
+            } else {
+                0.0
+            },
+            if env.spot_color.z.is_finite() {
+                env.spot_color.z.max(0.0)
+            } else {
+                0.0
+            },
+        );
         let vp = view_proj.to_cols_array();
         let lvp = light_vp.to_cols_array();
 
@@ -1450,6 +2160,36 @@ impl InstancedPartGfx {
             }
             if let Some(loc) = &self.solid_uniforms.heat_dir_strength {
                 gl.uniform_1_f32(Some(loc), dir_strength);
+            }
+            if let Some(loc) = &self.solid_uniforms.planet_bounce {
+                gl.uniform_3_f32(
+                    Some(loc),
+                    planet_bounce.x,
+                    planet_bounce.y,
+                    planet_bounce.z,
+                );
+            }
+            if let Some(loc) = &self.solid_uniforms.sun_vis {
+                gl.uniform_1_f32(Some(loc), sun_vis);
+            }
+            if let Some(loc) = &self.solid_uniforms.engine_throttle {
+                gl.uniform_1_f32(Some(loc), engine_throttle);
+            }
+            for i in 0..4 {
+                if let Some(loc) = &self.solid_uniforms.spot_pos[i] {
+                    let p = env.spot_pos[i];
+                    gl.uniform_3_f32(Some(loc), p.x, p.y, p.z);
+                }
+                if let Some(loc) = &self.solid_uniforms.spot_dir[i] {
+                    let d = env.spot_dir[i].try_normalize().unwrap_or(Vec3::NEG_Y);
+                    gl.uniform_3_f32(Some(loc), d.x, d.y, d.z);
+                }
+            }
+            if let Some(loc) = &self.solid_uniforms.spot_color {
+                gl.uniform_3_f32(Some(loc), spot_color.x, spot_color.y, spot_color.z);
+            }
+            if let Some(loc) = &self.solid_uniforms.spot_count {
+                gl.uniform_1_i32(Some(loc), spot_count);
             }
 
             // Bind shadow map on TEXTURE3 (matches GlSceneRenderer convention, avoids PlanetGfx TEXTURE0/1)
@@ -1841,11 +2581,55 @@ mod tests {
         assert_eq!(p.plasma_color, [1.0, 0.56, 0.16]);
         assert_eq!(p.time_s, 0.0);
 
+        assert!(INSTANCED_SOLID_VERT_SRC.contains("flat out int v_mat_id;"));
+        assert!(INSTANCED_SOLID_VERT_SRC.contains("out float v_emissive;"));
+        assert!(INSTANCED_SOLID_VERT_SRC.contains("out vec3 v_local_pos;"));
         assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_airflow_dir"));
         assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_heat_dir_strength"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_planet_bounce"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_sun_vis"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_engine_throttle"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_spot_pos[4]"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_spot_dir[4]"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_spot_color"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("u_spot_count"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("abs(mode - 5.0) < 0.25"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("abs(mode - 4.0) < 0.25"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("mat_id == 14"));
+        assert!(INSTANCED_SOLID_FRAG_SRC.contains("0.00045"));
         assert!(PLASMA_SHELL_VERT_SRC.contains("0.143 * exp(3.24 / m2)"));
+        assert!(PLASMA_SHELL_VERT_SRC.contains("mix(local_radial, a_normal, 0.35)"));
         assert!(PLASMA_SHELL_VERT_SRC.contains("u_layer"));
         assert!(PLASMA_SHELL_FRAG_SRC.contains("u_plasma_color"));
         assert!(PLASMA_SHELL_FRAG_SRC.contains("u_hdr_enabled"));
+    }
+
+    #[test]
+    fn scatter_boulder_meshes_have_40_tris_and_proper_material_ids() {
+        use crate::scene::part_meshes::unpack_mat_alpha;
+
+        let rock = build_scatter_boulder_mesh(false);
+        let ice = build_scatter_boulder_mesh(true);
+        assert_eq!(rock.len(), 120); // 40 triangles
+        assert_eq!(ice.len(), 120);
+
+        for v in &rock {
+            let (mat, em) = unpack_mat_alpha(v.color[3]);
+            assert_eq!(mat, MAT_REGOLITH);
+            assert!(em.abs() < 1e-4);
+            let n_len = Vec3::from_array(v.normal).length();
+            assert!((n_len - 1.0).abs() < 1e-3);
+        }
+
+        for v in &ice {
+            let (mat, em) = unpack_mat_alpha(v.color[3]);
+            assert_eq!(mat, MAT_SOLAR_GLASS);
+            assert!(em.abs() < 1e-4);
+            let n_len = Vec3::from_array(v.normal).length();
+            assert!((n_len - 1.0).abs() < 1e-3);
+        }
+
+        let scatter_tint = PartInstanceGpu::pack_scatter_tint([0.62, 0.34, 0.22]);
+        assert_eq!(scatter_tint[3], TINT_MODE_SCATTER_TINT);
     }
 }

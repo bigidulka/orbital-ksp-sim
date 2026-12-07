@@ -542,6 +542,11 @@ pub struct PartDef {
     pub color_rgb: [f32; 3],
     #[serde(default = "default_accent")]
     pub accent_rgb: [f32; 3],
+    /// Optional flight-hardware PBR material class override (e.g. `"white_paint"`, `"sofi_foam"`,
+    /// `"stainless"`, `"aluminum"`, `"nozzle_metal"`, `"heatshield"`, `"gold_foil"`,
+    /// `"thermal_blanket"`, `"solar_glass"`). When `None`, `part_meshes` picks sensible defaults.
+    #[serde(default)]
+    pub material: Option<String>,
     /// Optional external glTF 2.0 binary mesh path (`.glb`, relative to `data/`) for zero-Rust modding!
     #[serde(default)]
     pub mesh: Option<String>,

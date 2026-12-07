@@ -174,12 +174,19 @@ pub fn sample_voronoi_craters(
 
     let p = dir * cell_frequency;
     let (bx, by, bz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
-    let r_min = radius_min_frac.clamp(0.05, 0.65);
-    let r_max = radius_max_frac.max(r_min).clamp(r_min, 0.85);
     let rim_w = rim_width.max(0.05);
+    // Guarantee every crater + raised rim stays strictly inside its 3x3x3 neighborhood on the
+    // unit sphere (zero lattice boundary cliffs).
+    let r_eff = (radius_max_frac * (1.0 + rim_w)).min(0.46);
+    let r_max = (r_eff / (1.0 + rim_w)).clamp(0.04, 0.44);
+    let r_min = radius_min_frac.clamp(0.03, r_max);
+    let shell_tol = 0.85_f64;
     let floor_h = floor_flatness.clamp(-0.98, -0.05);
     let k_smooth = smoothness.clamp(0.01, 0.6);
     let rim_ratio = if depth_m.abs() > 1e-6 { rim_height_m / depth_m } else { 0.0 };
+    // Smooth crater profile slope cap: ensure physical depth/radius aspect ratio even for high-freq craters
+    let max_depth_for_freq = (depth_m.abs()).min(depth_m.abs() * (1.0 / (1.0 + (cell_frequency * 0.012))));
+    let eff_depth_m = depth_m.signum() * max_depth_for_freq;
 
     let mut total_delta_m = 0.0;
     let mut max_rim_factor = 0.0_f64;
@@ -194,33 +201,56 @@ pub fn sample_voronoi_craters(
                 let h3 = splitmix64(h2);
 
                 let cell_vec = DVec3::new(
-                    (cx as f64) + 0.15 + 0.70 * hash_to_unit(h0),
-                    (cy as f64) + 0.15 + 0.70 * hash_to_unit(h1),
-                    (cz as f64) + 0.15 + 0.70 * hash_to_unit(h2),
+                    (cx as f64) + 0.22 + 0.56 * hash_to_unit(h0),
+                    (cy as f64) + 0.22 + 0.56 * hash_to_unit(h1),
+                    (cz as f64) + 0.22 + 0.56 * hash_to_unit(h2),
                 );
                 let len_sq = cell_vec.length_squared();
                 if len_sq < 1e-12 {
                     continue;
                 }
-                let center_dir = cell_vec / len_sq.sqrt();
+                let cell_len = len_sq.sqrt();
+                let radial_err = (cell_len - cell_frequency).abs();
+                if radial_err > shell_tol {
+                    continue;
+                }
+                let center_dir = cell_vec / cell_len;
+
+                // Continuous C1 window inside the 3x3x3 integer-cell neighborhood:
+                // cell `(cx, cy, cz)` is included iff `p` lies inside `[cx - 1, cx + 2)^3`,
+                // i.e. `|p - (c + 0.5)|_inf < 1.5`. Fading smoothly to 0 before 1.46 guarantees
+                // ZERO step discontinuities as `floor(p)` crosses any integer lattice plane!
+                let cell_center = DVec3::new(cx as f64 + 0.5, cy as f64 + 0.5, cz as f64 + 0.5);
+                let d_box = (p - cell_center).abs();
+                let box_inf = d_box.x.max(d_box.y).max(d_box.z);
+                if box_inf >= 1.46 {
+                    continue;
+                }
 
                 let u_rad = hash_to_unit(h3);
-                let radius_unit = (r_min + (r_max - r_min) * (u_rad * u_rad)) / cell_frequency;
+                let r_frac = r_min + (r_max - r_min) * (u_rad * u_rad);
+                let radius_unit = r_frac / cell_frequency;
                 let outer_unit = radius_unit * (1.0 + rim_w);
                 let chord_sq = (dir - center_dir).length_squared();
                 if chord_sq >= outer_unit * outer_unit {
                     continue;
                 }
 
+                // Scale crater depth linearly with crater diameter (physical depth-to-diameter ratio ~0.18-0.25)
+                // so small craters stay realistic bowls rather than vertical 50 deg shafts!
+                let depth_scale = (r_frac / r_max.max(0.1)).clamp(0.28, 1.0);
                 let x = chord_sq.sqrt() / radius_unit;
                 let cavity = x * x - 1.0;
                 let rim_x = (x - 1.0 - rim_w).min(0.0);
                 let rim_shape = ((rim_x * rim_x) / (rim_w * rim_w)) * rim_ratio;
                 let crater_shape = smooth_min(smooth_max(cavity, floor_h, k_smooth), rim_shape, k_smooth);
-                let edge_fade = 1.0 - smoothstep(1.0 + rim_w * 0.78, 1.0 + rim_w, x);
+                let edge_fade = 1.0 - smoothstep(1.0 + rim_w * 0.72, 1.0 + rim_w, x);
+                let shell_fade = 1.0 - smoothstep(shell_tol * 0.55, shell_tol, radial_err);
+                let win_fade = 1.0 - smoothstep(1.10, 1.46, box_inf);
+                let w = edge_fade * shell_fade * win_fade;
 
-                total_delta_m += crater_shape * depth_m * edge_fade;
-                max_rim_factor = max_rim_factor.max(smoothstep(0.70, 0.98, x) * edge_fade);
+                total_delta_m += crater_shape * (eff_depth_m * depth_scale) * w;
+                max_rim_factor = max_rim_factor.max(smoothstep(0.70, 0.98, x) * w);
             }
         }
     }
@@ -228,10 +258,23 @@ pub fn sample_voronoi_craters(
     (total_delta_m, max_rim_factor.clamp(0.0, 1.0) as f32)
 }
 
+#[inline]
+fn soft_bound(h: f64, lo: f64, hi: f64, upper: bool) -> f64 {
+    let knee = ((hi - lo).max(1.0) * 0.08).clamp(40.0, if upper { 320.0 } else { 280.0 });
+    if upper {
+        let th = hi - knee;
+        if h > th { (hi - knee / (1.0 + (h - th) / knee)).min(hi) } else { h }
+    } else {
+        let th = lo + knee;
+        if h < th { (lo + knee / (1.0 + (th - h) / knee)).max(lo) } else { h }
+    }
+}
+
 fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: DVec3) -> TerrainSample {
     let mut h = profile.base_elevation_m;
     let mut ocean_depth_m = 0.0_f64;
-    let mut has_ocean = false;
+    let mut has_continents = false;
+    let mut flat_keep = 1.0_f64;
     let mut crater_rim = 0.0_f32;
     let mut canyon_factor = 0.0_f32;
     let mut polar_ice = 0.0_f32;
@@ -245,13 +288,12 @@ fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: D
             TerrainMod::Continents {
                 frequency, octaves, amplitude_m, sea_bias, ocean_floor_depth_m,
             } => {
+                has_continents = true;
                 let n = fbm3_f64(dir * frequency, octaves, 2.05, 0.5, mod_seed) + sea_bias;
-                if n >= 0.0 {
-                    h += n * amplitude_m;
-                } else {
-                    has_ocean = true;
-                    h += n * ocean_floor_depth_m.max(amplitude_m * 0.5);
-                }
+                let land_t = smoothstep(-0.08, 0.08, n);
+                let floor_scale = ocean_floor_depth_m.max(amplitude_m * 0.5);
+                let scale = floor_scale * (1.0 - land_t) + amplitude_m * land_t;
+                h += n * scale;
             }
             TerrainMod::MareBasins { frequency, octaves, amplitude_m, bias } => {
                 let n = fbm3_f64(dir * frequency, octaves, 2.0, 0.52, mod_seed) + bias;
@@ -273,8 +315,9 @@ fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: D
                 frequency, octaves, lacunarity, gain, amplitude_m,
                 mask_frequency, mask_threshold, min_alt_m, max_alt_m,
             } => {
-                let alt_mask = smoothstep(min_alt_m - 120.0, min_alt_m + 180.0, h)
-                    * (1.0 - smoothstep(max_alt_m - 250.0, max_alt_m + 250.0, h));
+                // Smooth wide transition band (prevents positive-feedback cliff when crossing min_alt_m on crater walls)
+                let alt_mask = smoothstep(min_alt_m - 350.0, min_alt_m + 550.0, h)
+                    * (1.0 - smoothstep(max_alt_m - 450.0, max_alt_m + 450.0, h));
                 if alt_mask > 1e-4 {
                     let mask_n = fbm3_f64(
                         dir * mask_frequency, 3, 2.0, 0.5,
@@ -326,6 +369,7 @@ fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: D
 
                 if arc_dist_m <= radius_flat_m {
                     h = site_alt;
+                    flat_keep = 0.0;
                     ocean_depth_m = 0.0;
                     crater_rim = 0.0;
                     canyon_factor = 0.0;
@@ -350,7 +394,6 @@ fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: D
                     let inland_m = coast_e - e_m;
 
                     let local_h = if inland_m <= -60.0 {
-                        has_ocean = true;
                         profile.sea_level_m - 12.0 - (-60.0 - inland_m).min(8000.0) * 0.04
                     } else {
                         let plain_h = smoothstep(-60.0, 1200.0, inland_m) * site_alt;
@@ -367,6 +410,7 @@ fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: D
 
                 let blend_outer = radius_blend_m.max(radius_flat_m + 100.0);
                 let flat_blend = 1.0 - smoothstep(radius_flat_m, blend_outer, arc_dist_m);
+                flat_keep = flat_keep.min(1.0 - flat_blend);
                 if flat_blend > 0.0 {
                     h = h * (1.0 - flat_blend) + site_alt * flat_blend;
                     let keep = (1.0 - flat_blend) as f32;
@@ -378,10 +422,51 @@ fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: D
         }
     }
 
-    h = h.clamp(profile.min_elevation_m, profile.max_elevation_m);
-    if has_ocean && h < profile.sea_level_m {
-        ocean_depth_m = (profile.sea_level_m - h).max(0.0);
-        h = profile.sea_level_m;
+    // Soft-clamp elevation bounds (prevents zero-relief flat spheres on Glacies/Pyros)
+    // and determine ocean strictly from Continents profile + `height < sea_level_m`.
+    if has_continents {
+        h = soft_bound(h, profile.min_elevation_m, profile.max_elevation_m, true);
+        if h < profile.sea_level_m {
+            let clamped_bed = h.max(profile.min_elevation_m);
+            ocean_depth_m = (profile.sea_level_m - clamped_bed).max(0.0);
+            h = profile.sea_level_m;
+        }
+    } else {
+        // Gentle low-basin undulation so soft-floored icy/scorched plains stay textured & hilly
+        let low_band = 1.0 - smoothstep(profile.min_elevation_m + 30.0, profile.min_elevation_m + 320.0, h);
+        if low_band > 1e-4 && flat_keep > 1e-4 {
+            let basin_seed = splitmix64(profile.seed ^ 0x4B1D_7F3E_91A5_20C3);
+            let undul = (fbm3_f64(dir * 12.0, 3, 2.05, 0.5, basin_seed) * 0.5 + 0.5) * 34.0;
+            let fiss = (1.0 - noise3_f64(dir * 29.0, splitmix64(basin_seed)).abs()).powi(2) * 14.0;
+            h += (undul + fiss) * low_band * flat_keep;
+        }
+        h = soft_bound(h, profile.min_elevation_m, profile.max_elevation_m, false);
+        h = soft_bound(h, profile.min_elevation_m, profile.max_elevation_m, true);
+    }
+
+    // Close-range physical micro-relief octave (~110 m & ~28 m wavelengths, 1.5..8 m amplitude),
+    // smoothly attenuated to 0.0 inside FlattenSite (Pad 39A stays exact 10.000 m) and over ocean.
+    if flat_keep > 1e-4 && ocean_depth_m <= 0.0 {
+        let shore_keep = if has_continents {
+            smoothstep(profile.sea_level_m, profile.sea_level_m + 14.0, h)
+        } else {
+            1.0
+        };
+        let detail_w = flat_keep * shore_keep;
+        if detail_w > 1e-4 {
+            let s_mid = splitmix64(profile.seed ^ 0x6A09_E667_F3BC_C908);
+            let s_fine = splitmix64(s_mid ^ 0xBB67_AE85_84CA_A73B);
+            let f_mid = (body.radius_m / 115.0).clamp(120.0, 8000.0);
+            let f_fine = (body.radius_m / 28.0).clamp(500.0, 32000.0);
+            let rough_boost = 0.65 + 0.35 * (mountain_factor.max(crater_rim) as f64);
+            let micro_m = (noise3_f64(dir * f_mid, s_mid) * 4.2 + noise3_f64(dir * f_fine, s_fine) * 1.8)
+                * rough_boost
+                * detail_w;
+            h = (h + micro_m).clamp(profile.min_elevation_m, profile.max_elevation_m);
+            if has_continents && h < profile.sea_level_m {
+                h = profile.sea_level_m;
+            }
+        }
     }
 
     if polar_ice < 0.01 && profile.biomes.polar_cap_lat < 89.5 {
@@ -602,6 +687,56 @@ mod tests {
                     s.height_m
                 );
             }
+        }
+    }
+
+    #[test]
+    fn selene_and_pyros_have_zero_voronoi_lattice_cliffs() {
+        let catalog = load_catalog();
+        let pad = DVec3::X;
+        for body_id in ["selene", "pyros"] {
+            let body = catalog.body(body_id).expect(body_id);
+            let step_rad = 200.0 / body.radius_m;
+            let (mut max_jump, mut prev_h) = (0.0_f64, None::<f64>);
+            for i in 0..5000usize {
+                let s = (i as f64) * step_rad;
+                let lat = 0.65 * (s * 0.37).sin();
+                let dir = DVec3::new(lat.cos() * s.cos(), lat.sin(), lat.cos() * s.sin()).normalize();
+                let h = terrain_height_at(body, dir, pad);
+                if let Some(ph) = prev_h { max_jump = max_jump.max((h - ph).abs()); }
+                prev_h = Some(h);
+            }
+            assert!(max_jump < 150.0, "{body_id} cliff jump {max_jump:.2} m over 200 m");
+        }
+    }
+
+    #[test]
+    fn thalassa_has_no_ocean_flag_cliff_and_glacies_pyros_not_flat_clamped() {
+        let catalog = load_catalog();
+        let pad = DVec3::X;
+        let thalassa = catalog.body("thalassa").expect("thalassa");
+        let step_rad = 200.0 / thalassa.radius_m;
+        let (mut max_jump, mut prev_h) = (0.0_f64, None::<f64>);
+        for i in 0..4000usize {
+            let s = (i as f64) * step_rad;
+            let lat = 0.45 * (s * 0.53).sin();
+            let dir = DVec3::new(lat.cos() * s.cos(), lat.sin(), lat.cos() * s.sin()).normalize();
+            let h = terrain_height_at(thalassa, dir, pad);
+            if let Some(ph) = prev_h { max_jump = max_jump.max((h - ph).abs()); }
+            prev_h = Some(h);
+        }
+        assert!(max_jump < 140.0, "Thalassa shoreline jump too steep: {max_jump:.2} m");
+
+        for body_id in ["glacies", "pyros"] {
+            let body = catalog.body(body_id).expect(body_id);
+            let (mut near_zero, n, ga) = (0usize, 600usize, std::f64::consts::PI * (3.0 - 5.0_f64.sqrt()));
+            for i in 0..n {
+                let y = 1.0 - (i as f64 / (n - 1) as f64) * 2.0;
+                let r = (1.0 - y * y).max(0.0).sqrt();
+                let dir = DVec3::new((ga * i as f64).cos() * r, y, (ga * i as f64).sin() * r).normalize();
+                if terrain_height_at(body, dir, pad) < 0.5 { near_zero += 1; }
+            }
+            assert!(near_zero * 10 < n, "{body_id} flat-clamped: {near_zero}/{n}");
         }
     }
 }

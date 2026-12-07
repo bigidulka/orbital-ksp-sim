@@ -29,6 +29,11 @@ pub(super) const TERRAIN_VERT_SRC: &str = include_str!("shaders/terrain.vert");
 pub(super) const TERRAIN_FRAG_SRC: &str = include_str!("shaders/terrain.frag");
 pub(super) const ATMO_VERT_SRC: &str = include_str!("shaders/atmo.vert");
 pub(super) const ATMO_FRAG_SRC: &str = include_str!("shaders/atmo.frag");
+pub(super) const PLANET_SURFACE_VERT_SRC: &str = include_str!("shaders/planet_surface.vert");
+pub(super) const PLANET_SURFACE_FRAG_SRC: &str = include_str!("shaders/planet_surface.frag");
+
+/// Visual inclination of Jovian's ring plane around body-fixed X (keeps equatorial orbits out of the ring sheet).
+pub const JOVIAN_RING_TILT_DEG: f32 = 22.0;
 
 pub(super) const RING_VERT_SRC: &str = r#"#version 330 core
 layout (location = 0) in vec2 a_uv;
@@ -42,7 +47,7 @@ out vec2 v_ring_xz;
 out vec3 v_world_pos;
 
 void main() {
-    // Expand unit quad [-1, 1]^2 to outer ring radius (2.35 * R_planet) in planet equatorial XZ plane
+    // Expand unit quad [-1, 1]^2 to outer ring radius (2.35 * R_planet) in tilted ring XZ plane
     float outer_r = u_radius * 2.35;
     vec3 local_p = vec3(a_uv.x * outer_r, 0.0, a_uv.y * outer_r);
     vec3 world_p = u_planet_center + u_body_basis * local_p;
@@ -58,6 +63,7 @@ in vec3 v_world_pos;
 
 uniform vec3 u_planet_center;
 uniform float u_radius;
+uniform mat3 u_body_basis;
 uniform vec3 u_sun_dir;
 uniform vec3 u_camera_pos;
 uniform vec3 u_primary_col;
@@ -88,6 +94,12 @@ void main() {
     float density = (0.34 + 0.38 * band_a + 0.16 * band_b + 0.12 * band_c)
                   * inner_c_ring * cassini_gap * encke_gap;
     float alpha = clamp(density * inner_fade * outer_fade * 0.82, 0.0, 0.88);
+
+    // Smooth near-camera plane fade (< 400 m to ring plane -> translucent ice mist, never an opaque wall)
+    vec3 ring_normal = normalize(u_body_basis[1]);
+    float dist_to_plane = abs(dot(u_camera_pos - u_planet_center, ring_normal));
+    float near_plane_fade = smoothstep(30.0, 400.0, dist_to_plane);
+    alpha *= mix(0.14, 1.0, near_plane_fade);
     if (alpha < 0.01) {
         discard;
     }
@@ -172,6 +184,8 @@ pub(super) struct SkyUniforms {
     pub altitude_norm: Option<glow::UniformLocation>,
     pub planet_enabled: Option<glow::UniformLocation>,
     pub time_s: Option<glow::UniformLocation>,
+    pub atmo_tint: Option<glow::UniformLocation>,
+    pub atmo_strength: Option<glow::UniformLocation>,
 }
 
 impl SkyUniforms {
@@ -184,6 +198,8 @@ impl SkyUniforms {
             altitude_norm: gl.get_uniform_location(p, "u_altitude_norm"),
             planet_enabled: gl.get_uniform_location(p, "u_planet_enabled"),
             time_s: gl.get_uniform_location(p, "u_time_s"),
+            atmo_tint: gl.get_uniform_location(p, "u_atmo_tint"),
+            atmo_strength: gl.get_uniform_location(p, "u_atmo_strength"),
         }
     }
 }
@@ -222,6 +238,8 @@ pub(super) struct EarthUniforms {
     pub primary_col: Option<glow::UniformLocation>,
     pub secondary_col: Option<glow::UniformLocation>,
     pub atmo_tint: Option<glow::UniformLocation>,
+    pub has_rings: Option<glow::UniformLocation>,
+    pub ring_tilt_rad: Option<glow::UniformLocation>,
 }
 
 impl EarthUniforms {
@@ -242,6 +260,8 @@ impl EarthUniforms {
             primary_col: gl.get_uniform_location(p, "u_primary_col"),
             secondary_col: gl.get_uniform_location(p, "u_secondary_col"),
             atmo_tint: gl.get_uniform_location(p, "u_atmo_tint"),
+            has_rings: gl.get_uniform_location(p, "u_has_rings"),
+            ring_tilt_rad: gl.get_uniform_location(p, "u_ring_tilt_rad"),
         }
     }
 }
@@ -335,6 +355,51 @@ impl RingUniforms {
             camera_pos: gl.get_uniform_location(p, "u_camera_pos"),
             primary_col: gl.get_uniform_location(p, "u_primary_col"),
             secondary_col: gl.get_uniform_location(p, "u_secondary_col"),
+        }
+    }
+}
+
+pub(super) struct PlanetSurfaceUniforms {
+    pub view_proj: Option<glow::UniformLocation>,
+    pub light_vp: Option<glow::UniformLocation>,
+    pub planet_center: Option<glow::UniformLocation>,
+    pub body_basis: Option<glow::UniformLocation>,
+    pub camera_pos: Option<glow::UniformLocation>,
+    pub sun_dir: Option<glow::UniformLocation>,
+    pub sun_vis: Option<glow::UniformLocation>,
+    pub time_s: Option<glow::UniformLocation>,
+    pub atmo_strength: Option<glow::UniformLocation>,
+    pub atmo_tint: Option<glow::UniformLocation>,
+    pub primary_col: Option<glow::UniformLocation>,
+    pub body_style: Option<glow::UniformLocation>,
+    pub alt_m: Option<glow::UniformLocation>,
+    pub engine_light_pos: Option<glow::UniformLocation>,
+    pub engine_light_col: Option<glow::UniformLocation>,
+    pub shadow_map: Option<glow::UniformLocation>,
+    pub shadow_enabled: Option<glow::UniformLocation>,
+}
+
+impl PlanetSurfaceUniforms {
+    pub(super) unsafe fn query(gl: &glow::Context, p: glow::Program) -> Self {
+        use glow::HasContext;
+        Self {
+            view_proj: gl.get_uniform_location(p, "u_view_proj"),
+            light_vp: gl.get_uniform_location(p, "u_light_vp"),
+            planet_center: gl.get_uniform_location(p, "u_planet_center"),
+            body_basis: gl.get_uniform_location(p, "u_body_basis"),
+            camera_pos: gl.get_uniform_location(p, "u_camera_pos"),
+            sun_dir: gl.get_uniform_location(p, "u_sun_dir"),
+            sun_vis: gl.get_uniform_location(p, "u_sun_vis"),
+            time_s: gl.get_uniform_location(p, "u_time_s"),
+            atmo_strength: gl.get_uniform_location(p, "u_atmo_strength"),
+            atmo_tint: gl.get_uniform_location(p, "u_atmo_tint"),
+            primary_col: gl.get_uniform_location(p, "u_primary_col"),
+            body_style: gl.get_uniform_location(p, "u_body_style"),
+            alt_m: gl.get_uniform_location(p, "u_alt_m"),
+            engine_light_pos: gl.get_uniform_location(p, "u_engine_light_pos"),
+            engine_light_col: gl.get_uniform_location(p, "u_engine_light_col"),
+            shadow_map: gl.get_uniform_location(p, "u_shadow_map"),
+            shadow_enabled: gl.get_uniform_location(p, "u_shadow_enabled"),
         }
     }
 }

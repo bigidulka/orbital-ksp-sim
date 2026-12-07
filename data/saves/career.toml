@@ -1,6 +1,6 @@
 mode = "Sandbox"
-science_points = 935.0
-funds = 1390000.0
+science_points = 1075.0
+funds = 1570000.0
 completed_reports = []
 flags = []
 next_flag_id = 1
@@ -51,7 +51,7 @@ title = "Explore Icy Moon Glacies"
 description = "Navigate to Terran's outer icy moon Glacies."
 reward_funds = 180000.0
 reward_science = 140.0
-completed = false
+completed = true
 
 [[contracts]]
 id = "ares_transfer"

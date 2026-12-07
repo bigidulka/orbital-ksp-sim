@@ -11,6 +11,7 @@ cross_section_m2 = 1.50
 max_temp_k = 2500.0
 color_rgb = [0.24, 0.26, 0.30]
 accent_rgb = [0.66, 0.40, 0.22]
+material = "nozzle_metal"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -55,6 +56,7 @@ cross_section_m2 = 1.10
 max_temp_k = 2600.0
 color_rgb = [0.20, 0.22, 0.26]
 accent_rgb = [0.30, 0.52, 0.72]
+material = "nozzle_metal"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -99,6 +101,7 @@ cross_section_m2 = 4.20
 max_temp_k = 2700.0
 color_rgb = [0.20, 0.22, 0.26]
 accent_rgb = [0.28, 0.48, 0.72]
+material = "nozzle_metal"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -143,6 +146,7 @@ cross_section_m2 = 0.65
 max_temp_k = 2400.0
 color_rgb = [0.30, 0.33, 0.38]
 accent_rgb = [0.30, 0.58, 0.52]
+material = "nozzle_metal"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -187,6 +191,7 @@ cross_section_m2 = 0.79
 max_temp_k = 2400.0
 color_rgb = [0.89, 0.90, 0.92]
 accent_rgb = [0.74, 0.36, 0.18]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -241,6 +246,7 @@ cross_section_m2 = 10.20
 max_temp_k = 2850.0
 color_rgb = [0.19, 0.21, 0.26]
 accent_rgb = [0.30, 0.52, 0.76]
+material = "nozzle_metal"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -285,6 +291,7 @@ cross_section_m2 = 4.50
 max_temp_k = 2750.0
 color_rgb = [0.20, 0.23, 0.28]
 accent_rgb = [0.26, 0.50, 0.76]
+material = "nozzle_metal"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -329,6 +336,7 @@ cross_section_m2 = 0.95
 max_temp_k = 2000.0
 color_rgb = [0.30, 0.33, 0.39]
 accent_rgb = [0.24, 0.76, 0.94]
+material = "aluminum"
 
 [parts.dimensions]
 kind = "Frustum"

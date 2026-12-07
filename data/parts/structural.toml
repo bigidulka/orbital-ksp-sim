@@ -11,6 +11,7 @@ cross_section_m2 = 1.40
 max_temp_k = 2000.0
 color_rgb = [0.14, 0.16, 0.20]
 accent_rgb = [0.84, 0.64, 0.16]
+material = "aluminum"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -43,6 +44,7 @@ cross_section_m2 = 4.91
 max_temp_k = 2100.0
 color_rgb = [0.13, 0.15, 0.19]
 accent_rgb = [0.84, 0.62, 0.16]
+material = "aluminum"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -75,6 +77,7 @@ cross_section_m2 = 0.55
 max_temp_k = 2300.0
 color_rgb = [0.89, 0.90, 0.93]
 accent_rgb = [0.72, 0.24, 0.18]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cone"
@@ -104,6 +107,7 @@ cross_section_m2 = 0.42
 max_temp_k = 2200.0
 color_rgb = [0.76, 0.79, 0.83]
 accent_rgb = [0.68, 0.30, 0.18]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Fin"
@@ -133,6 +137,7 @@ cross_section_m2 = 1.23
 max_temp_k = 1900.0
 color_rgb = [0.24, 0.27, 0.32]
 accent_rgb = [0.20, 0.58, 0.72]
+material = "aluminum"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -166,6 +171,7 @@ cross_section_m2 = 1.25
 max_temp_k = 3400.0
 color_rgb = [0.22, 0.19, 0.18]
 accent_rgb = [0.58, 0.38, 0.22]
+material = "heatshield"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -199,6 +205,7 @@ cross_section_m2 = 0.36
 max_temp_k = 2100.0
 color_rgb = [0.89, 0.90, 0.92]
 accent_rgb = [0.78, 0.38, 0.18]
+material = "thermal_blanket"
 
 [parts.dimensions]
 kind = "Cone"
@@ -228,6 +235,7 @@ cross_section_m2 = 0.20
 max_temp_k = 2000.0
 color_rgb = [0.32, 0.35, 0.40]
 accent_rgb = [0.78, 0.60, 0.20]
+material = "aluminum"
 
 [parts.dimensions]
 kind = "Fin"
@@ -251,6 +259,7 @@ cross_section_m2 = 0.28
 max_temp_k = 2100.0
 color_rgb = [0.24, 0.27, 0.32]
 accent_rgb = [0.84, 0.64, 0.16]
+material = "aluminum"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -278,6 +287,7 @@ cross_section_m2 = 11.04
 max_temp_k = 2600.0
 color_rgb = [0.13, 0.15, 0.19]
 accent_rgb = [0.84, 0.62, 0.16]
+material = "stainless"
 
 [parts.dimensions]
 kind = "Frustum"
@@ -310,6 +320,7 @@ cross_section_m2 = 0.92
 max_temp_k = 2800.0
 color_rgb = [0.26, 0.29, 0.34]
 accent_rgb = [0.64, 0.68, 0.74]
+material = "nozzle_metal"
 
 [parts.dimensions]
 kind = "Fin"
@@ -339,6 +350,7 @@ cross_section_m2 = 1.25
 max_temp_k = 2500.0
 color_rgb = [0.82, 0.85, 0.89]
 accent_rgb = [0.14, 0.16, 0.20]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Fin"
@@ -368,6 +380,7 @@ cross_section_m2 = 4.91
 max_temp_k = 2400.0
 color_rgb = [0.90, 0.91, 0.94]
 accent_rgb = [0.18, 0.38, 0.64]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cone"
@@ -397,6 +410,7 @@ cross_section_m2 = 1.23
 max_temp_k = 2400.0
 color_rgb = [0.90, 0.91, 0.94]
 accent_rgb = [0.18, 0.42, 0.68]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -431,6 +445,7 @@ cross_section_m2 = 4.91
 max_temp_k = 2500.0
 color_rgb = [0.90, 0.91, 0.94]
 accent_rgb = [0.16, 0.36, 0.62]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -465,6 +480,7 @@ cross_section_m2 = 0.08
 max_temp_k = 2100.0
 color_rgb = [0.78, 0.82, 0.86]
 accent_rgb = [0.22, 0.68, 0.76]
+material = "gold_foil"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -498,6 +514,7 @@ cross_section_m2 = 0.28
 max_temp_k = 2100.0
 color_rgb = [0.26, 0.30, 0.36]
 accent_rgb = [0.30, 0.72, 0.88]
+material = "gold_foil"
 
 [parts.dimensions]
 kind = "Cylinder"

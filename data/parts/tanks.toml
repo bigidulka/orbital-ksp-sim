@@ -11,6 +11,7 @@ cross_section_m2 = 1.23
 max_temp_k = 2000.0
 color_rgb = [0.89, 0.90, 0.93]
 accent_rgb = [0.18, 0.48, 0.46]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -49,6 +50,7 @@ cross_section_m2 = 1.23
 max_temp_k = 2000.0
 color_rgb = [0.89, 0.90, 0.93]
 accent_rgb = [0.16, 0.42, 0.62]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -87,6 +89,7 @@ cross_section_m2 = 2.54
 max_temp_k = 2000.0
 color_rgb = [0.87, 0.85, 0.82]
 accent_rgb = [0.72, 0.41, 0.20]
+material = "sofi_foam"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -125,6 +128,7 @@ cross_section_m2 = 4.91
 max_temp_k = 2100.0
 color_rgb = [0.88, 0.90, 0.93]
 accent_rgb = [0.20, 0.34, 0.54]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -163,6 +167,7 @@ cross_section_m2 = 11.04
 max_temp_k = 2400.0
 color_rgb = [0.73, 0.76, 0.81]
 accent_rgb = [0.14, 0.16, 0.20]
+material = "stainless"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -201,6 +206,7 @@ cross_section_m2 = 4.91
 max_temp_k = 2400.0
 color_rgb = [0.76, 0.79, 0.84]
 accent_rgb = [0.18, 0.38, 0.58]
+material = "stainless"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -239,6 +245,7 @@ cross_section_m2 = 0.79
 max_temp_k = 2000.0
 color_rgb = [0.89, 0.88, 0.86]
 accent_rgb = [0.72, 0.41, 0.20]
+material = "white_paint"
 
 [parts.dimensions]
 kind = "Cylinder"
@@ -277,6 +284,7 @@ cross_section_m2 = 1.23
 max_temp_k = 1900.0
 color_rgb = [0.72, 0.75, 0.80]
 accent_rgb = [0.22, 0.58, 0.74]
+material = "aluminum"
 
 [parts.dimensions]
 kind = "Cylinder"

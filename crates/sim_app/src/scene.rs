@@ -2,17 +2,25 @@
 #[allow(dead_code)]
 pub mod part_meshes;
 
-use self::part_meshes::{get_or_build_part_mesh, stamp_cached_mesh, MeshTint};
+use self::part_meshes::{
+    get_or_build_part_mesh, pack_mat_alpha, stamp_cached_mesh, MeshTint, MAT_ALUMINUM,
+    MAT_CONCRETE, MAT_EMISSIVE_LAMP, MAT_SOLAR_GLASS, MAT_STAINLESS, MAT_TOWER_STEEL,
+    MAT_WHITE_PAINT,
+};
 use crate::fx_solver::{
     append_mach_shock_cones, compute_plume_expansion, emit_physical_mach_cone, MachShoulderInput,
     NozzleInput, StatefulFxSolver, SurfaceContext,
 };
 use crate::instanced_gfx::{
     build_instanced_batches_into, PartInstanceBatch, PartInstanceGpu, PlasmaRenderParams,
+    SCATTER_MESH_ICE_ID, SCATTER_MESH_REV, SCATTER_MESH_ROCK_ID,
 };
 use crate::particles_gfx::{
     generate_ascent_cloud_particles, generate_explosion_particles,
     generate_launchpad_smoke_particles, SoftParticle,
+};
+use crate::quadtree_planet::{
+    build_quadtree_surface_mesh_and_scatters, PlanetSurfaceVertex,
 };
 use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
@@ -40,13 +48,16 @@ pub struct LineVertex {
 }
 
 /// Complete CPU-generated geometry snapshot for one rendered frame (works in headless `--smoke-test` too!).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct SceneGeometry {
     pub solid_vertices: Vec<MeshVertex>,
     pub instanced_batches: Vec<PartInstanceBatch>,
     pub additive_vertices: Vec<MeshVertex>,
     pub line_vertices: Vec<LineVertex>,
     pub particles: Vec<SoftParticle>,
+    pub quadtree_surface_verts: Vec<PlanetSurfaceVertex>,
+    pub quadtree_surface_indices: Vec<u32>,
+    pub quadtree_active: bool,
     pub clear_color: [f32; 4],
     pub sun_dir: Vec3,
     pub view_proj: Mat4,
@@ -56,6 +67,46 @@ pub struct SceneGeometry {
     pub engine_light_pos: Vec3,
     pub engine_light_col: Vec3,
     pub plasma_params: PlasmaRenderParams,
+    pub planet_bounce: Vec3,
+    pub sun_vis: f32,
+    pub detail_origin: Vec3,
+    pub engine_throttle: f32,
+    pub spot_pos: [Vec3; 4],
+    pub spot_dir: [Vec3; 4],
+    pub spot_color: Vec3,
+    pub spot_count: i32,
+}
+
+impl Default for SceneGeometry {
+    fn default() -> Self {
+        Self {
+            solid_vertices: Vec::new(),
+            instanced_batches: Vec::new(),
+            additive_vertices: Vec::new(),
+            line_vertices: Vec::new(),
+            particles: Vec::new(),
+            quadtree_surface_verts: Vec::new(),
+            quadtree_surface_indices: Vec::new(),
+            quadtree_active: false,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            sun_dir: Vec3::new(0.75, 0.35, 0.56).normalize(),
+            view_proj: Mat4::IDENTITY,
+            camera_pos: Vec3::ZERO,
+            near_plane: 0.1,
+            far_plane: 1000.0,
+            engine_light_pos: Vec3::ZERO,
+            engine_light_col: Vec3::ZERO,
+            plasma_params: PlasmaRenderParams::default(),
+            planet_bounce: Vec3::new(0.24, 0.54, 0.96),
+            sun_vis: 1.0,
+            detail_origin: Vec3::ZERO,
+            engine_throttle: 0.0,
+            spot_pos: [Vec3::ZERO; 4],
+            spot_dir: [Vec3::NEG_Y; 4],
+            spot_color: Vec3::ZERO,
+            spot_count: 0,
+        }
+    }
 }
 
 impl SceneGeometry {
@@ -68,6 +119,9 @@ impl SceneGeometry {
         self.additive_vertices.clear();
         self.line_vertices.clear();
         self.particles.clear();
+        self.quadtree_surface_verts.clear();
+        self.quadtree_surface_indices.clear();
+        self.quadtree_active = false;
         self.clear_color = [0.0, 0.0, 0.0, 1.0];
         self.sun_dir = Vec3::new(0.75, 0.35, 0.56).normalize();
         self.view_proj = Mat4::IDENTITY;
@@ -77,6 +131,14 @@ impl SceneGeometry {
         self.engine_light_pos = Vec3::ZERO;
         self.engine_light_col = Vec3::ZERO;
         self.plasma_params = PlasmaRenderParams::default();
+        self.planet_bounce = Vec3::new(0.24, 0.54, 0.96);
+        self.sun_vis = 1.0;
+        self.detail_origin = Vec3::ZERO;
+        self.engine_throttle = 0.0;
+        self.spot_pos = [Vec3::ZERO; 4];
+        self.spot_dir = [Vec3::NEG_Y; 4];
+        self.spot_color = Vec3::ZERO;
+        self.spot_count = 0;
     }
 }
 
@@ -257,28 +319,58 @@ pub fn append_vab_floating_ghost_transforms(
         [0.62, 0.16, 0.14, 1.0]
     };
 
+    // Symmetry pivot:
+    // - Multi-part detached/parked subtree: `parts[0]` is the subtree root at `parked.world_pos`
+    //   (or `cursor_plane_pos`). Rotating radial symmetry children around the subtree root keeps
+    //   symmetric fins/boosters tightly clustered around the parked ghost instead of scattering
+    //   across the VAB floor around world origin `(0, 0, 0)`!
+    // - Single snapped part (`valid == true`, `parts.len() == 1`): mirror radially around the
+    //   assembly centerline `(0, y, 0)` so snapped radial placement previews all clones on the rocket.
+    // - Single free-floating unsnapped part (`valid == false`, `parts.len() == 1`): pivot around
+    //   the held part itself (or single ghost when offset is zero).
+    let subtree_pivot = if parts.len() > 1 || !valid {
+        parts.first().map(|(_, p, _, _)| *p).unwrap_or(Vec3::ZERO)
+    } else {
+        Vec3::ZERO
+    };
+
     for (part_id, base_pos, rot_q, sym_u8) in parts {
         let Some(def) = catalog.part(part_id) else {
             continue;
         };
         let sym = (*sym_u8).max(1) as usize;
-        let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
-        let base_angle = base_pos.z.atan2(base_pos.x);
+        let rel = *base_pos - subtree_pivot;
+        let radial_r = (rel.x * rel.x + rel.z * rel.z).sqrt();
+        let base_angle = rel.z.atan2(rel.x);
         let cached = get_or_build_part_mesh(def, rev);
 
         for k in 0..sym {
+            let delta_angle = if sym > 1 {
+                TAU * (k as f32) / (sym as f32)
+            } else {
+                0.0
+            };
             let angle = if sym > 1 {
-                base_angle + TAU * (k as f32) / (sym as f32)
+                base_angle + delta_angle
             } else {
                 0.0
             };
             let pos = if sym > 1 && radial_r > 1e-3 {
-                Vec3::new(radial_r * angle.cos(), base_pos.y, radial_r * angle.sin())
+                Vec3::new(
+                    subtree_pivot.x + radial_r * angle.cos(),
+                    base_pos.y,
+                    subtree_pivot.z + radial_r * angle.sin(),
+                )
             } else {
                 *base_pos
             };
+            let yaw_rot = if sym > 1 && radial_r > 1e-3 {
+                -angle
+            } else {
+                -delta_angle
+            };
             let part_mat = Mat4::from_translation(pos)
-                * Mat4::from_rotation_y(-angle)
+                * Mat4::from_rotation_y(yaw_rot)
                 * Mat4::from_quat(*rot_q);
             stamp_cached_mesh(&mut geo.solid_vertices, &cached, part_mat, ghost_tint);
             for v in &cached.vertices {
@@ -393,6 +485,10 @@ pub fn build_hangar_scene_v2_into(
     geo.camera_pos = eye;
     geo.near_plane = 0.1;
     geo.far_plane = 400.0;
+    geo.planet_bounce = Vec3::new(0.42, 0.46, 0.54);
+    geo.sun_vis = 1.0;
+    geo.detail_origin = Vec3::ZERO;
+    geo.engine_throttle = 0.0;
 
     let Some(vessel) = vessel_opt else {
         return;
@@ -403,6 +499,21 @@ pub fn build_hangar_scene_v2_into(
     let floor_y = ((vessel.mass_props.bottom_extent_m as f32) - 0.15).min(-14.0);
     let top_y = (vessel.mass_props.top_extent_m as f32).max(16.0);
     let bay_height = (top_y - floor_y + 16.0).clamp(34.0, 64.0);
+    let rocket_mid_y = 0.5 * (vessel.mass_props.bottom_extent_m + vessel.mass_props.top_extent_m) as f32;
+    let studio_aim = Vec3::new(0.0, rocket_mid_y, 0.0);
+    let catwalk_light_y = (floor_y + 23.2).min(floor_y + bay_height - 3.5);
+    let vab_spot_positions = [
+        Vec3::new(-20.4, catwalk_light_y, -12.0),
+        Vec3::new(20.4, catwalk_light_y, -12.0),
+        Vec3::new(-20.4, catwalk_light_y, 12.0),
+        Vec3::new(20.4, catwalk_light_y, 12.0),
+    ];
+    for (i, &sp) in vab_spot_positions.iter().enumerate() {
+        geo.spot_pos[i] = sp;
+        geo.spot_dir[i] = (studio_aim - sp).normalize_or(Vec3::NEG_Y);
+    }
+    geo.spot_color = Vec3::new(1.5, 1.55, 1.65);
+    geo.spot_count = 4;
 
     // 1. Industrial VAB interior (concrete deck, yellow assembly circle, walkways, perimeter trusses & catwalks)
     append_vab_interior(&mut geo.solid_vertices, &mut geo.line_vertices, floor_y, bay_height);
@@ -569,6 +680,88 @@ pub fn build_hangar_scene_v2_into(
     }
 }
 
+/// Compute dynamic Planetshine IBL hemisphere bounce color for any celestial body.
+pub fn planet_bounce_color(body: &BodyDef) -> Vec3 {
+    match body.id.as_str() {
+        "terran" | "thalassa" => Vec3::new(0.24, 0.54, 0.96),
+        "ares" => Vec3::new(0.72, 0.36, 0.18),
+        "cythera" => Vec3::new(0.82, 0.64, 0.34),
+        "jovian" => Vec3::new(0.78, 0.64, 0.42),
+        "selene" => Vec3::new(0.24, 0.25, 0.27),
+        "glacies" | "cryon" => Vec3::new(0.55, 0.72, 0.88),
+        "pyros" => Vec3::new(0.58, 0.34, 0.24),
+        "deimos" => Vec3::new(0.26, 0.24, 0.22),
+        _ => Vec3::new(
+            body.surface_color[0].clamp(0.10, 0.95),
+            body.surface_color[1].clamp(0.10, 0.95),
+            body.surface_color[2].clamp(0.10, 0.95),
+        ),
+    }
+}
+
+/// Compute scaled planet center, scaled radius, and required flight `far_plane` so massive bodies
+/// and planetary rings (`Jovian` rings extend to `2.30 * R`, outer quad `2.35 * R`) remain strictly
+/// inside the view frustum at all orbital altitudes (1,500 km, 4,500 km, 14,000 km, 40,000 km+).
+fn flight_planet_scale_and_far(
+    dist_to_center: f32,
+    body_radius_m: f32,
+    has_rings: bool,
+) -> (f32, f32, f32) {
+    let max_center_dist = if has_rings { 700_000.0_f32 } else { 850_000.0_f32 };
+    let scale_down = if dist_to_center > max_center_dist {
+        max_center_dist / dist_to_center
+    } else {
+        1.0
+    };
+    let p_rad = body_radius_m * scale_down;
+    let p_dist = dist_to_center * scale_down;
+    let ring_reach = if has_rings {
+        p_dist + p_rad * 2.55
+    } else {
+        p_dist + p_rad * 1.15
+    };
+    let far_plane = 2_500_000.0_f32.max(ring_reach * 1.08);
+    (scale_down, p_rad, far_plane)
+}
+
+/// Physical sun visibility `[0.0..=1.0]` accounting for both planetary horizon and orbital umbra/penumbra
+/// so night launchpad & orbital night have zero phantom sun specular glints.
+fn compute_flight_sun_visibility(
+    vessel_pos_w: DVec3,
+    body_radius_m: f64,
+    sun_world: DVec3,
+    sun_local: Vec3,
+    up_local: Vec3,
+    alt_m: f64,
+) -> f32 {
+    let sun_dir_w = sun_world.normalize_or(DVec3::X);
+    let along_sun = vessel_pos_w.dot(sun_dir_w);
+
+    // Smooth penumbra / umbra eclipse test behind the spherical planet body
+    let eclipse_vis = if along_sun < 0.0 {
+        let perp_m = (vessel_pos_w - sun_dir_w * along_sun).length();
+        let r = body_radius_m.max(1.0);
+        // ~1.5% radius penumbra band around the geometric shadow cylinder
+        let edge_lo = r * 0.988;
+        let edge_hi = r * 1.018;
+        let t = ((perp_m - edge_lo) / (edge_hi - edge_lo)).clamp(0.0, 1.0) as f32;
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        1.0
+    };
+
+    // Near the surface, smooth horizon dip angle (`-arccos(R/(R+h))`) gently extinguishes direct sun
+    if alt_m < body_radius_m * 0.05 {
+        let sun_elev = sun_local.dot(up_local);
+        let horizon_dip = -((2.0 * alt_m / body_radius_m.max(1.0)).max(0.0).sqrt()) as f32;
+        let t = ((sun_elev - (horizon_dip - 0.035)) / 0.095).clamp(0.0, 1.0);
+        let horizon_vis = t * t * (3.0 - 2.0 * t);
+        eclipse_vis.min(horizon_vis)
+    } else {
+        eclipse_vis
+    }
+}
+
 /// Map a celestial `BodyDef` to its procedural multi-world shader style (`0..=5`) & ring flag.
 pub fn planet_body_style(body: &BodyDef) -> (u32, bool) {
     if body.launch_site.is_some() || body.id == "terran" {
@@ -606,15 +799,12 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
     let sun_world = world.sun_direction_world();
     let sun_local = (world_to_local * sun_world).as_vec3().normalize();
 
+    let (body_style, has_rings) = planet_body_style(body);
     let planet_center_local = (world_to_local * (-world.vessel.pos)).as_vec3();
     let dist_to_center = planet_center_local.length();
-    let scale_down = if dist_to_center > 850_000.0 {
-        850_000.0 / dist_to_center
-    } else {
-        1.0
-    };
+    let (scale_down, p_rad, _) =
+        flight_planet_scale_and_far(dist_to_center, r_body as f32, has_rings);
     let p_center = planet_center_local * scale_down;
-    let p_rad = (r_body as f32) * scale_down;
     let atmo_top_radius = if atmo_max > 0.0 {
         p_rad + ((atmo_max as f32) * scale_down).max(p_rad * 0.045)
     } else {
@@ -633,7 +823,6 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
         world_to_local.y_axis.as_vec3(),
         world_to_local.z_axis.as_vec3(),
     );
-    let (body_style, has_rings) = planet_body_style(body);
 
     PlanetRenderParams {
         enabled: true,
@@ -834,15 +1023,42 @@ pub fn build_flight_scene_with_fx_into(
         cam_frame.target += Vec3::new(sx, sy, sz) * shake_amp;
     }
 
-    // Dynamic near plane scales with camera distance -> 5x-15x better 24-bit Z-buffer precision
+    // Dynamic near plane scales with camera distance -> 5x-15x better 24-bit Z-buffer precision.
+    // Dynamic far plane guarantees Jovian rings (2.30*R + margin -> 2.55*R) never clip at any orbital altitude!
+    let (_, has_rings) = planet_body_style(body);
+    let (_, _, flight_far) =
+        flight_planet_scale_and_far(vessel_r as f32, r_body as f32, has_rings);
     let near = (cam_frame.distance * 0.03).clamp(0.45, 6.0);
-    let (vp, eye) = cam_frame.view_proj(aspect, near, 2_500_000.0);
+    let (vp, eye) = cam_frame.view_proj(aspect, near, flight_far);
     geo.view_proj = vp;
     geo.camera_pos = eye;
     geo.near_plane = near;
-    geo.far_plane = 2_500_000.0;
+    geo.far_plane = flight_far;
 
-    // 1. Space Center Launchpad Complex (on home/launch-site bodies) OR Quadtree Cube-Sphere CDLOD
+    // Shared per-frame lighting environment: Planetshine IBL, physical eclipse/horizon sun_vis, active throttle
+    let local_up = (world_to_local * up_d).as_vec3().normalize_or(Vec3::Y);
+    geo.planet_bounce = planet_bounce_color(body);
+    geo.sun_vis = compute_flight_sun_visibility(
+        world.vessel.pos,
+        r_body,
+        sun_world,
+        sun_local,
+        local_up,
+        alt,
+    );
+    geo.engine_throttle = world
+        .vessel
+        .parts
+        .iter()
+        .filter(|p| p.engine_active && !p.engine_flameout)
+        .map(|p| p.current_throttle as f32)
+        .fold(0.0_f32, f32::max)
+        .clamp(0.0, 1.0);
+    if geo.engine_throttle <= 0.0 && world.vessel.current_thrust_n > 1_000.0 {
+        geo.engine_throttle = (world.vessel.throttle as f32).clamp(0.0, 1.0);
+    }
+
+    // 1. Space Center Launchpad Complex (on home/launch-site bodies) OR Dedicated Quadtree PQS CDLOD
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
     let pad_rel_w = pad_pos_w - world.vessel.pos;
     let pad_dist_m = pad_rel_w.length();
@@ -854,10 +1070,12 @@ pub fn build_flight_scene_with_fx_into(
     let pad_up_l = (world_to_local * pad_up_w).as_vec3().normalize_or(Vec3::Y);
     let near_launchpad = body.launch_site.is_some() && pad_dist_m < 185.0;
 
-    if body.launch_site.is_none() {
+    let mut inst_items: Vec<(&str, u64, PartInstanceGpu)> =
+        Vec::with_capacity(world.vessel.parts.len() * 2 + world.debris.len() * 4);
+
+    if body.terrain.is_some() && body.launch_site.is_none() && alt < r_body * 0.45 {
         let rot_mat = glam::DMat3::from_rotation_y(world.planet_rotation_rad());
-        crate::quadtree_planet::append_quadtree_surface_mesh(
-            &mut geo.solid_vertices,
+        let quad = build_quadtree_surface_mesh_and_scatters(
             body,
             world.launchpad_up_body_fixed,
             rot_mat,
@@ -868,8 +1086,43 @@ pub fn build_flight_scene_with_fx_into(
             10,
             40,
         );
-    } else if pad_dist_m < 40_000.0 {
-        append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
+        geo.quadtree_surface_verts = quad.vertices;
+        geo.quadtree_surface_indices = quad.indices;
+        geo.quadtree_active = !geo.quadtree_surface_verts.is_empty();
+
+        // Push close-range deterministic 3D boulders / ice crystals through GPU instancing (1 draw call!)
+        for b in &quad.boulder_transforms {
+            let mesh_id = if b.mat_kind == 2 {
+                SCATTER_MESH_ICE_ID
+            } else {
+                SCATTER_MESH_ROCK_ID
+            };
+            let model = Mat4::from_scale_rotation_translation(b.scale, b.rot_quat, b.pos_rel_m);
+            let tint = PartInstanceGpu::pack_scatter_tint(b.color);
+            inst_items.push((
+                mesh_id,
+                SCATTER_MESH_REV,
+                PartInstanceGpu::with_tint(model, tint),
+            ));
+        }
+    } else if body.launch_site.is_some() && pad_dist_m < 40_000.0 {
+        geo.detail_origin = pad_rel_l;
+        let floodlight_heads =
+            append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
+
+        // Dusk/Night Launchpad 39A stadium floodlights illuminating rocket + concrete pad deck!
+        let sun_elev = sun_local.dot(pad_up_l);
+        if sun_elev < 0.10 {
+            let night_factor = ((0.10 - sun_elev) / 0.16).clamp(0.0, 1.0);
+            let target = pad_rel_l + pad_up_l * 10.0;
+            for (i, &head_pos) in floodlight_heads.iter().enumerate() {
+                geo.spot_pos[i] = head_pos;
+                geo.spot_dir[i] = (target - head_pos).normalize_or(-pad_up_l);
+            }
+            // Calibrated cinematic stadium floodlights (crisp sunlit drama on rocket & deck without blowing white!)
+            geo.spot_color = Vec3::new(1.35, 1.28, 1.16) * night_factor;
+            geo.spot_count = 4;
+        }
 
         // Stateless launchpad smoke fallback ONLY when caller passes no `StatefulFxSolver`
         // (e.g., headless `--smoke-test` / legacy `build_flight_scene` tests).
@@ -981,8 +1234,6 @@ pub fn build_flight_scene_with_fx_into(
         0.0
     };
 
-    let mut inst_items: Vec<(&str, u64, PartInstanceGpu)> =
-        Vec::with_capacity(world.vessel.parts.len() * 2 + world.debris.len() * 4);
     let mut active_nozzles: Vec<NozzleInput> = Vec::with_capacity(8);
     let mut ablation_sources: Vec<(Vec3, f32, f32)> = Vec::new();
     let atmo_frac = world.last_atmo.pressure_ratio.clamp(0.0, 1.0);
@@ -1015,7 +1266,6 @@ pub fn build_flight_scene_with_fx_into(
     }
 
     // 2c. Stateful 1024-Particle Physics Solver (Nozzle Trails, Universal Surface/Lunar Impingement, Ablation Sparks)
-    let local_up = (world_to_local * up_d).as_vec3().normalize_or(Vec3::Y);
     if let Some(solver) = fx_solver {
         let dt_fx = if dt_fx_s.is_finite() {
             dt_fx_s.clamp(0.0, 0.1)
@@ -1202,8 +1452,8 @@ pub fn build_flight_scene_with_fx_into(
     // 4c. Deployed Solar Array Wings flanking the command pod when `world.solar_deployed`!
     if world.solar_deployed && !world.vessel.destroyed {
         let pod_y = (world.vessel.mass_props.top_extent_m as f32) * 0.45;
-        let solar_blue = [0.06, 0.16, 0.42, 0.06];
-        let solar_frame = [0.68, 0.72, 0.78, 0.0];
+        let solar_blue = [0.06, 0.16, 0.42, pack_mat_alpha(MAT_SOLAR_GLASS, 0.06)];
+        let solar_frame = [0.68, 0.72, 0.78, pack_mat_alpha(MAT_ALUMINUM, 0.0)];
         for &sx in &[-1.0_f32, 1.0] {
             let wing_m = vessel_mat * Mat4::from_translation(Vec3::new(sx * 2.35, pod_y, 0.0));
             push_box(&mut geo.solid_vertices, wing_m, Vec3::new(3.2, 0.05, 1.05), solar_blue);
@@ -1302,6 +1552,10 @@ pub fn build_map_scene_focused_with_helio_into(
     geo.camera_pos = eye;
     geo.near_plane = near;
     geo.far_plane = far;
+    geo.planet_bounce = planet_bounce_color(focus_body);
+    geo.sun_vis = 1.0;
+    geo.detail_origin = Vec3::ZERO;
+    geo.engine_throttle = 0.0;
 
     // 1. Shift heliocentric positions of all 11 celestial bodies relative to `focus_body`
     let focus_helio = helio.get(&focus_body.id).copied().unwrap_or(DVec3::ZERO);
@@ -2203,15 +2457,20 @@ fn append_vab_interior(
     bay_height: f32,
 ) {
     let bay_half = 26.0_f32;
-    let concrete_main = [0.46, 0.48, 0.51, 0.0];
-    let concrete_pad = [0.54, 0.56, 0.59, 0.0];
-    let safety_yellow = [0.88, 0.68, 0.14, 0.0];
-    let walkway_gray = [0.36, 0.39, 0.43, 0.0];
-    let steel_col = [0.32, 0.36, 0.42, 0.0];
-    let catwalk_steel = [0.42, 0.46, 0.52, 0.0];
-    let wall_panel = [0.30, 0.34, 0.40, 0.0];
-    let door_yellow = [0.76, 0.56, 0.14, 0.0];
-    let skylight_glow = [0.84, 0.90, 0.96, 0.72];
+    let m_concrete = pack_mat_alpha(MAT_CONCRETE, 0.0);
+    let m_steel = pack_mat_alpha(MAT_TOWER_STEEL, 0.0);
+    let m_lamp = pack_mat_alpha(MAT_EMISSIVE_LAMP, 0.88);
+    let concrete_main = [0.46, 0.48, 0.51, m_concrete];
+    let concrete_pad = [0.54, 0.56, 0.59, m_concrete];
+    let safety_yellow = [0.88, 0.68, 0.14, m_concrete];
+    let walkway_gray = [0.36, 0.39, 0.43, m_concrete];
+    let steel_col = [0.32, 0.36, 0.42, m_steel];
+    let steel_yellow = [0.88, 0.68, 0.14, m_steel];
+    let catwalk_steel = [0.42, 0.46, 0.52, m_steel];
+    let wall_panel = [0.30, 0.34, 0.40, m_concrete];
+    let door_yellow = [0.76, 0.56, 0.14, m_steel];
+    let skylight_glow = [0.84, 0.90, 0.96, m_lamp];
+    let highbay_lamp = [0.95, 0.97, 1.0, m_lamp];
 
     // 1. Concrete VAB assembly bay floor slab
     push_box(
@@ -2305,7 +2564,7 @@ fn append_vab_interior(
             solid,
             Mat4::from_translation(Vec3::new(cx, floor_y + 1.1, cz)),
             Vec3::new(1.38, 2.2, 1.38),
-            safety_yellow,
+            steel_yellow,
         );
     }
 
@@ -2329,7 +2588,7 @@ fn append_vab_interior(
                 solid,
                 Mat4::from_translation(Vec3::new(sx * (col_dist - 3.1), y + 0.95, 0.0)),
                 Vec3::new(0.14, 0.16, col_dist * 2.0),
-                safety_yellow,
+                steel_yellow,
             );
         }
         // Back catwalk gallery (-Z)
@@ -2346,7 +2605,7 @@ fn append_vab_interior(
                     solid,
                     Mat4::from_translation(Vec3::new(sx * (col_dist - 2.6), y - 0.35, lz)),
                     Vec3::new(0.45, 0.22, 2.6),
-                    [0.95, 0.97, 1.0, 0.92],
+                    highbay_lamp,
                 );
             }
         }
@@ -2405,7 +2664,7 @@ fn append_vab_interior(
             solid,
             Mat4::from_translation(Vec3::new(0.0, roof_y, rz)),
             Vec3::new(col_dist * 2.0, 0.85, 0.75),
-            if rz == 0.0 { safety_yellow } else { steel_col },
+            if rz == 0.0 { steel_yellow } else { steel_col },
         );
     }
 }
@@ -2414,10 +2673,24 @@ fn append_vab_interior(
 // Upgraded Space Center Launchpad Complex
 // ============================================================================
 
-fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, anim_time_s: f32) {
+/// Append Launchpad 39A geometry with PBR material class tags and return the 4 floodlight
+/// mast lamp-head positions in camera-relative render space.
+fn append_launchpad(
+    verts: &mut Vec<MeshVertex>,
+    pad_pos: Vec3,
+    pad_up: Vec3,
+    anim_time_s: f32,
+) -> [Vec3; 4] {
     let up = pad_up.normalize_or(Vec3::Y);
     let rot = glam::Quat::from_rotation_arc(Vec3::Y, up);
     let base_mat = Mat4::from_translation(pad_pos) * Mat4::from_quat(rot);
+
+    let m_concrete = pack_mat_alpha(MAT_CONCRETE, 0.0);
+    let m_tower = pack_mat_alpha(MAT_TOWER_STEEL, 0.0);
+    let m_stainless = pack_mat_alpha(MAT_STAINLESS, 0.0);
+    let m_aluminum = pack_mat_alpha(MAT_ALUMINUM, 0.0);
+    let m_paint = pack_mat_alpha(MAT_WHITE_PAINT, 0.0);
+    let m_lamp = pack_mat_alpha(MAT_EMISSIVE_LAMP, 0.95);
 
     // 1. Concrete octagonal pad deck with sloped embankment apron
     let apron = base_mat * Mat4::from_translation(Vec3::new(0.0, -1.35, 0.0));
@@ -2428,8 +2701,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         20.5,
         2.7,
         8,
-        [0.48, 0.50, 0.52, 0.0],
-        [0.34, 0.36, 0.39, 0.0],
+        [0.48, 0.50, 0.52, m_concrete],
+        [0.34, 0.36, 0.39, m_concrete],
     );
 
     // Pad hazard border curb around launch mount
@@ -2441,13 +2714,13 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         8.9,
         0.16,
         8,
-        [0.82, 0.64, 0.16, 0.0],
-        [0.30, 0.32, 0.35, 0.0],
+        [0.82, 0.64, 0.16, m_concrete],
+        [0.30, 0.32, 0.35, m_concrete],
     );
 
     // 2. Flame trench walls & dual-slope concrete exhaust blast deflector under launch mount
-    let trench_col = [0.23, 0.25, 0.28, 0.0];
-    let deflector_col = [0.38, 0.35, 0.32, 0.0];
+    let trench_col = [0.23, 0.25, 0.28, m_concrete];
+    let deflector_col = [0.38, 0.35, 0.32, m_concrete];
     for side in [-1.0_f32, 1.0] {
         let wall_mat = base_mat * Mat4::from_translation(Vec3::new(0.0, -0.52, side * 3.5));
         push_box(verts, wall_mat, Vec3::new(14.5, 1.35, 1.15), trench_col);
@@ -2470,8 +2743,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         5.6,
         0.55,
         8,
-        [0.28, 0.30, 0.35, 0.0],
-        [0.20, 0.22, 0.26, 0.0],
+        [0.28, 0.30, 0.35, m_tower],
+        [0.20, 0.22, 0.26, m_tower],
     );
     for k in 0..4 {
         let a = (k as f32) * FRAC_PI_2 + FRAC_PI_4;
@@ -2485,20 +2758,20 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
             verts,
             tower_base * Mat4::from_translation(Vec3::new(0.0, 2.6, 0.0)),
             Vec3::new(0.65, 5.2, 0.65),
-            [0.34, 0.37, 0.42, 0.0],
+            [0.34, 0.37, 0.42, m_tower],
         );
-        // Red hydraulic clamp head + horizontal jaw arm reaching inward toward rocket base
+        // Red hydraulic clamp head + stainless horizontal jaw arm reaching inward toward rocket base
         push_box(
             verts,
             tower_base * Mat4::from_translation(Vec3::new(0.0, 5.3, 0.0)),
             Vec3::new(0.88, 0.72, 0.88),
-            [0.78, 0.22, 0.16, 0.0],
+            [0.78, 0.22, 0.16, m_aluminum],
         );
         push_box(
             verts,
             tower_base * Mat4::from_translation(Vec3::new(-1.1, 4.95, 0.0)),
             Vec3::new(1.8, 0.34, 0.38),
-            [0.84, 0.66, 0.18, 0.0],
+            [0.84, 0.66, 0.18, m_stainless],
         );
     }
 
@@ -2508,9 +2781,9 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
     for lvl in 0..tower_levels {
         let y = 2.3 + (lvl as f32) * level_h;
         let col = if lvl % 2 == 0 {
-            [0.78, 0.24, 0.18, 0.0]
+            [0.78, 0.24, 0.18, m_tower]
         } else {
-            [0.86, 0.87, 0.90, 0.0]
+            [0.86, 0.87, 0.90, m_tower]
         };
         let t_mat = base_mat * Mat4::from_translation(Vec3::new(-8.2, y, 0.0));
         push_frustum(verts, t_mat, 1.55, 1.65, level_h, 4, col, col);
@@ -2526,8 +2799,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
             arm_r,
             arm_len,
             6,
-            [0.82, 0.84, 0.88, 0.0],
-            [0.70, 0.72, 0.76, 0.0],
+            [0.82, 0.84, 0.88, m_tower],
+            [0.70, 0.72, 0.76, m_tower],
         );
     }
 
@@ -2540,21 +2813,27 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         0.22,
         4.2,
         6,
-        [0.76, 0.78, 0.82, 0.0],
-        [0.64, 0.66, 0.70, 0.0],
+        [0.76, 0.78, 0.82, m_stainless],
+        [0.64, 0.66, 0.70, m_stainless],
     );
     let blink = if (anim_time_s * 2.2).sin() > 0.0 {
         1.0_f32
     } else {
         0.22_f32
     };
-    let red_beacon = [1.0 * blink, 0.16 * blink, 0.10 * blink, 1.0];
-    let amber_beacon = [1.0 * (1.22 - blink * 0.5), 0.68, 0.14, 1.0];
+    let red_beacon = [
+        1.0 * blink,
+        0.16 * blink,
+        0.10 * blink,
+        pack_mat_alpha(MAT_EMISSIVE_LAMP, 0.95),
+    ];
+    let floodlight_lamp = [1.0, 0.92, 0.78, m_lamp];
 
     let tower_top_pos = base_mat.transform_point3(Vec3::new(-8.2, 27.2, 0.0));
     push_uv_sphere(verts, tower_top_pos, 0.42, 8, 6, red_beacon);
 
-    for k in 0..4 {
+    let mut floodlight_heads = [Vec3::ZERO; 4];
+    for (k, head_slot) in floodlight_heads.iter_mut().enumerate() {
         let a = (k as f32) * FRAC_PI_2 + 0.35;
         let px = a.cos() * 15.2;
         let pz = a.sin() * 15.2;
@@ -2566,11 +2845,12 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
             0.24,
             7.2,
             6,
-            [0.62, 0.64, 0.68, 0.0],
-            [0.45, 0.47, 0.52, 0.0],
+            [0.62, 0.64, 0.68, m_tower],
+            [0.45, 0.47, 0.52, m_tower],
         );
         let lamp_pos = base_mat.transform_point3(Vec3::new(px, 7.35, pz));
-        push_uv_sphere(verts, lamp_pos, 0.32, 8, 6, amber_beacon);
+        *head_slot = lamp_pos;
+        push_uv_sphere(verts, lamp_pos, 0.32, 8, 6, floodlight_lamp);
     }
 
     // 5. Space Center Grounds: Crawlerway gravel track leading back (-Z) to the VAB Building silhouette!
@@ -2582,7 +2862,7 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         verts,
         base_mat * Mat4::from_translation(Vec3::new(0.0, -2.55, crawler_center_z)),
         Vec3::new(15.0, 0.45, crawler_len),
-        [0.44, 0.43, 0.40, 0.0],
+        [0.44, 0.43, 0.40, m_concrete],
     );
     // Twin dark concrete crawler-transporter treadways
     for &tx in &[-4.4_f32, 4.4] {
@@ -2590,7 +2870,7 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
             verts,
             base_mat * Mat4::from_translation(Vec3::new(tx, -2.28, crawler_center_z)),
             Vec3::new(3.2, 0.14, crawler_len),
-            [0.28, 0.30, 0.32, 0.0],
+            [0.28, 0.30, 0.32, m_concrete],
         );
     }
 
@@ -2601,28 +2881,28 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         verts,
         base_mat * Mat4::from_translation(Vec3::new(0.0, 20.0, vab_z)),
         Vec3::new(42.0, 45.0, 38.0),
-        [0.74, 0.76, 0.79, 0.0],
+        [0.74, 0.76, 0.79, m_concrete],
     );
     // Dark vertical high-bay blast door strip facing the launchpad
     push_box(
         verts,
         base_mat * Mat4::from_translation(Vec3::new(0.0, 14.5, vab_z + 19.2)),
         Vec3::new(12.5, 32.0, 0.8),
-        [0.22, 0.25, 0.30, 0.0],
+        [0.22, 0.25, 0.30, m_tower],
     );
     // Iconic horizontal blue/orange Space Center roofline trim band
     push_box(
         verts,
         base_mat * Mat4::from_translation(Vec3::new(0.0, 38.5, vab_z)),
         Vec3::new(42.6, 3.6, 38.6),
-        [0.22, 0.36, 0.58, 0.0],
+        [0.22, 0.36, 0.58, m_paint],
     );
     // Low-bay wing & water-tower sphere beside VAB
     push_box(
         verts,
         base_mat * Mat4::from_translation(Vec3::new(29.0, 8.5, vab_z + 4.0)),
         Vec3::new(18.0, 22.0, 26.0),
-        [0.64, 0.67, 0.72, 0.0],
+        [0.64, 0.67, 0.72, m_concrete],
     );
     let wt_pos = base_mat.transform_point3(Vec3::new(-32.0, 14.5, vab_z + 24.0));
     push_frustum(
@@ -2632,10 +2912,10 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         1.4,
         17.0,
         8,
-        [0.68, 0.70, 0.74, 0.0],
-        [0.52, 0.54, 0.58, 0.0],
+        [0.68, 0.70, 0.74, m_tower],
+        [0.52, 0.54, 0.58, m_tower],
     );
-    push_uv_sphere(verts, wt_pos, 4.2, 10, 7, [0.84, 0.86, 0.90, 0.0]);
+    push_uv_sphere(verts, wt_pos, 4.2, 10, 7, [0.84, 0.86, 0.90, m_paint]);
 
     // 6. Cape-Canaveral / Starbase Spaceport Surroundings:
     //    - 4 tall perimeter lightning-protection masts around the pad
@@ -2650,8 +2930,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
             0.42,
             39.0,
             6,
-            [0.64, 0.67, 0.72, 0.0],
-            [0.44, 0.47, 0.52, 0.0],
+            [0.64, 0.67, 0.72, m_tower],
+            [0.44, 0.47, 0.52, m_tower],
         );
         // Subtle red aviation marker at lightning-mast peak
         let tip = base_mat.transform_point3(Vec3::new(lx, 37.3, lz));
@@ -2660,11 +2940,11 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
 
     // Twin cryogenic LOX / CH4 storage spheres (southeast & southwest of the pad apron)
     for &(cx, cz, r_sphere, stripe_col) in &[
-        (36.0_f32, -32.0_f32, 5.2_f32, [0.22, 0.52, 0.78, 0.0]),
-        (48.0_f32, -24.0_f32, 4.4_f32, [0.76, 0.44, 0.20, 0.0]),
+        (36.0_f32, -32.0_f32, 5.2_f32, [0.22, 0.52, 0.78, m_paint]),
+        (48.0_f32, -24.0_f32, 4.4_f32, [0.76, 0.44, 0.20, m_paint]),
     ] {
         let sp_center = base_mat.transform_point3(Vec3::new(cx, r_sphere + 2.8, cz));
-        push_uv_sphere(verts, sp_center, r_sphere, 12, 8, [0.88, 0.90, 0.92, 0.0]);
+        push_uv_sphere(verts, sp_center, r_sphere, 12, 8, [0.88, 0.90, 0.92, m_paint]);
         // Equatorial identification band around cryo sphere
         push_frustum(
             verts,
@@ -2684,8 +2964,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
             r_sphere * 1.35,
             1.6,
             8,
-            [0.36, 0.37, 0.39, 0.0],
-            [0.30, 0.31, 0.33, 0.0],
+            [0.36, 0.37, 0.39, m_concrete],
+            [0.30, 0.31, 0.33, m_concrete],
         );
         for leg in 0..4 {
             let la = (leg as f32) * FRAC_PI_2 + FRAC_PI_4;
@@ -2702,8 +2982,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
                 0.28,
                 r_sphere * 1.35 + 2.0,
                 6,
-                [0.44, 0.47, 0.52, 0.0],
-                [0.36, 0.39, 0.44, 0.0],
+                [0.44, 0.47, 0.52, m_tower],
+                [0.36, 0.39, 0.44, m_tower],
             );
         }
     }
@@ -2718,8 +2998,8 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         2.3,
         10.5,
         8,
-        [0.54, 0.57, 0.61, 0.0],
-        [0.42, 0.44, 0.48, 0.0],
+        [0.54, 0.57, 0.61, m_concrete],
+        [0.42, 0.44, 0.48, m_concrete],
     );
     let dish_mat = base_mat
         * Mat4::from_translation(Vec3::new(dish_x, 10.6, dish_z))
@@ -2732,9 +3012,11 @@ fn append_launchpad(verts: &mut Vec<MeshVertex>, pad_pos: Vec3, pad_up: Vec3, an
         1.4,
         2.1,
         12,
-        [0.86, 0.88, 0.91, 0.0],
-        [0.64, 0.67, 0.72, 0.0],
+        [0.86, 0.88, 0.91, m_aluminum],
+        [0.64, 0.67, 0.72, m_aluminum],
     );
+
+    floodlight_heads
 }
 
 // ============================================================================
@@ -3515,5 +3797,114 @@ mod tests {
                 .any(|p| (p.params[3] - crate::particles_gfx::PARTICLE_KIND_MACH_VAPOR).abs() < 0.1),
             "Transonic humid flight should emit Prandtl-Glauert vapor skirt particles"
         );
+    }
+
+    #[test]
+    fn v14_w4b_cdlod_boulders_jovian_rings_vab_ghost_and_lighting_env() {
+        use self::part_meshes::unpack_mat_alpha;
+        let catalog = test_catalog();
+        let bp = catalog.vessels.get("orbital_starter").expect("orbital_starter");
+        let cam = OrbitCamera::flight_default();
+
+        // 1. Seamless Sphere<->CDLOD switch on Selene + 3D Instanced Boulders (0.45 R threshold)
+        let mut selene_world = SimWorld::new_on_launchpad(catalog.clone(), bp).expect("world");
+        selene_world.body_id = "selene".into();
+        let r_selene = selene_world.body().radius_m;
+
+        // Low altitude (500 m < 0.45 R): CDLOD owns the planet pixels & spawns instanced boulders
+        selene_world.vessel.pos = glam::DVec3::new(r_selene + 500.0, 0.0, 0.0);
+        let low_geo = build_flight_scene(&selene_world, &cam, 16.0 / 9.0, 0.5);
+        assert!(low_geo.quadtree_active, "Selene at 500 m must activate dedicated CDLOD");
+        assert!(!low_geo.quadtree_surface_verts.is_empty());
+        assert!(!low_geo.quadtree_surface_indices.is_empty());
+        assert!(
+            low_geo
+                .instanced_batches
+                .iter()
+                .any(|b| (b.part_id == SCATTER_MESH_ROCK_ID || b.part_id == SCATTER_MESH_ICE_ID)
+                    && !b.instances.is_empty()),
+            "Selene low-alt CDLOD must emit instanced 3D boulders"
+        );
+        assert_eq!(low_geo.planet_bounce, Vec3::new(0.24, 0.25, 0.27));
+
+        // High altitude (120 km > 0.45 * 200 km = 90 km): orbital sphere owns planet cleanly
+        selene_world.vessel.pos = glam::DVec3::new(r_selene + 120_000.0, 0.0, 0.0);
+        let high_geo = build_flight_scene(&selene_world, &cam, 16.0 / 9.0, 0.5);
+        assert!(
+            !high_geo.quadtree_active && high_geo.quadtree_surface_verts.is_empty(),
+            "Selene above 0.45 R must hand planet back to orbital sphere"
+        );
+
+        // 2. Jovian rings visibility: far_plane strictly > planet_center.len + planet_radius_scaled * 2.55
+        let mut jovian_world = SimWorld::new_on_launchpad(catalog.clone(), bp).expect("world");
+        jovian_world.body_id = "jovian".into();
+        let r_jov = jovian_world.body().radius_m;
+        for alt_km in [1_500.0_f64, 4_500.0, 14_000.0, 40_000.0] {
+            jovian_world.vessel.pos = glam::DVec3::new(r_jov + alt_km * 1_000.0, 0.0, 0.0);
+            let p_params = build_flight_planet_params(&jovian_world, 0.0);
+            let j_geo = build_flight_scene(&jovian_world, &cam, 16.0 / 9.0, 0.0);
+            assert!(p_params.has_rings);
+            assert!(!j_geo.quadtree_active, "Gas giant Jovian never activates terrain CDLOD");
+            let required_far = p_params.center.length() + p_params.radius * 2.55;
+            assert!(
+                j_geo.far_plane > required_far,
+                "Jovian at {alt_km} km: far_plane ({}) must exceed center+2.55*R ({required_far})",
+                j_geo.far_plane
+            );
+        }
+
+        // 3. Parked VAB subtree ghost radial symmetry rotates around parked.world_pos (not world origin)
+        let mut ghost_geo = SceneGeometry::default();
+        let parked_root = Vec3::new(7.5, -2.0, 3.0);
+        let fin_offset = Vec3::new(1.1, -1.0, 0.0);
+        let parked_parts = vec![
+            ("tank_small".to_string(), parked_root, glam::Quat::IDENTITY, 1_u8),
+            (
+                "fin_delta".to_string(),
+                parked_root + fin_offset,
+                glam::Quat::IDENTITY,
+                4_u8,
+            ),
+        ];
+        append_vab_floating_ghost_transforms(&mut ghost_geo, &catalog, &parked_parts, false, false);
+        assert!(!ghost_geo.solid_vertices.is_empty());
+        for v in &ghost_geo.solid_vertices {
+            let p = Vec3::from_array(v.pos);
+            let dist_xz = Vec3::new(p.x - parked_root.x, 0.0, p.z - parked_root.z).length();
+            assert!(
+                dist_xz < 4.0,
+                "Parked symmetric ghost vertex scattered away from parked_root ({parked_root:?}): p={p:?} dist_xz={dist_xz}"
+            );
+        }
+
+        // 4. VAB interior material tags + 4 studio spot lights
+        let vab_cam = OrbitCamera::hangar_default();
+        let vab_geo = build_hangar_scene(bp, &catalog, None, false, &vab_cam, 16.0 / 9.0);
+        assert_eq!(vab_geo.spot_count, 4);
+        assert_eq!(vab_geo.spot_color, Vec3::new(1.5, 1.55, 1.65));
+        assert_eq!(vab_geo.sun_vis, 1.0);
+        assert_eq!(vab_geo.planet_bounce, Vec3::new(0.42, 0.46, 0.54));
+        let has_mat = |verts: &[MeshVertex], target: u8| {
+            verts.iter().any(|v| unpack_mat_alpha(v.color[3]).0 == target)
+        };
+        assert!(has_mat(&vab_geo.solid_vertices, MAT_CONCRETE));
+        assert!(has_mat(&vab_geo.solid_vertices, MAT_TOWER_STEEL));
+        assert!(has_mat(&vab_geo.solid_vertices, MAT_EMISSIVE_LAMP));
+
+        // 5. Launchpad 39A material tags + night floodlights + zero sun_vis at midnight
+        let mut night_world = SimWorld::new_on_launchpad(catalog.clone(), bp).expect("world");
+        // Rotate planet by 180 deg so Launchpad 39A faces away from the Sun (midnight)
+        night_world.mission_time_s = night_world.body().rotation_period_s * 0.5;
+        let (pad_pos_w, pad_up_w) = night_world.launchpad_world_pose();
+        night_world.vessel.pos = pad_pos_w + pad_up_w * 4.0;
+        let night_geo = build_flight_scene(&night_world, &cam, 16.0 / 9.0, 1.0);
+        assert!(!night_geo.quadtree_active, "Terran keeps KSC clipmap + sphere");
+        assert!(night_geo.sun_vis < 0.05, "Midnight launchpad must have sun_vis ~ 0 (got {})", night_geo.sun_vis);
+        assert_eq!(night_geo.spot_count, 4, "Night launchpad must turn on all 4 stadium floodlights");
+        assert!(night_geo.spot_color.x > 0.9, "Night floodlight intensity should illuminate rocket & pad");
+        assert!(has_mat(&night_geo.solid_vertices, MAT_CONCRETE));
+        assert!(has_mat(&night_geo.solid_vertices, MAT_TOWER_STEEL));
+        assert!(has_mat(&night_geo.solid_vertices, MAT_STAINLESS));
+        assert!(has_mat(&night_geo.solid_vertices, MAT_EMISSIVE_LAMP));
     }
 }

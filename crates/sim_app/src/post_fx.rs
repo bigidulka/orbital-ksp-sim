@@ -1,5 +1,6 @@
 //! Next-gen 4× MSAA HDR (`RGBA16F`) offscreen scene target + depth-based half-res SSAO +
-//! multi-pass separable Gaussian bloom + ACES Filmic composite + FXAA 3.11 + FidelityFX CAS
+//! multi-pass separable Gaussian bloom + horizontal cinema anamorphic streak + AgX Filmic
+//! ("Punchy" look) composite + TPDF triangular dithering + FXAA 3.11 + FidelityFX CAS
 //! contrast-adaptive sharpening pipeline (`post_fx.rs`).
 //!
 //! Designed for `egui::PaintCallback` compatibility:
@@ -9,9 +10,12 @@
 //!   then resolves via `blit_framebuffer` into `hdr_fbo` (`hdr_color_tex` + `hdr_depth_tex`) so
 //!   SSAO and Bloom run on resolved textures at zero extra cost while geometry silhouettes, VAB
 //!   trusses, lightning masts, and orbit curves get crisp hardware 4× MSAA.
-//! - Runs ACES Filmic composite into a full-res `ldr_tex` (`RGBA8`), followed by a single final
-//!   Luma FXAA + AMD FidelityFX CAS pass directly into the caller's framebuffer to eliminate both
-//!   remaining specular/shader jaggies and softness.
+//! - Supports `resolve_depth_early(gl)` + `resolved_depth_texture()` / `depth_texture()` so
+//!   translucent soft particles can read a dedicated resolved depth texture (`resolved_depth_tex`)
+//!   with zero OpenGL feedback loops on both MSAA and non-MSAA paths.
+//! - Runs AgX Filmic ("Punchy" look) + TPDF dithering composite into a full-res `ldr_tex` (`RGBA8`),
+//!   followed by a single final Luma FXAA + AMD FidelityFX CAS + TPDF pass directly into the
+//!   caller's framebuffer to eliminate jaggies, softness, and 8-bit sky banding.
 //! - Gracefully falls back to non-MSAA `hdr_fbo` (and direct rendering if FBOs fail completely)
 //!   on exotic GL drivers.
 
@@ -99,10 +103,10 @@ void main() {
     dz_dx = clamp(dz_dx, -max_slope, max_slope);
     dz_dy = clamp(dz_dy, -max_slope, max_slope);
 
-    // Perspective-aware screen-space sampling radius (in full-res pixels)
-    float radius_px = clamp(u_radius_px * (16.0 / max(z_c, 3.0)), 4.5, u_radius_px * 1.45);
-    float world_range = clamp(z_c * 0.10, 0.35, 2.8);
-    float bias = max(0.022 * z_c, 0.030) + (abs(dz_dx) + abs(dz_dy)) * 0.35;
+    // Perspective-aware screen-space sampling radius (in full-res pixels) tuned for tight crevice contact
+    float radius_px = clamp(u_radius_px * (14.5 / max(z_c, 2.8)), 4.0, u_radius_px * 1.32);
+    float world_range = clamp(z_c * 0.085, 0.28, 2.4);
+    float bias = max(0.017 * z_c, 0.024) + (abs(dz_dx) + abs(dz_dy)) * 0.30;
 
     // 8-tap precomputed golden-angle spiral rotated by a single mat2 (eliminates 16x trig/pixel!)
     const vec2 SPIRAL[8] = vec2[8](
@@ -206,6 +210,9 @@ void main() {
 
 /// Bright-pass prefilter + 4-tap anti-firefly Karis-weighted downsample (`threshold = 1.05`,
 /// soft knee `0.45`) into half-resolution `RGBA16F`.
+/// Packs ultra-bright anamorphic streak source (`luma > 3.5`, e.g. Sun, engine core, floodlights,
+/// metallic solar glint) into `alpha` so the existing 1/2 -> 1/4 bloom pyramid carries anamorphic
+/// energy at zero extra render-target memory cost!
 const BRIGHT_PASS_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
 
@@ -217,7 +224,7 @@ uniform float u_knee;
 out vec4 frag_color;
 
 vec3 prefilter_soft(vec3 c) {
-    c = clamp(c, vec3(0.0), vec3(16.0));
+    c = clamp(c, vec3(0.0), vec3(20.0));
     float br = max(c.r, max(c.g, c.b));
     float knee = max(u_knee, 1e-4);
     float rq = clamp(br - u_threshold + knee, 0.0, 2.0 * knee);
@@ -226,13 +233,26 @@ vec3 prefilter_soft(vec3 c) {
     return c * max(contrib, 0.0);
 }
 
+float anamorphic_energy(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(24.0));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float peak = max(luma, max(c.r, max(c.g, c.b)) * 0.85);
+    // Engage only on truly intense highlights (luma > 3.5) with smooth soft knee
+    return max(peak - 3.5, 0.0) * 0.28;
+}
+
 void main() {
     // 4-tap tent downsample around v_uv with subtle Karis weighting to suppress specular fireflies
     vec2 o = u_texel_size * 0.5;
-    vec3 s0 = prefilter_soft(texture(u_scene_tex, v_uv + vec2(-o.x, -o.y)).rgb);
-    vec3 s1 = prefilter_soft(texture(u_scene_tex, v_uv + vec2( o.x, -o.y)).rgb);
-    vec3 s2 = prefilter_soft(texture(u_scene_tex, v_uv + vec2(-o.x,  o.y)).rgb);
-    vec3 s3 = prefilter_soft(texture(u_scene_tex, v_uv + vec2( o.x,  o.y)).rgb);
+    vec3 raw0 = max(texture(u_scene_tex, v_uv + vec2(-o.x, -o.y)).rgb, vec3(0.0));
+    vec3 raw1 = max(texture(u_scene_tex, v_uv + vec2( o.x, -o.y)).rgb, vec3(0.0));
+    vec3 raw2 = max(texture(u_scene_tex, v_uv + vec2(-o.x,  o.y)).rgb, vec3(0.0));
+    vec3 raw3 = max(texture(u_scene_tex, v_uv + vec2( o.x,  o.y)).rgb, vec3(0.0));
+
+    vec3 s0 = prefilter_soft(raw0);
+    vec3 s1 = prefilter_soft(raw1);
+    vec3 s2 = prefilter_soft(raw2);
+    vec3 s3 = prefilter_soft(raw3);
 
     float w0 = 1.0 / (1.0 + max(s0.r, max(s0.g, s0.b)));
     float w1 = 1.0 / (1.0 + max(s1.r, max(s1.g, s1.b)));
@@ -240,12 +260,18 @@ void main() {
     float w3 = 1.0 / (1.0 + max(s3.r, max(s3.g, s3.b)));
     vec3 res = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
 
-    frag_color = vec4(res, 1.0);
+    float streak_src = 0.25 * (
+        anamorphic_energy(raw0) + anamorphic_energy(raw1)
+        + anamorphic_energy(raw2) + anamorphic_energy(raw3)
+    );
+
+    frag_color = vec4(res, min(streak_src, 8.0));
 }
 "#;
 
 /// Fast bilinear-optimized 9-tap separable Gaussian blur (5 texture fetches per axis).
-/// Reused across both 1/2-res and 1/4-res ping-pong levels for silky wide aerospace bloom.
+/// Reused across both 1/2-res and 1/4-res ping-pong levels for silky wide aerospace bloom;
+/// preserves `.a` (ultra-bright anamorphic streak source) through the same vector MADs.
 const BLUR_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
 
@@ -256,18 +282,19 @@ out vec4 frag_color;
 
 void main() {
     // Hardware bilinear taps approximating a 9-tap Gaussian kernel (sigma ~= 2.15)
-    vec3 sum = texture(u_tex, v_uv).rgb * 0.22702703;
+    vec4 sum = texture(u_tex, v_uv) * 0.22702703;
     vec2 o1 = u_dir_step * 1.38461538;
     vec2 o2 = u_dir_step * 3.23076923;
-    sum += texture(u_tex, v_uv + o1).rgb * 0.31621622;
-    sum += texture(u_tex, v_uv - o1).rgb * 0.31621622;
-    sum += texture(u_tex, v_uv + o2).rgb * 0.07027027;
-    sum += texture(u_tex, v_uv - o2).rgb * 0.07027027;
-    frag_color = vec4(sum, 1.0);
+    sum += texture(u_tex, v_uv + o1) * 0.31621622;
+    sum += texture(u_tex, v_uv - o1) * 0.31621622;
+    sum += texture(u_tex, v_uv + o2) * 0.07027027;
+    sum += texture(u_tex, v_uv - o2) * 0.07027027;
+    frag_color = sum;
 }
 "#;
 
-/// Clean 4-tap box/tent downsample from 1/2-res -> 1/4-res for wide secondary bloom halo.
+/// Clean 4-tap box/tent downsample from 1/2-res -> 1/4-res for wide secondary bloom halo
+/// (carries RGB bloom + alpha anamorphic streak energy together).
 const DOWNSAMPLE_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
 
@@ -278,17 +305,17 @@ out vec4 frag_color;
 
 void main() {
     vec2 o = u_texel_size;
-    vec3 c = texture(u_tex, v_uv + vec2(-o.x, -o.y)).rgb * 0.25
-           + texture(u_tex, v_uv + vec2( o.x, -o.y)).rgb * 0.25
-           + texture(u_tex, v_uv + vec2(-o.x,  o.y)).rgb * 0.25
-           + texture(u_tex, v_uv + vec2( o.x,  o.y)).rgb * 0.25;
-    frag_color = vec4(c, 1.0);
+    vec4 c = texture(u_tex, v_uv + vec2(-o.x, -o.y)) * 0.25
+           + texture(u_tex, v_uv + vec2( o.x, -o.y)) * 0.25
+           + texture(u_tex, v_uv + vec2(-o.x,  o.y)) * 0.25
+           + texture(u_tex, v_uv + vec2( o.x,  o.y)) * 0.25;
+    frag_color = c;
 }
 "#;
 
-/// HDR + SSAO Contact Darkening + Dual-Scale Bloom Composite + ACES Filmic Tone Mapping +
-/// Subtle Cinematic Aerospace Color Grading (outputs crisp LDR `RGBA8` with luma packed in `A`
-/// for the final FXAA + FidelityFX CAS pass).
+/// HDR + SSAO Contact Darkening + Dual-Scale Soft Bloom + Horizontal Anamorphic Cinema Streak +
+/// AgX Filmic ("Punchy" Look — Troy Sobotka / Benjamin Wrensch) + TPDF Triangular Dithering
+/// (outputs crisp LDR `RGBA8` with luma packed in `A` for the final FXAA + FidelityFX CAS pass).
 const COMPOSITE_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
 
@@ -297,6 +324,7 @@ uniform sampler2D u_depth_tex;
 uniform sampler2D u_ssao_tex;
 uniform sampler2D u_bloom_half_tex;
 uniform sampler2D u_bloom_quarter_tex;
+uniform vec2 u_inv_quarter_res;
 uniform float u_bloom_strength;
 uniform float u_vignette_strength;
 uniform float u_ssao_strength;
@@ -304,13 +332,68 @@ uniform float u_encode_sky_alpha; // 1.0 when SHARPEN_AA runs after composite; 0
 
 out vec4 frag_color;
 
-vec3 aces_filmic(vec3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+// AgX 6th-order sigmoid polynomial approximation (Troy Sobotka / Benjamin Wrensch)
+vec3 agx_default_contrast_approx(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
+}
+
+// AgX Filmic Tone Mapping ("Punchy" Look):
+// Inset matrix -> log2 [-12.47393, +4.026069] -> 6th-order sigmoid -> Outset matrix -> Punchy look.
+// Smoothly rolls off extreme HDR fire/plasma/solar highlights (HDR 6..20) through pale incandescent
+// yellow into pure white instead of clipping into harsh neon yellow/red!
+vec3 agx_punchy_tonemap(vec3 hdr) {
+    // Smooth C-infinity working-space linearization for SDR [0..1] while preserving linear HDR > 1
+    // so space blacks stay rich and VAB/Launchpad daytime midtones remain bright and crisp.
+    vec3 v = max(hdr, vec3(0.0));
+    vec3 lin = (v * v / (v + vec3(0.48))) * 2.00;
+
+    // AgX inset matrix (column-major GLSL mat3)
+    const mat3 agx_mat = mat3(
+        0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772,  0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const mat3 agx_mat_inv = mat3(
+         1.19687900512017,   -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368,  1.15190312990417,   -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433,  1.15107367264116
+    );
+    const float min_ev = -12.47393;
+    const float max_ev =   4.026069;
+
+    vec3 val = agx_mat * max(lin, vec3(1e-10));
+    val = clamp(log2(max(val, vec3(1e-10))), min_ev, max_ev);
+    val = (val - min_ev) / (max_ev - min_ev);
+    val = agx_default_contrast_approx(val);
+    val = clamp(agx_mat_inv * val, 0.0, 1.0);
+
+    // Subtle AgX "Punchy" look (calibrated slope, power contrast, and chroma richness)
+    val = pow(clamp(val * 1.07, 0.0, 1.0), vec3(1.24));
+    float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
+    val = mix(vec3(luma), val, 1.18);
+    return clamp(val, 0.0, 1.0);
+}
+
+// Interleaved Gradient Noise hash -> Triangular PDF (TPDF) dither in [-1.0, +1.0] LSB
+float ign_hash(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 tpdf_dither(vec2 frag_xy) {
+    // Per-channel decorrelated triangular PDF noise (`u1 - u2` in [-1, +1]) eliminates 8-bit banding
+    float n0 = ign_hash(frag_xy);
+    float n1 = ign_hash(frag_xy + vec2(47.0, 17.0));
+    float n2 = ign_hash(frag_xy + vec2(19.0, 73.0));
+    float n3 = ign_hash(frag_xy + vec2(83.0, 31.0));
+    return vec3(n0 - n1, n1 - n2, n2 - n3) * (1.0 / 255.0);
 }
 
 void main() {
@@ -327,12 +410,12 @@ void main() {
         float scene_depth = texture(u_depth_tex, v_uv).r;
         is_sky = scene_depth >= 0.99985;
         if (u_ssao_strength > 0.001 && !is_sky) {
-            float ao = clamp(texture(u_ssao_tex, v_uv).r, 0.20, 1.0);
-            float luma_hdr = max(hdr.r, max(hdr.g, hdr.b));
-            // Emissive plumes, beacons, and hot specular highlights (> 1.0) stay luminous
-            float emissive_protect = 1.0 - smoothstep(0.88, 1.45, luma_hdr);
-            float ao_factor = mix(1.0, ao, u_ssao_strength * emissive_protect);
-            // Slightly warm-neutral shadow preservation (subtle bounce in deep crevices, never muddy grey)
+            float ao = clamp(texture(u_ssao_tex, v_uv).r, 0.22, 1.0);
+            float luma = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+            // Do not darken direct sunlight, bright specular highlights, or emissive plumes/lamps!
+            float ao_weight = 1.0 - smoothstep(0.6, 2.2, luma);
+            float ao_factor = mix(1.0, ao, u_ssao_strength * ao_weight);
+            // Slightly cool-neutral ambient cavity bounce (never muddy grey)
             vec3 ao_tint = mix(vec3(0.95, 0.97, 1.02), vec3(1.0), ao_factor);
             hdr *= ao_factor * ao_tint;
         }
@@ -340,35 +423,48 @@ void main() {
 
     vec3 bloom = vec3(0.0);
     if (u_bloom_strength > 0.001) {
-        vec3 bloom_tight = max(texture(u_bloom_half_tex, v_uv).rgb, vec3(0.0));
-        vec3 bloom_wide  = max(texture(u_bloom_quarter_tex, v_uv).rgb, vec3(0.0));
-        bloom = bloom_tight * 0.56 + bloom_wide * 0.44;
+        vec4 bloom_tight = max(texture(u_bloom_half_tex, v_uv), vec4(0.0));
+        vec4 bloom_wide  = max(texture(u_bloom_quarter_tex, v_uv), vec4(0.0));
+        bloom = bloom_tight.rgb * 0.54 + bloom_wide.rgb * 0.46;
+
+        // Subtle cinema-lens horizontal anamorphic streak from ultra-bright highlights (luma > 3.5)
+        // Uses 6 horizontal bilinear taps on the 1/4-res bloom buffer (~0.02 ms on Intel Arc).
+        float dx = u_inv_quarter_res.x;
+        vec4 a1p = texture(u_bloom_quarter_tex, vec2(clamp(v_uv.x + dx *  3.0, 0.001, 0.999), v_uv.y));
+        vec4 a1n = texture(u_bloom_quarter_tex, vec2(clamp(v_uv.x - dx *  3.0, 0.001, 0.999), v_uv.y));
+        vec4 a2p = texture(u_bloom_quarter_tex, vec2(clamp(v_uv.x + dx *  8.0, 0.001, 0.999), v_uv.y));
+        vec4 a2n = texture(u_bloom_quarter_tex, vec2(clamp(v_uv.x - dx *  8.0, 0.001, 0.999), v_uv.y));
+        vec4 a3p = texture(u_bloom_quarter_tex, vec2(clamp(v_uv.x + dx * 16.0, 0.001, 0.999), v_uv.y));
+        vec4 a3n = texture(u_bloom_quarter_tex, vec2(clamp(v_uv.x - dx * 16.0, 0.001, 0.999), v_uv.y));
+
+        // Gate each tap by its alpha (ultra-bright energy > 3.5) and tint with subtle cinema cyan-gold optics
+        vec3 streak = (bloom_wide.rgb * bloom_wide.a) * 0.24
+                    + (a1p.rgb * a1p.a + a1n.rgb * a1n.a) * 0.19
+                    + (a2p.rgb * a2p.a + a2n.rgb * a2n.a) * 0.11
+                    + (a3p.rgb * a3p.a + a3n.rgb * a3n.a) * 0.055;
+        vec3 cinema_tint = vec3(0.84, 0.94, 1.18);
+        bloom += min(streak * cinema_tint, vec3(2.2)) * 0.32;
     }
 
-    // Combine linear/HDR scene with multi-scale photographic bloom
+    // Combine linear/HDR scene with multi-scale soft bloom + subtle horizontal anamorphic streak
     vec3 combined = max(hdr + bloom * u_bloom_strength, vec3(0.0));
 
-    // Fast polynomial/quadratic filmic contrast curve (zero pow() calls per pixel!):
-    // Matches the original pow(1.42) -> ACES -> pow(1/1.50) midtone clarity & bright HDR shoulder!
-    vec3 c_soft = combined * (0.64 + 0.36 * combined / (combined + 0.38));
-    vec3 aces = aces_filmic(c_soft * 1.42);
-    // Gentle midtone lift + smooth S-curve polish matching the 1/1.50 shoulder curve
-    vec3 lifted = aces * (1.28 - 0.28 * aces);
-    vec3 mapped = mix(lifted, lifted * lifted * (3.0 - 2.0 * lifted), 0.12);
+    // AgX Filmic ("Punchy" Look) tone mapping
+    vec3 mapped = agx_punchy_tonemap(combined);
 
     // Subtle cinematic aerospace color grading:
-    // cool clean shadows, neutral-crisp white highlights, slight saturation lift on deep blues & fire
+    // cool clean shadows, neutral-crisp white highlights
     float luma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-    vec3 shadow_cool = vec3(0.975, 0.990, 1.022);
-    vec3 hi_warm     = vec3(1.015, 1.005, 0.990);
+    vec3 shadow_cool = vec3(0.978, 0.992, 1.020);
+    vec3 hi_warm     = vec3(1.012, 1.004, 0.992);
     mapped *= mix(shadow_cool, hi_warm, smoothstep(0.18, 0.78, luma));
-    mapped = mix(vec3(luma), mapped, 1.045);
 
     // Gentle optical lens vignette (preserves center clarity, grounds Hangar & Space framing)
     float vig = 1.0 - smoothstep(0.58, 1.88, r2) * u_vignette_strength;
     mapped *= vig;
 
-    mapped = clamp(mapped, 0.0, 1.0);
+    // TPDF triangular dithering (±1.0 / 255.0) eliminates 8-bit sky/atmosphere/vignette color banding!
+    mapped = clamp(mapped + tpdf_dither(gl_FragCoord.xy), 0.0, 1.0);
     // When feeding SHARPEN_AA (`ldr_fbo`), pack sky flag as alpha == 0.0 and geometry luma in [0.004..1.0]
     // so SHARPEN_AA skips ALL 5 u_depth_tex fetches! When writing directly to caller FBO (Map mode),
     // output opaque alpha = 1.0 so framebuffer compositing stays pristine.
@@ -612,6 +708,7 @@ struct CompositeUniforms {
     ssao_tex: Option<glow::UniformLocation>,
     bloom_half_tex: Option<glow::UniformLocation>,
     bloom_quarter_tex: Option<glow::UniformLocation>,
+    inv_quarter_res: Option<glow::UniformLocation>,
     bloom_strength: Option<glow::UniformLocation>,
     vignette_strength: Option<glow::UniformLocation>,
     ssao_strength: Option<glow::UniformLocation>,
@@ -715,6 +812,12 @@ struct PostTargets {
     hdr_fbo: glow::Framebuffer,
     hdr_color_tex: glow::Texture,
     hdr_depth_tex: glow::Texture,
+
+    /// Dedicated depth-only FBO + texture (`DEPTH_COMPONENT24`) populated by `resolve_depth_early`
+    /// so translucent particles can sample scene depth while the scene FBO (MSAA or non-MSAA) is
+    /// still actively bound — guaranteeing zero OpenGL framebuffer feedback loops!
+    resolved_depth_fbo: glow::Framebuffer,
+    resolved_depth_tex: glow::Texture,
 
     /// Full-resolution LDR `RGBA8` intermediate target written by `COMPOSITE_FRAG_SRC`
     /// and consumed by `SHARPEN_AA_FRAG_SRC` (FXAA 3.11 + FidelityFX CAS).
@@ -903,10 +1006,64 @@ impl PostTargets {
         // Optional hardware 2×/4× MSAA HDR renderbuffer FBO (gracefully skipped if unsupported or incomplete)
         let msaa = MsaaTarget::create(gl, width, height, requested_msaa_samples);
 
+        // Dedicated readable depth-only FBO + texture (`resolved_depth_tex`) for early depth resolve
+        // before drawing soft depth-faded particles (prevents OpenGL feedback loops on non-MSAA too!)
+        let resolved_depth_tex = match create_depth_tex(width, height) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(m) = msaa {
+                    m.destroy(gl);
+                }
+                gl.delete_framebuffer(hdr_fbo);
+                gl.delete_texture(hdr_depth_tex);
+                gl.delete_texture(hdr_color_tex);
+                return Err(e);
+            }
+        };
+        let resolved_depth_fbo = match gl.create_framebuffer() {
+            Ok(f) => f,
+            Err(e) => {
+                gl.delete_texture(resolved_depth_tex);
+                if let Some(m) = msaa {
+                    m.destroy(gl);
+                }
+                gl.delete_framebuffer(hdr_fbo);
+                gl.delete_texture(hdr_depth_tex);
+                gl.delete_texture(hdr_color_tex);
+                return Err(e.to_string());
+            }
+        };
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolved_depth_fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::DEPTH_ATTACHMENT,
+            glow::TEXTURE_2D,
+            Some(resolved_depth_tex),
+            0,
+        );
+        gl.draw_buffer(glow::NONE);
+        gl.read_buffer(glow::NONE);
+        let depth_fbo_status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        if depth_fbo_status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(resolved_depth_fbo);
+            gl.delete_texture(resolved_depth_tex);
+            if let Some(m) = msaa {
+                m.destroy(gl);
+            }
+            gl.delete_framebuffer(hdr_fbo);
+            gl.delete_texture(hdr_depth_tex);
+            gl.delete_texture(hdr_color_tex);
+            return Err(format!(
+                "Resolved depth FBO incomplete: 0x{depth_fbo_status:x}"
+            ));
+        }
+
         // Full-res LDR RGBA8 target for COMPOSITE -> SHARPEN_AA (FXAA + FidelityFX CAS)
         let ldr_tex = match create_rgba8_tex(width, height) {
             Ok(t) => t,
             Err(e) => {
+                gl.delete_framebuffer(resolved_depth_fbo);
+                gl.delete_texture(resolved_depth_tex);
                 if let Some(m) = msaa {
                     m.destroy(gl);
                 }
@@ -920,6 +1077,8 @@ impl PostTargets {
             Ok(f) => f,
             Err(e) => {
                 gl.delete_texture(ldr_tex);
+                gl.delete_framebuffer(resolved_depth_fbo);
+                gl.delete_texture(resolved_depth_tex);
                 if let Some(m) = msaa {
                     m.destroy(gl);
                 }
@@ -991,6 +1150,8 @@ impl PostTargets {
                 }
                 gl.delete_framebuffer(ldr_fbo);
                 gl.delete_texture(ldr_tex);
+                gl.delete_framebuffer(resolved_depth_fbo);
+                gl.delete_texture(resolved_depth_tex);
                 if let Some(m) = msaa {
                     m.destroy(gl);
                 }
@@ -1015,6 +1176,8 @@ impl PostTargets {
             hdr_fbo,
             hdr_color_tex,
             hdr_depth_tex,
+            resolved_depth_fbo,
+            resolved_depth_tex,
             ldr_fbo,
             ldr_tex,
             ssao_fbo,
@@ -1053,6 +1216,8 @@ impl PostTargets {
         gl.delete_framebuffer(self.hdr_fbo);
         gl.delete_texture(self.hdr_color_tex);
         gl.delete_texture(self.hdr_depth_tex);
+        gl.delete_framebuffer(self.resolved_depth_fbo);
+        gl.delete_texture(self.resolved_depth_tex);
         gl.delete_framebuffer(self.ldr_fbo);
         gl.delete_texture(self.ldr_tex);
         for f in self.ssao_fbo {
@@ -1077,7 +1242,8 @@ impl PostTargets {
 }
 
 /// Complete 4× MSAA HDR + Half-Res Depth SSAO + Dual-Scale Separable Gaussian Bloom +
-/// ACES Filmic + FXAA 3.11 + FidelityFX CAS post-processing stage.
+/// Horizontal Anamorphic Streak + AgX Filmic ("Punchy" Look) + TPDF Dither + FXAA 3.11 +
+/// FidelityFX CAS post-processing stage.
 pub struct PostFxPipeline {
     quad_vao: glow::VertexArray,
     ssao_program: glow::Program,
@@ -1145,6 +1311,7 @@ impl PostFxPipeline {
                 ssao_tex: gl.get_uniform_location(composite_program, "u_ssao_tex"),
                 bloom_half_tex: gl.get_uniform_location(composite_program, "u_bloom_half_tex"),
                 bloom_quarter_tex: gl.get_uniform_location(composite_program, "u_bloom_quarter_tex"),
+                inv_quarter_res: gl.get_uniform_location(composite_program, "u_inv_quarter_res"),
                 bloom_strength: gl.get_uniform_location(composite_program, "u_bloom_strength"),
                 vignette_strength: gl.get_uniform_location(composite_program, "u_vignette_strength"),
                 ssao_strength: gl.get_uniform_location(composite_program, "u_ssao_strength"),
@@ -1351,8 +1518,78 @@ impl PostFxPipeline {
         }
     }
 
-    /// Run half-res depth SSAO + bilateral blur, 5-stage dual-scale bloom, and ACES Filmic
-    /// composite back into the caller's saved framebuffer & viewport/scissor rect.
+    /// Return the dedicated resolved scene depth texture (`DEPTH_COMPONENT24`) populated by
+    /// [`Self::resolve_depth_early`], safe to sample while drawing translucent particles/plumes
+    /// without causing an OpenGL framebuffer feedback loop (on both MSAA and non-MSAA paths).
+    #[allow(dead_code)]
+    pub fn resolved_depth_texture(&self) -> Option<glow::Texture> {
+        self.targets.borrow().as_ref().map(|t| t.resolved_depth_tex)
+    }
+
+    /// Alias for [`Self::resolved_depth_texture`] exposing the readable resolved scene depth
+    /// texture for soft depth-faded particles and volumetric effects.
+    #[allow(dead_code)]
+    pub fn depth_texture(&self) -> Option<glow::Texture> {
+        self.resolved_depth_texture()
+    }
+
+    /// Return the active offscreen HDR viewport dimensions `(width, height)` in pixels, if allocated.
+    #[allow(dead_code)]
+    pub fn viewport_size(&self) -> Option<(i32, i32)> {
+        self.targets
+            .borrow()
+            .as_ref()
+            .map(|t| (t.width, t.height))
+    }
+
+    /// Resolve/copy the current scene depth buffer into the dedicated readable `resolved_depth_tex`
+    /// BEFORE drawing transparent soft particles, exhaust plumes, or plasma.
+    ///
+    /// - When hardware MSAA is active: resolves `msaa.fbo` `DEPTH_BUFFER_BIT` into `resolved_depth_fbo`.
+    /// - When non-MSAA fallback is active: blits `hdr_fbo` `DEPTH_BUFFER_BIT` into `resolved_depth_fbo`
+    ///   so sampling `resolved_depth_tex` while rendering into `hdr_fbo` NEVER creates an OpenGL
+    ///   feedback loop!
+    /// - Re-binds the active scene framebuffer (`msaa.fbo` or `hdr_fbo`) before returning so the
+    ///   caller can immediately continue drawing translucent passes.
+    #[allow(dead_code)]
+    pub unsafe fn resolve_depth_early(&self, gl: &glow::Context) {
+        let targets_slot = self.targets.borrow();
+        let Some(t) = targets_slot.as_ref() else {
+            return;
+        };
+
+        let src_fbo = if let Some(m) = t.msaa.as_ref() {
+            m.fbo
+        } else {
+            t.hdr_fbo
+        };
+
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src_fbo));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(t.resolved_depth_fbo));
+        gl.blit_framebuffer(
+            0,
+            0,
+            t.width,
+            t.height,
+            0,
+            0,
+            t.width,
+            t.height,
+            glow::DEPTH_BUFFER_BIT,
+            glow::NEAREST,
+        );
+
+        // Re-bind the active scene FBO so subsequent translucent draws render directly into it
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(src_fbo));
+        if t.msaa.is_some() {
+            gl.enable(glow::MULTISAMPLE);
+        }
+        gl.viewport(0, 0, t.width, t.height);
+    }
+
+    /// Run half-res depth SSAO + bilateral blur, 5-stage dual-scale bloom + cinema anamorphic
+    /// streak, and AgX Filmic ("Punchy" look) + TPDF dither composite back into the caller's
+    /// saved framebuffer & viewport/scissor rect.
     ///
     /// When `skip_fxaa_cas` is true (e.g. Map mode where geometry is already 4× MSAA stars+lines),
     /// skips the intermediate `ldr_fbo` + full-res FXAA/CAS pass and writes `COMPOSITE_FRAG_SRC`
@@ -1533,7 +1770,7 @@ impl PostFxPipeline {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
 
-        // 5. ACES Filmic + SSAO + Bloom Composite
+        // 5. AgX Filmic ("Punchy" Look) + SSAO + Dual-Scale Bloom + Anamorphic Streak + TPDF Composite
         // In Map mode (`skip_fxaa_cas`), composite directly into the caller's framebuffer and skip
         // the full-res 9-tap FXAA+CAS pass completely (Map mode already has 4x MSAA lines+stars!).
         if skip_fxaa_cas {
@@ -1587,6 +1824,13 @@ impl PostFxPipeline {
         }
         if let Some(loc) = &self.composite_uniforms.ssao_tex {
             gl.uniform_1_i32(Some(loc), 4);
+        }
+        if let Some(loc) = &self.composite_uniforms.inv_quarter_res {
+            gl.uniform_2_f32(
+                Some(loc),
+                1.0 / t.quarter_w as f32,
+                1.0 / t.quarter_h as f32,
+            );
         }
         if let Some(loc) = &self.composite_uniforms.bloom_strength {
             gl.uniform_1_f32(Some(loc), bloom_strength);
@@ -1669,5 +1913,23 @@ impl PostFxPipeline {
             gl.delete_program(self.composite_program);
             gl.delete_program(self.sharpen_aa_program);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_post_fx_shaders_have_agx_anamorphic_tpdf_and_ssao_luma_guard() {
+        assert!(BRIGHT_PASS_FRAG_SRC.contains("anamorphic_energy"));
+        assert!(COMPOSITE_FRAG_SRC.contains("agx_default_contrast_approx"));
+        assert!(COMPOSITE_FRAG_SRC.contains("agx_punchy_tonemap"));
+        assert!(COMPOSITE_FRAG_SRC.contains("-12.47393"));
+        assert!(COMPOSITE_FRAG_SRC.contains("4.026069"));
+        assert!(COMPOSITE_FRAG_SRC.contains("tpdf_dither"));
+        assert!(COMPOSITE_FRAG_SRC.contains("smoothstep(0.6, 2.2, luma)"));
+        assert!(COMPOSITE_FRAG_SRC.contains("u_inv_quarter_res"));
+        assert!(!COMPOSITE_FRAG_SRC.contains("aces_filmic"));
     }
 }

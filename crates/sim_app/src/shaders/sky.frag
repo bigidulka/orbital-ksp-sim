@@ -7,6 +7,8 @@ uniform vec3 u_local_up;
 uniform float u_altitude_norm;
 uniform float u_planet_enabled;
 uniform float u_time_s;
+uniform vec3 u_atmo_tint;
+uniform float u_atmo_strength;
 
 out vec4 frag_color;
 
@@ -85,13 +87,14 @@ void main() {
     float alt = clamp(u_altitude_norm, 0.0, 1.0);
 
     // Physical Rayleigh zenith-to-horizon atmospheric sky dome (computed early to gate Milky Way ALU)
-    float atmo_weight = u_planet_enabled * pow(1.0 - alt, 1.55);
+    float atmo_weight = u_planet_enabled * u_atmo_strength * pow(1.0 - alt, 1.55);
     float sun_elev = dot(up_d, sun_d);
     float day_sky = smoothstep(-0.14, 0.20, sun_elev);
 
-    // Deep space background with subtle Milky Way galactic band (skipped on bright daytime launchpad skies)
+    // Deep space background with subtle Milky Way galactic band (visible in space AND on night Pad 39A!)
     vec3 space_col = vec3(0.004, 0.006, 0.014);
-    if (atmo_weight < 0.92 || day_sky < 0.35) {
+    float night_vis = 1.0 - smoothstep(-0.08, 0.06, sun_elev);
+    if (atmo_weight < 0.92 || day_sky < 0.45) {
         vec3 gal_n = normalize(vec3(0.42, 0.78, -0.46));
         float gal_lat = abs(dot(dir, gal_n));
         float gal_band = exp(-gal_lat * gal_lat * 19.0);
@@ -102,7 +105,8 @@ void main() {
             float core_d2 = core_d * core_d;
             float mw_core = core_d2 * core_d2;
             vec3 mw_tint = mix(vec3(0.052, 0.070, 0.118), vec3(0.115, 0.095, 0.082), mw_core);
-            space_col += mw_tint * gal_band * smoothstep(0.24, 0.85, mw_cloud) * (1.0 - 0.62 * mw_dust) * 0.78;
+            float mw_boost = mix(0.78, 1.05, night_vis * (1.0 - alt));
+            space_col += mw_tint * gal_band * smoothstep(0.24, 0.85, mw_cloud) * (1.0 - 0.62 * mw_dust) * mw_boost;
         }
     }
 
@@ -112,14 +116,32 @@ void main() {
     float horizon_t = pow(1.0 - pos_elev, 3.2);
     float horizon_glow_band = exp(-abs(view_elev) * 14.0);
 
-    // Rich deep cobalt aerospace zenith -> crisp luminous pale-azure horizon (matches terrain aerial perspective!)
-    vec3 zenith_col = mix(vec3(0.018, 0.068, 0.22), vec3(0.042, 0.165, 0.49), smoothstep(0.0, 0.50, sun_elev));
-    vec3 mid_sky_col = mix(vec3(0.10, 0.24, 0.48), vec3(0.18, 0.43, 0.76), smoothstep(-0.02, 0.35, sun_elev));
-    vec3 horizon_col = mix(vec3(0.66, 0.36, 0.18), vec3(0.56, 0.74, 0.90), smoothstep(-0.04, 0.26, sun_elev));
+    // Planet-specific Rayleigh zenith & horizon scatter driven by `u_atmo_tint`:
+    // Terran cobalt blue, Ares warm butterscotch/rust, Cythera thick golden-amber, Thalassa deep teal-cyan
+    vec3 tint = (dot(u_atmo_tint, u_atmo_tint) > 0.01) ? u_atmo_tint : vec3(0.35, 0.64, 0.98);
+    float tint_luma = max(dot(tint, vec3(0.299, 0.587, 0.114)), 0.15);
+    vec3 tint_norm = tint / tint_luma;
+    float day_elev = smoothstep(0.0, 0.50, sun_elev);
+    float mid_elev = smoothstep(-0.02, 0.35, sun_elev);
+    float hor_elev = smoothstep(-0.04, 0.26, sun_elev);
+
+    vec3 zenith_base = mix(vec3(0.05, 0.10, 0.22), vec3(0.14, 0.28, 0.50), day_elev) * tint_norm;
+    vec3 zenith_col = mix(vec3(0.018, 0.068, 0.22), vec3(0.042, 0.165, 0.49), day_elev);
+    // Preserve classic Terran cobalt when tint is Earth-blue; shift cleanly for Ares/Cythera/Thalassa
+    float blue_match = smoothstep(0.10, 0.42, tint.b - tint.r) * (1.0 - smoothstep(0.08, 0.28, tint.g - tint.b * 0.72));
+    zenith_col = mix(zenith_base * 0.72, zenith_col, blue_match * 0.65);
+
+    vec3 mid_base = mix(tint * 0.42, tint * 0.88 + vec3(0.06), mid_elev);
+    vec3 mid_terran = mix(vec3(0.10, 0.24, 0.48), vec3(0.18, 0.43, 0.76), mid_elev);
+    vec3 mid_sky_col = mix(mid_base, mid_terran, blue_match * 0.65);
+
+    vec3 hor_sunset = mix(vec3(0.72, 0.38, 0.18), tint * vec3(1.05, 0.66, 0.42), 0.35);
+    vec3 hor_day = mix(tint * 0.96 + vec3(0.16), vec3(0.56, 0.74, 0.90), blue_match * 0.65);
+    vec3 horizon_col = mix(hor_sunset, hor_day, hor_elev);
 
     vec3 sky_col = mix(zenith_col, mid_sky_col, pow(1.0 - pos_elev, 1.35));
     sky_col = mix(sky_col, horizon_col, horizon_t);
-    sky_col += mix(vec3(0.12, 0.16, 0.20), vec3(0.22, 0.13, 0.07), twilight_sky) * horizon_glow_band * 0.42;
+    sky_col += mix(tint * 0.24, vec3(0.24, 0.14, 0.08), twilight_sky) * horizon_glow_band * 0.42;
 
     // Silky Mie solar aureole & warm sunward horizon scattering
     float cos_sun = dot(dir, sun_d);
@@ -128,11 +150,11 @@ void main() {
     float cs6 = cs2 * cs2 * cs2;
     float mie_wide = cs6 * 0.16;
     float mie_aureole = pow(cos_sun_pos, 18.0) * 0.34 + pow(cos_sun_pos, 96.0) * 0.58;
-    vec3 mie_tint = mix(vec3(1.0, 0.52, 0.22), vec3(1.0, 0.92, 0.78), smoothstep(-0.02, 0.26, sun_elev));
+    vec3 mie_tint = mix(vec3(1.0, 0.52, 0.22), mix(vec3(1.0, 0.92, 0.78), tint + vec3(0.28), 0.30), hor_elev);
     sky_col += mie_tint * (mie_wide * (0.35 + 0.65 * horizon_t) + mie_aureole) * day_sky;
 
     // Subtle wispy high-altitude cirrus cloud veil in the upper sky dome (altitude_norm < 0.45)
-    float cirrus_vis = (1.0 - smoothstep(0.18, 0.45, alt)) * smoothstep(0.03, 0.18, view_elev) * u_planet_enabled;
+    float cirrus_vis = (1.0 - smoothstep(0.18, 0.45, alt)) * smoothstep(0.03, 0.18, view_elev) * u_planet_enabled * u_atmo_strength;
     if (cirrus_vis > 0.005 && day_sky > 0.02) {
         vec3 ref_axis = abs(up_d.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 sky_e = normalize(cross(ref_axis, up_d));

@@ -15,6 +15,8 @@ uniform int u_body_style;
 uniform vec3 u_primary_col;
 uniform vec3 u_secondary_col;
 uniform vec3 u_atmo_tint;
+uniform float u_has_rings;
+uniform float u_ring_tilt_rad;
 
 out vec4 frag_color;
 
@@ -291,7 +293,35 @@ vec3 shade_procedural_world(
         float ndotl_g = max(ndotl, 0.0);
         float twilight = exp(-pow((ndotl + 0.02) / 0.16, 2.0)) * u_atmo_strength;
         vec3 sun_tint = mix(vec3(1.02, 0.97, 0.88), vec3(1.0, 0.62, 0.26), twilight * 0.72);
-        vec3 lit = band_col * (vec3(0.015, 0.016, 0.014) + (0.08 + ndotl_g * 1.10) * soft_day * sun_tint);
+
+        // Analytic tilted ring shadow cast onto Jovian's cloud bands (matches JOVIAN_RING_TILT_DEG + Cassini gap)
+        float ring_shadow = 1.0;
+        if (u_has_rings > 0.5 && ndotl > -0.05) {
+            vec3 local_sun = normalize(transpose(u_body_basis) * sun_dir);
+            float ct = cos(-u_ring_tilt_rad);
+            float st = sin(-u_ring_tilt_rad);
+            vec3 p_r = vec3(n_obj.x, n_obj.y * ct - n_obj.z * st, n_obj.y * st + n_obj.z * ct);
+            vec3 s_r = vec3(local_sun.x, local_sun.y * ct - local_sun.z * st, local_sun.y * st + local_sun.z * ct);
+            if (abs(s_r.y) > 1e-4) {
+                float hit_t = -p_r.y / s_r.y;
+                if (hit_t > 0.0) {
+                    vec2 hit_xz = p_r.xz + s_r.xz * hit_t;
+                    float rr = length(hit_xz);
+                    if (rr >= 1.28 && rr <= 2.30) {
+                        float rt = clamp((rr - 1.28) / (2.30 - 1.28), 0.0, 1.0);
+                        float r_in = smoothstep(1.28, 1.35, rr);
+                        float r_out = 1.0 - smoothstep(2.21, 2.30, rr);
+                        float b_a = 0.5 + 0.5 * sin(rt * 68.0 + sin(rt * 17.0) * 1.4);
+                        float cassini = 1.0 - 0.88 * exp(-pow((rt - 0.57) / 0.036, 2.0));
+                        float encke = 1.0 - 0.62 * exp(-pow((rt - 0.83) / 0.015, 2.0));
+                        float opt_d = (0.38 + 0.42 * b_a) * cassini * encke * r_in * r_out;
+                        ring_shadow = 1.0 - clamp(opt_d * 0.72, 0.0, 0.76);
+                    }
+                }
+            }
+        }
+
+        vec3 lit = band_col * (vec3(0.015, 0.016, 0.014) + (0.08 + ndotl_g * 1.10 * ring_shadow) * soft_day * sun_tint);
 
         float day_haze = smoothstep(-0.18, 0.26, ndotl);
         vec3 haze_col = mix(atmo_col, vec3(0.90, 0.76, 0.46), 0.48);

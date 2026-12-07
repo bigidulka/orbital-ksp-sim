@@ -465,11 +465,17 @@ pub fn draw_ascent_helper_2d_with_guidance(
 
     ui.set_width(panel_w);
 
-    // Header bar: Title + Phase Badge + Progress %
+    // Effective per-body target orbit altitude: honor caller's target on launch-site worlds,
+    // or adapt cleanly to the active body's atmosphere / radius on other worlds (Selene, Ares, etc.)
+    let body = world.body();
+    let eff_target_alt_m = effective_body_target_orbit_alt_m(body, target_orbit_alt_m);
+    let body_tag = body.name.to_uppercase();
+
+    // Header bar: Body Name + Title + Phase Badge
     let phase_col = phase_accent_color(guidance.phase_label);
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("ORBITAL ASCENT HELPER")
+            egui::RichText::new(format!("{} · ASCENT", body_tag))
                 .size(11.0)
                 .strong()
                 .color(Color32::from_rgb(165, 190, 220)),
@@ -503,7 +509,7 @@ pub fn draw_ascent_helper_2d_with_guidance(
     // VIEW A: 2D Planet + Orbit Cross-Section Radar
     // =========================================================================
     let radar_size = panel_w.clamp(220.0, 276.0);
-    draw_orbital_radar_2d(ui, world, guidance, target_orbit_alt_m, Vec2::new(panel_w, radar_size));
+    draw_orbital_radar_2d(ui, world, guidance, eff_target_alt_m, Vec2::new(panel_w, radar_size));
 
     ui.add_space(6.0);
 
@@ -526,9 +532,10 @@ pub fn draw_ascent_helper_2d_with_guidance(
             .fill(bar_col.gamma_multiply(0.75))
             .text(
                 egui::RichText::new(format!(
-                    "Orbit Progress {:3.0}%  •  Target {:.0} km",
+                    "{} {:3.0}%  •  TGT {:.0} km",
+                    body_tag,
                     guidance.orbit_progress_pct,
-                    target_orbit_alt_m / 1000.0
+                    eff_target_alt_m / 1000.0
                 ))
                 .size(10.0)
                 .monospace(),
@@ -876,8 +883,9 @@ fn draw_orbital_radar_2d(
         }
     }
 
-    // 5. Launchpad marker on planet surface
+    // 5. Surface reference marker (shows active body name, e.g. TERRAN / SELENE / ARES)
     let pad_sp = to_screen(pad_x, pad_y);
+    let body_upper = body.name.to_uppercase();
     if rect.expand(6.0).contains(pad_sp) {
         let pad_col = Color32::from_rgb(185, 202, 224);
         painter.rect_filled(
@@ -885,10 +893,15 @@ fn draw_orbital_radar_2d(
             1.0,
             pad_col,
         );
+        let site_lbl = if body.launch_site.is_some() {
+            format!("{} PAD", body_upper)
+        } else {
+            body_upper.clone()
+        };
         painter.text(
             pad_sp + Vec2::new(0.0, 9.0),
             Align2::CENTER_TOP,
-            "PAD",
+            site_lbl,
             FontId::monospace(8.5),
             Color32::from_rgba_unmultiplied(175, 195, 220, 175),
         );
@@ -1004,7 +1017,7 @@ fn draw_orbital_radar_2d(
     painter.text(
         rect.right_top() + Vec2::new(-7.0, 5.0),
         Align2::RIGHT_TOP,
-        format!("TGT {:.0}km", target_orbit_alt_m / 1000.0),
+        format!("{} TGT {:.0}km", body_upper, target_orbit_alt_m / 1000.0),
         FontId::monospace(8.5),
         Color32::from_rgba_unmultiplied(96, 224, 255, 200),
     );
@@ -1061,9 +1074,9 @@ fn draw_pitch_profile_plot(
     let max_alt_plot = (atmo_max * 1.30).max(90_000.0);
     let alt = (world.vessel.pos.length() - body.radius_m).max(0.0);
 
-    // Plot inner area with axis margins
+    // Plot inner area with axis margins (extra top headroom so 90° tick never overlaps header)
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 28.0, rect.top() + 14.0),
+        Pos2::new(rect.left() + 30.0, rect.top() + 18.0),
         Pos2::new(rect.right() - 8.0, rect.bottom() - 14.0),
     );
 
@@ -1119,15 +1132,20 @@ fn draw_pitch_profile_plot(
         );
     }
 
-    // Horizontal pitch guide lines (90°, 45°, 0°)
+    // Horizontal pitch guide lines (90°, 45°, 0°); top 90° tick shifted down/left so it never overlaps header
     for (deg, lbl) in [(90.0, "90°"), (45.0, "45°"), (0.0, "0°")] {
         let y = map_pt(0.0, deg).y;
         painter.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
             Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(90, 112, 145, 55)),
         );
+        let tick_pos = if deg >= 89.0 {
+            Pos2::new(plot.left() - 5.0, y + 6.0)
+        } else {
+            Pos2::new(plot.left() - 3.0, y)
+        };
         painter.text(
-            Pos2::new(plot.left() - 3.0, y),
+            tick_pos,
             Align2::RIGHT_CENTER,
             lbl,
             FontId::monospace(8.0),
@@ -1189,6 +1207,20 @@ fn draw_pitch_profile_plot(
         FontId::monospace(8.5),
         dot_col,
     );
+}
+
+/// Compute a sensible per-body low-orbit target altitude (meters) when switching away from the
+/// home launch-site planet (e.g. Selene ~35 km, Glacies ~20 km, Ares ~75 km, Jovian ~250 km).
+fn effective_body_target_orbit_alt_m(body: &sim_data::BodyDef, requested_target_m: f64) -> f64 {
+    let atmo_max = body.atmosphere.as_ref().map(|a| a.max_altitude_m).unwrap_or(0.0);
+    if body.launch_site.is_some() {
+        return requested_target_m.max(atmo_max + 20_000.0);
+    }
+    if atmo_max > 0.0 {
+        (atmo_max + (body.radius_m * 0.05).clamp(20_000.0, 80_000.0)).round()
+    } else {
+        (body.radius_m * 0.18).clamp(15_000.0, 90_000.0).round()
+    }
 }
 
 fn phase_accent_color(phase: &str) -> Color32 {
