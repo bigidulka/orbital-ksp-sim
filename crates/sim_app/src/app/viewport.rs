@@ -243,17 +243,20 @@ impl OrbitalSimApp {
                                 } else {
                                     self.last_real_dt_s
                                 };
+                                let dt_fx = self.fx_solver.flight_dt(world, dt_fx);
+                                // The jet, sparks and particle shader share the simulation clock.
+                                let flight_time = (world.mission_time_s % 4096.) as f32;
                                 build_flight_scene_with_fx_into(
                                     world,
                                     &self.flight_cam,
                                     aspect,
-                                    self.anim_time_s,
+                                    flight_time,
                                     Some(&mut self.fx_solver),
                                     dt_fx,
                                     &mut geo_guard,
                                 );
                                 append_surface_flags(&mut geo_guard, world, &self.career.flags);
-                                build_flight_planet_params(world, self.anim_time_s)
+                                build_flight_planet_params(world, flight_time)
                             } else {
                                 geo_guard.clear();
                                 PlanetRenderParams::default()

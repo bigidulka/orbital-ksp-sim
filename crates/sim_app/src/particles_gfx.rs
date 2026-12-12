@@ -413,11 +413,11 @@ void main() {
     // Smooth radial Gaussian envelope carved by pre-baked FBM -> zero hard sphere edges!
     float gauss = exp(-r2 * (2.40 / clamp(softness, 0.45, 1.85)));
     float tatter = smoothstep(0.20 + age * 0.14, 0.84, fbm * 0.72 + gauss * 0.56 - r2 * 0.32);
-    float border_fade = smoothstep(1.0, 0.64, r2);
+    float border_fade = 1.0 - smoothstep(0.64, 1.0, r2);
     float density = gauss * tatter * border_fade;
 
-    float life_in = smoothstep(0.0, 0.08, age);
-    float life_out = 1.0 - smoothstep(0.68, 1.0, age);
+    float life_in = smoothstep(0.0, 0.035, age);
+    float life_out = 1.0 - smoothstep(0.62, 1.0, age);
     float alpha = clamp(density * life_in * life_out * v_color.a * 1.45, 0.0, 0.96) * near_fade * depth_fade;
     if (alpha < 0.01) {
         discard;
@@ -469,7 +469,7 @@ void main() {
     }
 
     float core_weight = exp(-r2 * 1.85);
-    float lower_bias = smoothstep(0.65, -0.75, v_uv.y + (fbm - 0.5) * 0.40);
+    float lower_bias = 1.0 - smoothstep(-0.75, 0.65, v_uv.y + (fbm - 0.5) * 0.40);
     float young_fire = 1.0 - smoothstep(0.08, 0.52, age);
     float fire_mask = (0.35 + 0.65 * lower_bias) * (0.45 + 0.55 * core_weight) * (0.25 + 0.75 * young_fire);
     float turbulent_glow = 0.70 + 0.60 * fbm;

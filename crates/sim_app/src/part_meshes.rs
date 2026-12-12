@@ -1561,32 +1561,60 @@ fn build_sphere_cluster_tank(verts: &mut Vec<MeshVertex>, def: &PartDef, r: f32,
 // 3. Engines (Regenerative Rao Bells, Multi-Bell Heavy Clusters, SRB, Hall Ion)
 // ============================================================================
 
+#[derive(Clone, Copy)]
+pub(super) enum EngineLayout {
+    Solid,
+    Ion,
+    Single { vacuum: bool },
+    Cluster { vacuum: bool, large: bool },
+}
+
+impl EngineLayout {
+    pub(super) fn for_part(def: &PartDef) -> Self {
+        let mut vacuum = false;
+        let mut ion = false;
+        for module in &def.modules {
+            match module {
+                PartModule::Tank { .. } => return Self::Solid,
+                PartModule::Engine { isp_vac_s, thrust_vac_n, thrust_sl_n, .. } => {
+                    ion = *isp_vac_s > 1200.;
+                    vacuum = thrust_sl_n / thrust_vac_n.max(1.) < 0.65;
+                }
+                _ => {}
+            }
+        }
+        let rt = def.dimensions.radius_top;
+        if ion { Self::Ion }
+        else if rt >= 1.05 { Self::Cluster { vacuum, large: rt >= 1.5 } }
+        else { Self::Single { vacuum } }
+    }
+
+    // One source of truth for both the lathed bells and their moving exhaust.
+    pub(super) fn outlets(self, rb: f32) -> (f32, impl ExactSizeIterator<Item = (f32, f32)>) {
+        let (outer, centre, exit, ring) = match self {
+            Self::Cluster { vacuum: true, .. } => (3, false, 0.455, 0.535),
+            Self::Cluster { large: true, .. } => (6, true, 0.32, 0.668),
+            Self::Cluster { .. } => (4, false, 0.402, 0.585),
+            Self::Solid => (0, true, 0.86, 0.),
+            Self::Single { .. } => (0, true, 0.965, 0.),
+            Self::Ion => (0, true, 0.72, 0.),
+        };
+        (rb * exit, (0..outer + usize::from(centre)).map(move |k| {
+            if k == outer { (0., 0.) }
+            else { ((TAU * k as f32 + PI) / outer as f32, rb * ring) }
+        }))
+    }
+}
+
 fn build_engine(verts: &mut Vec<MeshVertex>, def: &PartDef) {
     let rt = def.dimensions.radius_top as f32;
     let rb = def.dimensions.radius_bottom as f32;
     let h = def.dimensions.height as f32;
-
-    let has_tank = def.modules.iter().any(|m| matches!(m, PartModule::Tank { .. }));
-    let (isp_vac, sl_ratio) = def
-        .modules
-        .iter()
-        .find_map(|m| match m {
-            PartModule::Engine { isp_vac_s, thrust_vac_n, thrust_sl_n, .. } => {
-                Some((*isp_vac_s, (thrust_sl_n / thrust_vac_n.max(1.0)) as f32))
-            }
-            _ => None,
-        })
-        .unwrap_or((320.0, 0.9));
-    let is_vacuum = sl_ratio < 0.65;
-
-    if has_tank {
-        build_srb_engine(verts, def, rt, rb, h);
-    } else if isp_vac > 1200.0 {
-        build_ion_engine(verts, def, rt, rb, h);
-    } else if rt >= 1.05 {
-        build_cluster_engine(verts, def, rt, rb, h, is_vacuum);
-    } else {
-        build_liquid_bell_engine(verts, def, rt, rb, h, is_vacuum);
+    match EngineLayout::for_part(def) {
+        EngineLayout::Solid => build_srb_engine(verts, def, rt, rb, h),
+        EngineLayout::Ion => build_ion_engine(verts, def, rt, rb, h),
+        EngineLayout::Cluster { vacuum, .. } => build_cluster_engine(verts, def, rt, rb, h, vacuum),
+        EngineLayout::Single { vacuum } => build_liquid_bell_engine(verts, def, rt, rb, h, vacuum),
     }
 }
 
@@ -1815,14 +1843,10 @@ fn build_cluster_engine(verts: &mut Vec<MeshVertex>, def: &PartDef, rt: f32, rb:
     let dark = mt(ALU_DARK, MAT_ALUMINUM);
     let metal = mix3(def.color_rgb, [0.50, 0.50, 0.52], 0.58);
 
-    // (outer bells, centre bell, exit radius, ring radius, segments, contour rings, bore rings)
-    let (outer, centre, k_exit, k_ring, segs, rings, bore) = if is_vacuum {
-        (3, false, 0.455, 0.535, 21, 7, 2)
-    } else if rt >= 1.5 {
-        (6, true, 0.32, 0.668, 16, 5, 2)
-    } else {
-        (4, false, 0.402, 0.585, 18, 5, 2)
-    };
+    let (exit, hubs) = EngineLayout::for_part(def).outlets(rb);
+    let centre = hubs.len() == 7;
+    let (segs, rings, bore) = if is_vacuum { (21, 7, 2) }
+        else if centre { (16, 5, 2) } else { (18, 5, 2) };
 
     // Octaweb-style thrust structure: accent-painted skirt with isogrid belt under a forged flange
     let fl = h * 0.055;
@@ -1846,19 +1870,15 @@ fn build_cluster_engine(verts: &mut Vec<MeshVertex>, def: &PartDef, rt: f32, rb:
         .to(0.0, hh, dark)
         .turn(verts, Mat4::IDENTITY, 28);
 
-    let mut hubs: Vec<(f32, f32)> = (0..outer).map(|k| (TAU * k as f32 / outer as f32 + PI / outer as f32, rb * k_ring)).collect();
-    if centre {
-        hubs.push((0.0, 0.0));
-    }
     let y_deck = y0 + skirt * 0.46;
     let bell = RaoBell {
         y_throat: hh - h * if is_vacuum { 0.40 } else { 0.43 },
         y_exit: -hh,
-        r_throat: rb * k_exit * if is_vacuum { 0.18 } else { 0.27 },
-        r_exit: rb * k_exit,
+        r_throat: exit * if is_vacuum { 0.18 } else { 0.27 },
+        r_exit: exit,
     };
     let rc = bell.r_throat * 1.7;
-    for &(az, ring) in &hubs {
+    for (az, ring) in hubs {
         let off = radial(az) * ring;
         push_rao_bell(verts, off, &bell, segs, (rings, bore), metal);
         let band = bell.spot(0.0, 0.42);

@@ -70,6 +70,12 @@ void main() {
     // attribute carries azimuth, distance along the path and convection phase.
     v_mat_id = a_color.a < 0.0 ? -1 : mid;
     v_emissive = clamp(a_color.a - 2.0 * float(mid), 0.0, 1.0);
+    if (a_color.a <= -2.0) {
+        v_mat_id = -2;
+        v_local_pos.x = max(0.0,length(a_normal)-1.0);
+        v_normal = normalize(a_normal);
+        v_emissive = -a_color.a - 2.0;
+    }
     v_view_dir = u_camera_pos - a_pos;
     v_light_space_pos = u_light_vp * vec4(a_pos, 1.0);
     gl_Position = u_view_proj * vec4(a_pos, 1.0);
@@ -286,6 +292,32 @@ float sample_shadow_pcf(vec4 light_space_pos, vec3 n, vec3 l) {
 }
 
 void main() {
+    if (u_additive_mode > 0.5 && v_mat_id == -2) {
+        // Optical thickness of a cylindrical jet seen from this angle.
+        // Interpolate at each bell instead of anchoring noise to world Y.
+        float axial = clamp(v_emissive,0.0,1.0);
+        vec3 n = normalize(v_normal + vec3(1e-7));
+        vec3 view = normalize(v_view_dir + vec3(1e-7));
+        float chord = abs(dot(n,view));
+        float phase = v_local_pos.x;
+        float shock = max(0.0,-sin(6.2831853 * phase));
+        float t = u_time_s;
+        vec2 st = vec2(dot(n,vec3(3.43,2.14,-2.69)) + dot(v_world_pos, vec3(0.07,0.04,-0.05)),
+                       8.0*axial - t*6.0);
+        float roll = vnoise2(st);
+        float wisp = vnoise2(st*vec2(2.4,1.7)+roll*1.7);
+        float eddy = (roll*0.68 + wisp*0.32 - 0.5);
+        float radial = clamp(chord + eddy * (0.18 + 1.05*axial),0.0,1.0);
+        float skin = smoothstep(0.05,0.86,radial);
+        float core = smoothstep(0.76,1.0,radial);
+        float hot = core * (0.56 + 0.85*shock*shock) * (1.0 - smoothstep(0.03,0.62,axial));
+        vec3 gas = v_albedo * (0.52 * skin + 0.42 * core);
+        gas += mix(v_albedo, vec3(max(v_albedo.r,v_albedo.b)), 0.58) * hot;
+        float feather = 1.0 - smoothstep(0.55,1.0,axial);
+        float light = max(0.0, 0.90 + eddy * (0.46 + 2.4*axial));
+        frag_color = vec4(gas * light * feather, mix(0.45,0.63,u_hdr_enabled));
+        return;
+    }
     if (u_additive_mode > 0.5 && v_mat_id == -1) {
         float a = v_normal.x;
         float d = v_normal.y;

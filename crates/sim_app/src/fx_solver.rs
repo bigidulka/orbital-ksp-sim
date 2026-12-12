@@ -1,12 +1,15 @@
 //! Stateful Physics Particle Solver, Universal Surface/Lunar Impingement,
 //! Prandtl-Glauert Vapor Skirt, Supersonic Mach Shock Cone & Prandtl-Meyer Plume Solver.
-//! Zero per-frame heap allocations (`MAX_PARTICLES = 1024` fixed ring buffer).
+//! Fixed particle pool. Emission state grows only for larger engine clusters.
 
 use crate::particles_gfx::{
     SoftParticle, PARTICLE_KIND_MACH_VAPOR, PARTICLE_KIND_SMOKE, PARTICLE_KIND_SPARK,
 };
 use glam::Vec3;
 use std::f32::consts::TAU;
+
+#[path = "exhaust_history.rs"]
+mod exhaust_history;
 
 pub const MAX_PARTICLES: usize = 1024;
 
@@ -88,8 +91,11 @@ pub struct StatefulFxSolver {
     particles: Vec<SimParticle>,
     write_cursor: usize,
     rng_state: u64,
-    nozzle_accum: f32,
-    impingement_accum: f32,
+    nozzle_accum: Vec<f32>,
+    impingement_accum: Vec<f32>,
+    pub(crate) wake: exhaust_history::Wake,
+    last_frame: Option<(u64, f64, glam::DVec3)>,
+    frame_body: String,
     ablation_accum: f32,
     previous_air: Option<(u64, Vec3)>,
 }
@@ -104,8 +110,11 @@ impl StatefulFxSolver {
             particles: vec![SimParticle::default(); MAX_PARTICLES],
             write_cursor: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
-            nozzle_accum: 0.0,
-            impingement_accum: 0.0,
+            nozzle_accum: Vec::with_capacity(16),
+            impingement_accum: Vec::with_capacity(16),
+            wake: Default::default(),
+            last_frame: None,
+            frame_body: String::new(),
             ablation_accum: 0.0,
             previous_air: None,
         }
@@ -115,10 +124,33 @@ impl StatefulFxSolver {
     pub fn reset(&mut self) {
         for p in &mut self.particles { p.active = false; }
         self.write_cursor = 0;
-        self.nozzle_accum = 0.0;
-        self.impingement_accum = 0.0;
+        self.nozzle_accum.clear();
+        self.impingement_accum.clear();
+        self.wake.clear();
+        self.last_frame=None;
         self.ablation_accum = 0.0;
         self.previous_air = None;
+    }
+
+    // Wall time and simulation time differ under warp, pause, map view and stepping.
+    pub fn flight_dt(&mut self, world: &sim_core::SimWorld, initial: f32) -> f32 {
+        let t=world.mission_time_s;
+        let id=world.universe.active_vessel_id;
+        let pos=world.vessel.pos;
+        let mut dt=initial;
+        if let Some((old, before, start))=self.last_frame {
+            let elapsed=t-before;
+            if old!=id || self.frame_body!=world.body_id || !(0.0..=0.5).contains(&elapsed)
+                || start.distance(pos) > 250.0+(world.vessel.vel.length()+200.)*elapsed {
+                self.reset();
+                dt=0.;
+            } else {
+                dt=elapsed as f32;
+            }
+        }
+        if self.frame_body!=world.body_id { self.frame_body.clone_from(&world.body_id); }
+        self.last_frame=Some((id,t,pos));
+        dt
     }
 
     #[allow(dead_code)]
@@ -211,7 +243,9 @@ impl StatefulFxSolver {
         for p in &self.particles {
             if !p.active { continue; }
             let u = (p.age_s / p.max_age_s.max(1e-4)).clamp(0.0, 1.0);
-            let alpha = (p.opacity * smoothstep(0.0, 0.08, u) * (1.0 - smoothstep(0.65, 1.0, u)))
+            // The smoke shader already supplies the lifetime envelope.
+            let alpha = if p.kind == PARTICLE_KIND_SMOKE { p.opacity }
+                else { p.opacity * smoothstep(0.0, 0.08, u) * (1.0 - smoothstep(0.65, 1.0, u)) }
                 .clamp(0.0, 1.0);
             if alpha < 0.004 { continue; }
             let softness = if (p.kind - PARTICLE_KIND_SPARK).abs() < 0.25 { 0.35 }
@@ -228,7 +262,16 @@ impl StatefulFxSolver {
         }
     }
 
-    /// Per-nozzle physical exhaust trails (SRB Al2O3 to 35 km, RP-1 to 18 km, clean cryo low-alt).
+    // One source per active engine block. Stagger equal emitters to avoid
+    // synchronous puffs, and never alias sources in large custom builds.
+    fn prepare_sources(accum: &mut Vec<f32>, count: usize) {
+        if accum.len() != count {
+            accum.clear();
+            accum.extend((0..count).map(|i| (i as f32 * 0.618_034).fract()));
+        }
+    }
+
+    /// Soot and condensation close to the engine in the atmosphere.
     pub fn emit_nozzle_trails(
         &mut self, nozzles: &[NozzleInput], vessel_vel_local: Vec3,
         atmo_density_kg_m3: f32, altitude_m: f32, dt_s: f32,
@@ -238,9 +281,12 @@ impl StatefulFxSolver {
         let rho = if atmo_density_kg_m3.is_finite() { atmo_density_kg_m3.max(0.0) } else { 0.0 };
         let alt = if altitude_m.is_finite() { altitude_m.max(0.0) } else { 0.0 };
         let v_ship = if vessel_vel_local.is_finite() { vessel_vel_local } else { Vec3::ZERO };
+        if rho <= 0.0 { return; }
+        Self::prepare_sources(&mut self.nozzle_accum, nozzles.len());
         let cap = (18 / nozzles.len().max(1)).max(2);
+        let budget = (6. / nozzles.len() as f32).sqrt().min(1.);
 
-        for noz in nozzles {
+        for (bin, noz) in nozzles.iter().enumerate() {
             if !noz.thrust_n.is_finite() || !noz.throttle.is_finite()
                 || noz.thrust_n <= 500.0 || noz.throttle <= 0.01 { continue; }
             let Some(dir) = noz.exhaust_dir_local.try_normalize() else { continue };
@@ -248,15 +294,16 @@ impl StatefulFxSolver {
             let soot_alt = if soot >= 0.70 { 1.0 - smoothstep(26_000.0, 35_500.0, alt) }
                 else if soot >= 0.18 { 1.0 - smoothstep(13_500.0, 18_500.0, alt) }
                 else { 0.0 };
-            let steam_env = steam * smoothstep(0.18, 0.95, rho) * (1.0 - smoothstep(3_500.0, 8_500.0, alt));
+            let steam_env = steam * smoothstep(0.002, 0.16, rho) * (1.0 - smoothstep(18_000., 34_000., alt));
             let soot_env = soot * soot_alt * (0.28 + 0.72 * smoothstep(0.004, 0.35, rho));
             let strength = (soot_env * 1.15 + steam_env * 0.48).clamp(0.0, 1.2);
             if strength <= 0.04 { continue; }
 
             let t_scale = (noz.thrust_n / 350_000.0).sqrt().clamp(0.35, 2.2);
-            self.nozzle_accum += (10.0 + 34.0 * soot + 12.0 * steam_env) * strength * noz.throttle.clamp(0.15, 1.0) * dt;
-            let count = (self.nozzle_accum.floor() as usize).min(cap);
-            self.nozzle_accum = (self.nozzle_accum - count as f32).clamp(0.0, 4.0);
+            let amount = (42. + 16.*soot + 38.*steam_env) * strength * budget * noz.throttle.clamp(0.15, 1.0) * dt;
+            self.nozzle_accum[bin] += amount;
+            let count = (self.nozzle_accum[bin].floor() as usize).min(cap);
+            self.nozzle_accum[bin] = (self.nozzle_accum[bin] - count as f32).clamp(0.0, 4.0);
             if count == 0 { continue; }
 
             let (_, side_a, side_b) = orthonormal_basis(dir, Vec3::X, Vec3::Z);
@@ -272,14 +319,14 @@ impl StatefulFxSolver {
                     else if is_rp1 > 0.35 { self.range_f32(2.4, 4.2) }
                     else { self.range_f32(1.1, 2.2) };
                 let p = SimParticle {
-                    pos_local: noz.nozzle_pos_local + dir * (r_noz * self.range_f32(1.4, 3.4)) + rad * (r_noz * self.range_f32(0.15, 0.75)),
+                    pos_local: noz.nozzle_pos_local + dir * (r_noz * self.range_f32(4.0, 9.0)) + rad * (r_noz * self.range_f32(0.15, 0.75)),
                     vel_local: v_ship * 0.20 + dir * (self.range_f32(24.0, 52.0) * (0.65 + 0.35 * t_scale)) + rad * (r_noz * self.range_f32(1.5, 5.5)),
                     max_age_s: max_age,
-                    radius_m: r_noz * self.range_f32(1.25, 2.05) * (0.78 + 0.35 * is_srb),
-                    grow_rate: r_noz * self.range_f32(1.6, 3.2) * (0.65 + 0.65 * soot + 0.30 * steam_env),
+                    radius_m: r_noz * self.range_f32(1.55, 2.65) * (0.78 + 0.35 * is_srb),
+                    grow_rate: r_noz * self.range_f32(2.4, 4.9) * (0.65 + 0.65 * soot + 0.30 * steam_env),
                     temp_01: 0.45 + 0.85 * is_srb + 0.45 * is_rp1,
                     cool_rate: self.range_f32(1.6, 2.8) - 0.5 * is_srb,
-                    opacity: ((0.18 + 0.56 * soot + 0.16 * steam_env) * strength.min(1.0)).clamp(0.08, 0.84),
+                    opacity: ((0.25 + 0.50 * soot + 0.34 * steam_env) * strength.min(1.0)).clamp(0.016, 0.84),
                     color_rgb: noz.smoke_color_rgb, glow_rgb,
                     seed: self.range_f32(1.0, 999.0), spin: self.range_f32(0.0, TAU), spin_rate: self.range_f32(-1.3, 1.3),
                     drag_coeff: self.range_f32(0.08, 0.16),
@@ -301,7 +348,8 @@ impl StatefulFxSolver {
         let (up, east, north) = orthonormal_basis(ctx.surface_normal_local, ctx.pad_east_local, ctx.pad_north_local);
         let cap = (22 / nozzles.len().max(1)).max(3);
 
-        for noz in nozzles {
+        Self::prepare_sources(&mut self.impingement_accum, nozzles.len());
+        for (bin, noz) in nozzles.iter().enumerate() {
             if !noz.thrust_n.is_finite() || !noz.throttle.is_finite()
                 || noz.thrust_n <= 800.0 || noz.throttle <= 0.01 { continue; }
             let Some(dir) = noz.exhaust_dir_local.try_normalize() else { continue };
@@ -318,9 +366,10 @@ impl StatefulFxSolver {
 
             let t_scale = (noz.thrust_n / 500_000.0).sqrt().clamp(0.28, 2.2);
             let steam = noz.steam_ratio.clamp(0.0, 1.0);
-            self.impingement_accum += (24.0 + 36.0 * t_scale) * prox_s * (0.55 + 0.45 * steam) * dt;
-            let count = (self.impingement_accum.floor() as usize).min(cap);
-            self.impingement_accum = (self.impingement_accum - count as f32).clamp(0.0, 6.0);
+            let budget = if ctx.is_launchpad { (3./nozzles.len() as f32).sqrt().min(1.) } else {1.};
+            self.impingement_accum[bin] += (24.0 + 36.0 * t_scale) * prox_s * (0.55 + 0.45 * steam) * dt * budget;
+            let count = (self.impingement_accum[bin].floor() as usize).min(cap);
+            self.impingement_accum[bin] = (self.impingement_accum[bin] - count as f32).clamp(0.0, 6.0);
             if count == 0 { continue; }
 
             if rho <= 0.005 {
@@ -349,8 +398,8 @@ impl StatefulFxSolver {
                 }
             } else if ctx.is_launchpad {
                 let steam_s = 0.65 + 0.55 * steam;
-                for i in 0..count {
-                    let side = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                for _ in 0..count {
+                    let side = if self.next_f32() < 0.5 { 1.0 } else { -1.0 };
                     let p = if self.next_f32() < 0.24 {
                         let hdr = self.range_f32(3.2, 5.2) * prox_s;
                         SimParticle {
@@ -373,15 +422,15 @@ impl StatefulFxSolver {
                         SimParticle {
                             pos_local: hit_pos + dir_h * self.range_f32(0.8, 3.0) + up * self.range_f32(0.2, 1.1),
                             vel_local: dir_h * jet_v + up * (self.range_f32(1.5, 6.5) * t_scale),
-                            max_age_s: self.range_f32(2.6, 5.2) * (0.7 + 0.3 * prox_s),
+                            max_age_s: self.range_f32(4.2, 6.9) * (0.7 + 0.3 * prox_s),
                             radius_m: self.range_f32(1.6, 3.0) * t_scale * steam_s,
                             grow_rate: self.range_f32(2.4, 4.6) * t_scale * steam_s,
-                            temp_01: 0.95 + 0.55 * prox_s, cool_rate: self.range_f32(1.2, 2.2),
+                            temp_01: 0.48 + 0.46 * prox_s, cool_rate: self.range_f32(1.7, 2.8),
                             opacity: (0.58 + 0.24 * steam) * prox_s,
                             color_rgb: [0.528 + noz.smoke_color_rgb[0] * 0.45, 0.517 + noz.smoke_color_rgb[1] * 0.45, 0.495 + noz.smoke_color_rgb[2] * 0.45],
                             glow_rgb: [2.4 * noz.plume_color_rgb[0].max(0.75), 1.25 * noz.plume_color_rgb[1].max(0.45), 0.34 * noz.plume_color_rgb[2].max(0.18)],
                             seed: self.range_f32(1.0, 999.0), spin: self.range_f32(0.0, TAU), spin_rate: self.range_f32(-1.4, 1.4),
-                            drag_coeff: self.range_f32(0.06, 0.12), buoyancy: self.range_f32(3.2, 6.2) * steam_s,
+                            drag_coeff: self.range_f32(0.022, 0.067), buoyancy: self.range_f32(3.2, 6.2) * steam_s,
                             turbulence: self.range_f32(2.2, 4.4), ..SimParticle::default()
                         }
                     };
@@ -597,6 +646,25 @@ mod tests {
         assert!(vac.length_scale > sl.length_scale * 1.8);
         assert!(sl.mach_diamond_count >= 4 && vac.mach_diamond_count == 0);
         assert!(sl.outer_alpha > vac.outer_alpha);
+    }
+
+    #[test]
+    fn large_engine_arrays_have_separate_sources_and_no_vacuum_smoke() {
+        let mut solver = StatefulFxSolver::new();
+        let mut engines = [NozzleInput {
+            nozzle_pos_local: Vec3::Y, exhaust_dir_local: -Vec3::Y,
+            nozzle_radius_m: 0.52, thrust_n: 245_000.0, throttle: 1.0,
+            soot_density: 0.95, steam_ratio: 0.85,
+            smoke_color_rgb: [0.94, 0.91, 0.85], plume_color_rgb: [1.0, 0.74, 0.32],
+        }; 96];
+        solver.emit_nozzle_trails(&engines, Vec3::ZERO, 0., 0., 0.05);
+        assert_eq!(solver.active_count(), 0);
+        engines[0].thrust_n = 0.;
+        solver.emit_nozzle_trails(&engines, Vec3::ZERO, 1., 0., 0.01);
+        assert_eq!(solver.nozzle_accum.len(), engines.len());
+        assert_eq!(solver.nozzle_accum[0], 0.);
+        assert!(solver.nozzle_accum[64] > 0.);
+        assert!(solver.active_count() > 0 && solver.active_count() < engines.len());
     }
 
     #[test]

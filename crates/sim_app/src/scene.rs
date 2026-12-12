@@ -1,5 +1,8 @@
 #[path = "airflow.rs"]
 mod airflow;
+#[path = "exhaust.rs"]
+mod exhaust;
+use exhaust::append_exhaust_plume;
 
 #[path = "part_meshes.rs"]
 #[allow(dead_code)]
@@ -1340,7 +1343,7 @@ pub fn build_flight_scene_with_fx_into(
     let nose_dir_l = (vessel_rot_local * Vec3::Y).normalize_or(Vec3::Y);
     let rev = world.catalog.revision;
 
-    let dt_fx = if dt_fx_s.is_finite() {dt_fx_s.clamp(0.,0.1)} else {0.};
+    let dt_fx = if dt_fx_s.is_finite() {dt_fx_s.clamp(0.,0.5)} else {0.};
     let mach_f32 = world.aero_state.mach as f32;
     let in_air = body.atmosphere.is_some() && atmo_density > 1e-8
         && alt < atmo_max && v_surface_l.length_squared() > 1.0 && !world.vessel.destroyed
@@ -1376,7 +1379,7 @@ pub fn build_flight_scene_with_fx_into(
         0.0
     };
 
-    let mut active_nozzles: Vec<NozzleInput> = Vec::with_capacity(8);
+    let mut active_nozzles: Vec<NozzleInput> = Vec::with_capacity(16);
     let mut flow = airflow::Flow::new(world, v_surface_l, spin, lag, reentry_intensity, plasma_color);
     let flowing = in_air && flow.active();
     let atmo_frac = world.last_atmo.pressure_ratio.clamp(0.0, 1.0);
@@ -1422,8 +1425,16 @@ pub fn build_flight_scene_with_fx_into(
 
     // 2c. Stateful 1024-Particle Physics Solver (Nozzle Trails, Universal Surface/Lunar Impingement, Ablation Sparks)
     if let Some(solver) = fx_solver.as_deref_mut() {
+        let body_frame = glam::DMat3::from_rotation_y(-world.planet_rotation_rad());
+        solver.wake.update(
+            world.mission_time_s, body_frame * world.vessel.pos, body_frame * local_to_world,
+            (world_to_local * world.wind_velocity(world.last_atmo)).as_vec3(),
+            v_surface_l.length(), atmo_density, &active_nozzles, eye, &mut geo.particles,
+        );
         let local_g = (body.mu_m3_s2 / (vessel_r * vessel_r)).clamp(0.0, 100.0) as f32;
-        if dt_fx > 0.0 {
+        let substeps = (dt_fx / 0.05).ceil() as u32;
+        for _ in 0..substeps {
+            let dt_fx = dt_fx / substeps as f32;
             solver.step(
                 dt_fx,
                 v_surface_l * dt_fx,
@@ -2407,7 +2418,7 @@ fn append_runtime_part_instanced_with_fx<'a>(
             }
         }
 
-        // Real Prandtl-Meyer exhaust plume + physical nozzle input for StatefulFxSolver!
+        // Hot jets use each bell. Smoke and surface effects use the combined engine thrust.
         if let Some(spec) = eng_spec {
             let thr = (part.current_throttle as f32).clamp(0.0, 1.0);
             let thrust_per_nozzle_n =
@@ -2446,205 +2457,9 @@ fn append_runtime_part_instanced_with_fx<'a>(
                     spec.plume_core_rgb,
                     anim_time_s,
                     k,
+                    v_air_local,
                 );
             }
-        }
-    }
-}
-
-/// Physical Prandtl-Meyer aerospace rocket exhaust plume driven by `compute_plume_expansion`:
-/// - Sea-level over/near-expanded tight jet with crisp pulsing Mach shock diamonds
-/// - High-altitude / vacuum under-expanded wide SpaceX-style twilight "jellyfish" bell
-/// - High-intensity white-yellow inner combustion core (for HDR Bloom glow)
-#[allow(clippy::too_many_arguments)]
-fn append_exhaust_plume(
-    add_verts: &mut Vec<MeshVertex>,
-    part_mat: Mat4,
-    def: &PartDef,
-    throttle: f32,
-    nozzle_exit_pressure_pa: f64,
-    ambient_pressure_pa: f64,
-    thrust_n: f32,
-    plume_col: [f32; 3],
-    core_col: [f32; 3],
-    anim_time_s: f32,
-    sym_idx: usize,
-) {
-    let thr = throttle.clamp(0.0, 1.0);
-    let r_nozzle = (def.dimensions.radius_bottom as f32).max(0.28);
-    let y_nozzle = -(def.dimensions.height as f32) * 0.5;
-    let phase = sym_idx as f32 * 1.73;
-
-    let dyn_p = compute_plume_expansion(
-        nozzle_exit_pressure_pa,
-        ambient_pressure_pa,
-        r_nozzle,
-        thrust_n,
-    );
-    let vac_t = ((dyn_p.expansion_ratio - 1.0) / 4.8).clamp(0.0, 1.0);
-
-    let flicker_fast = 0.93 + 0.07 * (anim_time_s * 46.0 + phase).sin();
-    let flicker_slow = 0.96 + 0.04 * (anim_time_s * 19.0 + phase * 1.4).cos();
-
-    // Total plume length scales physically with nozzle size, throttle, and Prandtl-Meyer length_scale
-    let plume_len = (2.8 + r_nozzle * 5.8)
-        * (0.35 + 0.65 * thr)
-        * flicker_fast
-        * dyn_p.length_scale;
-
-    // Vacuum tint subtly enriches high-altitude under-expanded bell toward violet-amber twilight glow
-    // while preserving propellant identity (Methalox blue-violet, Kerolox gold-orange, Ion cyan).
-    let vac_tint = [
-        (plume_col[0] * 0.80 + 0.24 * vac_t).min(1.35),
-        (plume_col[1] * (1.0 - 0.22 * vac_t) + 0.08 * vac_t).min(1.20),
-        (plume_col[2] * 0.85 + 0.30 * vac_t).min(1.38),
-    ];
-
-    // 1. Outer Prandtl-Meyer shear envelope (two stacked frustums curving into a wide vacuum bell!)
-    let mid_len = plume_len * (0.38 + 0.08 * vac_t);
-    let tail_len = plume_len - mid_len;
-    let exp = dyn_p.expansion_ratio;
-    let r_throat = r_nozzle * 0.86;
-    let r_mid = r_nozzle * (0.62 + 0.52 * exp);
-    let r_tail = r_nozzle * (0.34 + 0.94 * exp);
-
-    let alpha_k = dyn_p.outer_alpha;
-    let outer_top_col = [
-        vac_tint[0] * thr * (0.58 + 0.42 * alpha_k),
-        vac_tint[1] * thr * (0.58 + 0.42 * alpha_k),
-        vac_tint[2] * thr * (0.58 + 0.42 * alpha_k),
-        1.0,
-    ];
-    let outer_mid_col = [
-        vac_tint[0] * thr * (0.28 + 0.44 * alpha_k),
-        vac_tint[1] * thr * (0.24 + 0.40 * alpha_k),
-        vac_tint[2] * thr * (0.32 + 0.46 * alpha_k),
-        1.0,
-    ];
-    let outer_tip_col = [
-        vac_tint[0] * thr * (0.04 + 0.05 * vac_t),
-        vac_tint[1] * thr * (0.03 + 0.04 * vac_t),
-        vac_tint[2] * thr * (0.06 + 0.08 * vac_t),
-        1.0,
-    ];
-
-    let mid_mat = part_mat * Mat4::from_translation(Vec3::new(0.0, y_nozzle - mid_len * 0.5, 0.0));
-    push_open_frustum(
-        add_verts,
-        mid_mat,
-        r_throat,
-        r_mid,
-        mid_len,
-        14,
-        outer_top_col,
-        outer_mid_col,
-    );
-    let tail_mat =
-        part_mat * Mat4::from_translation(Vec3::new(0.0, y_nozzle - mid_len - tail_len * 0.5, 0.0));
-    push_open_frustum(
-        add_verts,
-        tail_mat,
-        r_mid,
-        r_tail,
-        tail_len,
-        14,
-        outer_mid_col,
-        outer_tip_col,
-    );
-
-    // 2. High-intensity white-yellow / propellant-tinted inner combustion core (HDR Bloom anchor!)
-    let core_len = plume_len * (0.52 - 0.16 * vac_t) * flicker_slow;
-    let core_r_top = r_nozzle * (0.52 + 0.14 * vac_t);
-    let core_r_bot = r_nozzle * (0.14 + 0.28 * exp.min(3.5) * vac_t);
-    let core_gain = (1.35 + 0.45 * thr) * thr;
-    let core_top_col = [
-        ((core_col[0] * 0.65 + 0.45) * core_gain).min(2.2),
-        ((core_col[1] * 0.65 + 0.42) * core_gain).min(2.2),
-        ((core_col[2] * 0.65 + 0.36) * core_gain).min(2.2),
-        1.0,
-    ];
-    let core_bot_col = [
-        plume_col[0] * thr * (0.34 + 0.22 * alpha_k),
-        plume_col[1] * thr * (0.34 + 0.22 * alpha_k),
-        plume_col[2] * thr * (0.38 + 0.24 * alpha_k),
-        1.0,
-    ];
-    let core_mat = part_mat * Mat4::from_translation(Vec3::new(0.0, y_nozzle - core_len * 0.5, 0.0));
-    push_open_frustum(
-        add_verts,
-        core_mat,
-        core_r_top,
-        core_r_bot,
-        core_len,
-        10,
-        core_top_col,
-        core_bot_col,
-    );
-
-    // 3. Pulsing Mach Shock Diamonds driven by real pressure-ratio shock-cell count & spacing
-    if dyn_p.mach_diamond_count > 0 {
-        let diamond_vis = (0.35 + 0.65 * alpha_k) * thr;
-        let first_offset = (dyn_p.mach_diamond_spacing * 0.55).max(r_nozzle * 0.68);
-        // At ignition the visible jet can be shorter than a full shock cell.
-        // Cap the minimum spacing as well and draw only cells that fit.
-        let max_spacing = plume_len * 0.32;
-        let spacing = dyn_p
-            .mach_diamond_spacing
-            .clamp((r_nozzle * 0.72).min(max_spacing), max_spacing);
-
-        for i in 0..dyn_p.mach_diamond_count {
-            let fi = i as f32;
-            let decay = (1.0 - fi * 0.16).max(0.24);
-            let shimmer = 0.84 + 0.16 * (anim_time_s * 54.0 - fi * 1.45 + phase).sin();
-            let y_center = y_nozzle
-                - first_offset
-                - fi * spacing * (0.94 + 0.08 * (anim_time_s * 31.0 + fi).cos());
-            let d_half_h = spacing * 0.42 * decay;
-            if y_center - d_half_h < y_nozzle - plume_len {
-                break;
-            }
-            let d_rad = r_nozzle * (0.42 - fi * 0.045).max(0.14) * (0.92 + 0.10 * shimmer);
-
-            let intensity = diamond_vis * decay * shimmer;
-            let peak_col = [
-                ((core_col[0] * 0.55 + 0.55) * intensity * 1.55).min(2.1),
-                ((core_col[1] * 0.55 + 0.50) * intensity * 1.55).min(2.1),
-                ((core_col[2] * 0.55 + 0.48) * intensity * 1.55).min(2.1),
-                1.0,
-            ];
-            let edge_col = [
-                plume_col[0] * intensity * 0.25,
-                plume_col[1] * intensity * 0.25,
-                plume_col[2] * intensity * 0.30,
-                1.0,
-            ];
-
-            // Upper half-cone of shock diamond (pinch -> bright Mach disk)
-            let upper_mat =
-                part_mat * Mat4::from_translation(Vec3::new(0.0, y_center + d_half_h * 0.5, 0.0));
-            push_open_frustum(
-                add_verts,
-                upper_mat,
-                d_rad * 0.16,
-                d_rad,
-                d_half_h,
-                8,
-                edge_col,
-                peak_col,
-            );
-            // Lower half-cone of shock diamond (bright Mach disk -> pinch)
-            let lower_mat =
-                part_mat * Mat4::from_translation(Vec3::new(0.0, y_center - d_half_h * 0.5, 0.0));
-            push_open_frustum(
-                add_verts,
-                lower_mat,
-                d_rad,
-                d_rad * 0.14,
-                d_half_h,
-                8,
-                peak_col,
-                edge_col,
-            );
         }
     }
 }
@@ -3758,7 +3573,7 @@ mod tests {
                     &mut vertices, Mat4::IDENTITY, def, throttle,
                     95_000., 101_325., 2_380_000. * throttle,
                     [0.46, 0.76, 1.0], [0.96, 0.98, 1.0],
-                    i as f32 * TAU / (46. * 32.), 0,
+                    i as f32 * TAU / (46. * 32.), 0, Vec3::ZERO,
                 );
                 assert!(!vertices.is_empty());
                 assert!(vertices.iter().all(|v| Vec3::from_array(v.pos).is_finite()));
