@@ -1,0 +1,524 @@
+use super::*;
+use std::time::Duration;
+
+type Prepared = std::thread::JoinHandle<Option<SimWorld>>;
+pub(crate) struct Demo {
+    prepared: [Option<Prepared>; 2],
+    start: Instant,
+    index: usize,
+    scene: AppScene,
+    world: Option<SimWorld>,
+    career: CareerState,
+    hangar: HangarState,
+    checkpoint: Option<sessions::Checkpoint>,
+    cameras: [OrbitCamera; 3],
+    paused: bool,
+    hud: u8,
+}
+
+const CUTS: [(f32, &str); 9] = [
+    (0., "Assembly hall"),
+    (12., "Vehicle integration"),
+    (23., "Ignition"),
+    (35., "Stage separation"),
+    (45., "Terran orbit"),
+    (55., "Selene  /  Highlands"),
+    (67., "Ares  /  Canyon flight"),
+    (78., "Atmospheric entry"),
+    (86., "Splashdown"),
+];
+
+#[derive(Default)]
+pub(crate) struct Perf {
+    level: u8,
+    fixed: bool,
+    fast: f64,
+    slow: f64,
+    pub frames: Vec<f64>,
+    pub recording: bool,
+    pub capture: Option<PathBuf>,
+    pub simulation_us: f64,
+    pub gpu_us: [f64; 3],
+    pub gui_us: f64,
+    pub preparation_us: f64,
+    pub batches: usize,
+    pub terrain_triangles: usize,
+}
+impl Perf {
+    pub fn scale(&self) -> f32 {
+        [1., 1., 1., 1., 1., 0.95, 0.9, 0.85][self.level as usize]
+    }
+    pub fn quality(&mut self, mode: &str) -> Result<(), String> {
+        self.level = match mode {
+            "auto" | "native" => 0,
+            "fast" => 4,
+            "balanced" => 2,
+            "85" => 7,
+            _ => return Err("Use quality auto|native|balanced|fast|85".into()),
+        };
+        self.fixed = mode != "auto";
+        self.fast = 0.;
+        self.slow = 0.;
+        Ok(())
+    }
+    fn observe(&mut self, dt: f64) -> bool {
+        if self.recording && self.frames.len() < 120_000 {
+            self.frames.push(dt * 1000.);
+        }
+        if self.fixed {
+            return false;
+        }
+        // Accumulate sustained load, tolerate an occasional missed present.
+        self.slow = (self.slow
+            + if dt > 0.00855 {
+                dt.min(0.1)
+            } else {
+                -dt * 0.25
+            })
+        .max(0.);
+        self.fast = (self.fast + if dt < 0.00785 { dt } else { -dt * 0.5 }).max(0.);
+        let old = self.level;
+        if self.slow >= 0.5 {
+            self.level = (self.level + 1).min(7);
+            self.slow = 0.;
+            self.fast = 0.;
+        }
+        if self.fast >= 3. {
+            self.level = self.level.saturating_sub(1);
+            self.fast = 0.;
+            self.slow = 0.;
+        }
+        self.level != old
+    }
+    pub fn report(&self) -> String {
+        let mut v = self.frames.clone();
+        v.sort_by(f64::total_cmp);
+        let pct = |p: f64| {
+            v.get(((v.len() as f64 * p).ceil() as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or(0.)
+        };
+        let fps = 1000. * v.len() as f64 / v.iter().sum::<f64>().max(0.001);
+        let n = v.len().div_ceil(100);
+        let low = 1000. * n as f64 / v[v.len() - n..].iter().sum::<f64>().max(0.001);
+        format!(
+            r#"{{"ok":true,"frames":{},"fps":{fps:.2},"low1":{low:.2},"p50_ms":{:.3},"p95_ms":{:.3},"p99_ms":{:.3},"max_ms":{:.3},"slow33":{},"slow50":{},"scale":{},"quality_level":{},"sim_us":{:.2},"terrain_triangles":{},"batches":{},"gpu_us":[{:.1},{:.1},{:.1}],"ui_us":{:.1},"scene_us":{:.1}}}"#,
+            v.len(),
+            pct(0.5),
+            pct(0.95),
+            pct(0.99),
+            pct(1.),
+            v.iter().filter(|x| **x > 33.).count(),
+            v.iter().filter(|x| **x > 50.).count(),
+            self.scale(),
+            self.level,
+            self.simulation_us,
+            self.terrain_triangles,
+            self.batches,
+            self.gpu_us[0],
+            self.gpu_us[1],
+            self.gpu_us[2],
+            self.gui_us,
+            self.preparation_us
+        )
+    }
+}
+
+impl OrbitalSimApp {
+    pub(crate) fn update_quality(&mut self) {
+        let l = self.perf.level;
+        crate::quadtree_planet::set_surface_quality(3 - l.min(3));
+        if let Ok(guard) = self.gl_renderer.lock() {
+            if let Some(r) = guard.as_ref() {
+                r.set_graphics_settings(GraphicsSettings {
+                    render_scale: self.perf.scale(),
+                    msaa_samples: if l >= 4 {
+                        1
+                    } else if l >= 3 {
+                        2
+                    } else {
+                        self.ui_settings.msaa_samples
+                    },
+                    shadows_enabled: self.ui_settings.shadows_enabled && l < 4,
+                    ssao_enabled: self.ui_settings.ssao_enabled && l < 3,
+                    bloom_scale: self.ui_settings.bloom_scale
+                        * if l >= 4 {
+                            0.0
+                        } else if l >= 2 {
+                            0.6
+                        } else {
+                            1.
+                        },
+                });
+            }
+        }
+    }
+    pub(super) fn prepare_burn_scene(&mut self, world: &mut SimWorld, orbit: bool) {
+        if let Some(task) = self
+            .demo
+            .as_mut()
+            .and_then(|d| d.prepared[orbit as usize].take())
+        {
+            if let Ok(Some(w)) = task.join() {
+                *world = w;
+                return;
+            }
+        }
+        super::startup::integrate_to_scene(world, orbit);
+    }
+
+    pub(crate) fn begin_demo(&mut self) {
+        if self.tour_return.is_some() {
+            self.end_demo(false);
+            return;
+        }
+        if self.demo.is_some() {
+            return;
+        }
+        if self.dragging_subtree.is_some() || self.dragging_part_id.is_some() {
+            self.toast_message = "Finish the current move first".into();
+            return;
+        }
+        // Render the opening shots while two independent stock flights reach their marks.
+        let prepared = std::array::from_fn(|i| {
+            let catalog = self.catalog.clone();
+            let target = self.target_orbit_alt_m;
+            std::thread::Builder::new()
+                .name("tour-flight".into())
+                .spawn(move || {
+                    let bp = catalog.vessels.get("orbital_starter")?;
+                    let mut w = SimWorld::new_on_launchpad(catalog.clone(), bp).ok()?;
+                    w.autopilot.target_orbit_alt_m = target;
+                    super::startup::integrate_to_scene(&mut w, i == 1);
+                    Some(w)
+                })
+                .ok()
+        });
+        self.demo = Some(Demo {
+            prepared,
+            start: Instant::now(),
+            index: usize::MAX,
+            scene: self.scene,
+            hangar: std::mem::replace(&mut self.hangar, HangarState::new(&self.catalog)),
+            world: self.world.take(),
+            career: std::mem::take(&mut self.career),
+            checkpoint: self.checkpoint.take(),
+            cameras: [
+                self.hangar_cam.clone(),
+                self.flight_cam.clone(),
+                self.map_cam.clone(),
+            ],
+            paused: self.flight_paused,
+            hud: self.hud_mode,
+        });
+        self.hud_mode = 2;
+        self.show_controls = false;
+        self.show_career_drawer = false;
+        self.pause_menu_open = false;
+        self.settings_open = false;
+        self.show_subassemblies = false;
+        self.advance_demo();
+    }
+    pub(crate) fn end_demo(&mut self, take: bool) {
+        if take && self.demo.is_none() {
+            return;
+        }
+        let Some(old) = self.demo.take().or_else(|| self.tour_return.take()) else {
+            return;
+        };
+        self.reset_flight_view();
+        if !take {
+            self.scene = old.scene;
+            self.hangar = old.hangar;
+            self.world = old.world;
+            self.career = old.career;
+            self.checkpoint = old.checkpoint;
+            [self.hangar_cam, self.flight_cam, self.map_cam] = old.cameras;
+            self.flight_paused = old.paused;
+            self.hud_mode = old.hud;
+        } else {
+            self.tour_return = Some(old);
+            self.hud_mode = 0;
+            self.career.mode = CareerMode::Sandbox;
+        }
+        self.ui_settings.career_mode = self.career.mode == CareerMode::Career;
+        self.vab_pick_cache = None;
+        self.refresh_flight_dv_cache();
+    }
+    pub(crate) fn seek_demo(&mut self, t: f32) {
+        if let Some(d) = self.demo.as_mut() {
+            d.start = Instant::now() - Duration::from_secs_f32(t.clamp(0., 90.));
+            d.index = usize::MAX;
+            self.advance_demo();
+        }
+    }
+    fn enter_shot(&mut self, index: usize) -> Result<(), String> {
+        self.fx_solver.reset();
+        self.flight_paused = false;
+        self.flight_cam = OrbitCamera::flight_default();
+        match index {
+            0 | 1 => {
+                self.scene = AppScene::Hangar;
+                self.hangar.load_preset(
+                    if index == 0 {
+                        "starship_heavy_2stage"
+                    } else {
+                        "orbital_starter"
+                    },
+                    &self.catalog,
+                );
+                self.hangar_cam = OrbitCamera::hangar_default();
+            }
+            2 => {
+                self.apply_startup_scene(StartupScene::Pad)?;
+                let w = self.world.as_mut().unwrap();
+                w.vessel.throttle = 1.;
+                w.trigger_stage();
+            }
+            3 => {
+                self.apply_startup_scene(StartupScene::Ascent)?;
+                let w = self.world.as_mut().unwrap();
+                w.trigger_stage();
+                w.vessel.throttle = 0.85;
+            }
+            4 => {
+                self.apply_startup_scene(StartupScene::Orbit)?;
+                self.flight_paused = false;
+            }
+            5 | 6 => {
+                self.apply_startup_scene(StartupScene::Pad)?;
+                let id = if index == 5 { "selene" } else { "ares" };
+                let b = self.catalog.body(id).ok_or("Missing terrain body")?.clone();
+                let up = if index == 5 {
+                    glam::DVec3::new(0.22961351, -0.39874907, 0.88784955)
+                } else {
+                    glam::DVec3::new(0.28016269, 0.73727734, 0.61476092)
+                }
+                .normalize();
+                let h = if index == 5 { 3900.0_f64 } else { 4700.0_f64 };
+                let r =
+                    b.radius_m + h.max(sim_core::terrain_height_at(&b, up, glam::DVec3::X) + 1200.);
+                let v = glam::DVec3::Y.cross(up).normalize() * if index == 5 { 380. } else { 220. };
+                let w = self.world.as_mut().unwrap();
+                w.trigger_stage();
+                w.trigger_stage();
+                w.vessel.throttle = 0.;
+                for p in &mut w.vessel.parts {
+                    p.engine_active = false;
+                    p.current_throttle = 0.;
+                }
+                w.debris.clear();
+                self.apply_teleport_state(b, up * r, v, v)?;
+                self.flight_paused = false;
+            }
+            7 => {
+                self.apply_startup_scene(StartupScene::Reentry)?;
+                let w = self.world.as_mut().unwrap();
+                w.vessel.parts.retain(|p| {
+                    p.part_id.starts_with("pod_")
+                        || p.part_id.starts_with("parachute")
+                        || p.part_id.starts_with("heat_shield")
+                });
+                w.vessel.mark_mass_dirty();
+                w.vessel.recompute_mass_properties(&w.catalog);
+                self.flight_paused = false;
+            }
+            _ => {
+                self.apply_startup_scene(StartupScene::Pad)?;
+                let w = self.world.as_mut().unwrap();
+                w.vessel.parts.retain(|p| {
+                    p.part_id == "pod_mk1"
+                        || p.part_id.starts_with("parachute")
+                        || p.part_id.starts_with("heat_shield")
+                });
+                w.vessel.mark_mass_dirty();
+                w.vessel.recompute_mass_properties(&w.catalog);
+                let b = w.body().clone();
+                let up = glam::DQuat::from_rotation_y(0.025) * glam::DVec3::X;
+                let pos = up * (b.radius_m + 6.);
+                let vel = (glam::DVec3::Y * b.angular_velocity_rad_s()).cross(pos) - up * 3.;
+                self.apply_teleport_state(b, pos, vel, up)?;
+                let w = self.world.as_mut().unwrap();
+                for p in &mut w.vessel.parts {
+                    if p.part_id.starts_with("parachute") {
+                        p.parachute_deployed = true;
+                        p.parachute_deploy_frac = 1.;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn advance_demo(&mut self) {
+        let Some(d) = self.demo.as_ref() else { return };
+        let t = d.start.elapsed().as_secs_f32();
+        if t >= 90. {
+            self.end_demo(false);
+            return;
+        }
+        let idx = CUTS.partition_point(|(s, _)| *s <= t) - 1;
+        if idx != d.index {
+            if let Err(e) = self.enter_shot(idx) {
+                self.end_demo(false);
+                self.toast_message = e;
+                return;
+            }
+            self.demo.as_mut().unwrap().index = idx;
+        }
+        let u = (t - CUTS[idx].0) / (CUTS.get(idx + 1).map_or(90., |c| c.0) - CUTS[idx].0);
+        let smooth = u * u * (3. - 2. * u);
+        if idx <= 1 {
+            if idx == 1 {
+                let Some(b) = self
+                    .catalog
+                    .vessels
+                    .get("orbital_starter")
+                    .filter(|b| !b.parts.is_empty())
+                else {
+                    self.end_demo(false);
+                    return;
+                };
+                let count = (1 + ((u * 1.35).min(1.) * (b.parts.len() - 1) as f32) as usize)
+                    .min(b.parts.len());
+                if count != self.hangar.blueprint.parts.len() {
+                    self.hangar.blueprint = b.clone();
+                    self.hangar.blueprint.parts.truncate(count);
+                    self.hangar.revision = self.hangar.revision.wrapping_add(1);
+                }
+            }
+            self.hangar_cam.yaw = -0.55 + smooth * 1.75;
+            self.hangar_cam.pitch = 0.10 + u * 0.14;
+            self.hangar_cam.target.y = if idx == 0 {
+                -7. + smooth * 7.
+            } else {
+                -0.8 - 4.8 * smooth
+            };
+            self.hangar_cam.distance = if idx == 0 {
+                22. - smooth * 10.
+            } else {
+                9. + smooth * 13.
+            };
+        } else {
+            let (dist, pitch, start) = match idx {
+                2 => (35., 0.26, 0.3),
+                3 => (48., 0.2, 0.8),
+                4 => (14., 0.35, 0.5),
+                5 => (17., 0.40, 0.9),
+                6 => (19., 0.36, 1.85),
+                7 => (9., 0.12, 0.9),
+                _ => (22., 0.35, 0.),
+            };
+            self.flight_cam.yaw = start + smooth * 0.91;
+            self.flight_cam.distance = dist * (1. - 0.25 * smooth);
+            self.flight_cam.pitch = pitch + 0.12 * smooth;
+        }
+    }
+    pub(super) fn showcase_tick(&mut self, ctx: &egui::Context, dt: f64) {
+        if self.perf.observe(dt) {
+            self.update_quality();
+        }
+        self.perf.simulation_us = self.world.as_ref().map_or(0., |w| w.last_step_us);
+        if let Ok(g) = self.gl_renderer.try_lock() {
+            if let Some(r) = g.as_ref() {
+                self.perf.gpu_us = r.gpu_us();
+            }
+        }
+        if let Ok(g) = self.reusable_geo.try_lock() {
+            self.perf.batches = g.instanced_batches.len();
+            self.perf.terrain_triangles = g.quadtree_surface_indices.len() / 3;
+        }
+        if self.perf.capture.is_some() {
+            if let Some(img) = ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Screenshot { image, .. } = e {
+                        Some(image.clone())
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                let path = self.perf.capture.take().unwrap();
+                let save = || -> Result<(), String> {
+                    let f = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+                    let mut enc = png::Encoder::new(f, img.size[0] as u32, img.size[1] as u32);
+                    enc.set_color(png::ColorType::Rgba);
+                    enc.set_depth(png::BitDepth::Eight);
+                    let mut w = enc.write_header().map_err(|e| e.to_string())?;
+                    w.write_image_data(bytemuck::cast_slice(&img.pixels))
+                        .map_err(|e| e.to_string())
+                };
+                self.toast_message = save().err().unwrap_or_else(|| "Screenshot saved".into());
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F6)) && self.demo.is_none() {
+            self.begin_demo();
+        }
+        if self.demo.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.end_demo(false);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.end_demo(true);
+            } else {
+                self.advance_demo();
+            }
+        }
+    }
+    pub(super) fn draw_showcase(&mut self, ctx: &egui::Context) {
+        if self.tour_return.is_some() {
+            egui::Area::new(egui::Id::new("return_tour"))
+                .anchor(egui::Align2::CENTER_TOP, [0., 46.])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    if ui
+                        .button("Practice flight    /    Return to your session   F6")
+                        .clicked()
+                    {
+                        self.end_demo(false);
+                    }
+                });
+            return;
+        }
+        let Some(d) = self.demo.as_ref() else { return };
+        let t = d.start.elapsed().as_secs_f32();
+        let mut take = None;
+        egui::Area::new(egui::Id::new("tour"))
+            .anchor(egui::Align2::LEFT_BOTTOM, [24., -24.])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(185))
+                    .inner_margin(14.)
+                    .corner_radius(8.)
+                    .show(ui, |ui| {
+                        ui.set_width(300.);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "ORBITAL    /    {:02}   —   {}",
+                                d.index + 1,
+                                CUTS[d.index].1
+                            ))
+                            .color(KSP_CYAN)
+                            .strong(),
+                        );
+                        ui.add_space(6.);
+                        ui.add(
+                            egui::ProgressBar::new(t / 90.)
+                                .desired_height(3.)
+                                .fill(KSP_CYAN),
+                        );
+                        ui.add_space(6.);
+                        ui.horizontal(|ui| {
+                            if ui.button("Take control  ↵").clicked() {
+                                take = Some(true);
+                            }
+                            if ui.button("Return  Esc").clicked() {
+                                take = Some(false);
+                            }
+                        });
+                    });
+            });
+        if let Some(choice) = take {
+            self.end_demo(choice);
+        }
+    }
+}

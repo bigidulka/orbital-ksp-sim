@@ -2320,9 +2320,12 @@ dependencies = [
  "egui",
  "glam",
  "glow",
+ "png",
+ "serde",
  "sim_audio",
  "sim_core",
  "sim_data",
+ "toml",
 ]
 
 [[package]]

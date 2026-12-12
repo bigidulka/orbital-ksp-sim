@@ -398,6 +398,19 @@ mask_threshold = 0.12
 min_alt_m = 650.0
 max_alt_m = 5600.0
 
+# Secondary craters are actual surface features, sampled by collision, maps and rendering.
+[[bodies.terrain.mods]]
+type = "craters"
+cell_frequency = 96.0
+radius_min_frac = 0.12
+radius_max_frac = 0.43
+depth_m = 68.0
+rim_height_m = 16.0
+rim_width = 0.36
+floor_flatness = -0.61
+smoothness = 0.17
+seed_offset = 337
+
 [[bodies.terrain.scatters]]
 id = "selene_lunar_basalt"
 style = "basalt"

@@ -1,4 +1,16 @@
 mod contact;
+mod environment;
+pub mod expedition;
+mod fleet;
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PhysicsOptions {
+    pub wind: bool,
+    pub thermal: bool,
+    pub strict_docking: bool,
+    pub advanced_aero: bool,
+    pub burn_warp: bool,
+}
 mod navigation;
 mod physics_step;
 mod telemetry;
@@ -45,7 +57,7 @@ pub enum FlightEventKind {
 }
 
 /// Cumulative mission telemetry and milestone summary tracked live by `SimWorld`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct MissionStats {
     pub max_altitude_m: f64,
     pub max_speed_m_s: f64,
@@ -139,6 +151,7 @@ pub struct FlightTelemetry {
 
 /// Complete deterministic `f64` orbital + atmospheric simulation world.
 pub struct SimWorld {
+    pub physics: PhysicsOptions,
     pub catalog: Arc<GameCatalog>,
     pub body_id: String,
     pub vessel: Vessel,
@@ -290,6 +303,7 @@ impl SimWorld {
             },
             explosions: Vec::new(),
             last_aero_stress_ratio: 0.0,
+            physics: PhysicsOptions::default(),
             mission_time_s: 0.0,
             fixed_dt: 1.0 / 60.0,
             warp_levels: vec![1.0, 2.0, 4.0, 10.0, 50.0, 250.0, 1000.0, 10000.0],
@@ -456,6 +470,9 @@ impl SimWorld {
     /// Switch active player control to another tracked vessel (station or detached booster!).
     pub fn switch_to_vessel(&mut self, target_id: u64) -> Result<String, String> {
         // Sync current live active vessel back into `universe` before switching
+        if target_id==self.universe.active_vessel_id {return Ok(self.vessel.name.clone());}
+        let current=self.runtime();
+        self.universe.active_vessel_mut().unwrap().runtime=current;
         self.sync_active_to_universe();
         let (name, new_body, new_vessel, new_solar) = {
             let (tv, b_id) = self
@@ -477,7 +494,11 @@ impl SimWorld {
             body.radius_m,
         );
         self.orbit_points = self.orbit.sample_trajectory(192);
-        self.clear_maneuver_node();
+        self.set_runtime(self.universe.active_vessel().unwrap().runtime.clone());
+        self.warp_index=0;
+        self.warp_target_met_s=None;
+        self.last_atmo=sample_atmosphere(body.atmosphere.as_ref(),(self.vessel.pos.length()-body.radius_m).max(0.0));
+        self.refresh_maneuver_prediction();
         self.refresh_power_state();
         self.refresh_rendezvous();
         self.record_event(
@@ -490,7 +511,29 @@ impl SimWorld {
     /// Attempt physical momentum-conserving docking with the targeted vessel (`< 25 m`, `< 2.0 m/s`).
     pub fn try_dock_with_target(&mut self) -> Result<String, String> {
         self.sync_active_to_universe();
+        let a=self.universe.active_vessel().unwrap();
+        let b=self.universe.target_vessel().ok_or("Select a docking target")?;
+        if a.runtime.eva_parent.is_some() || b.runtime.eva_parent.is_some() {
+            return Err("Use Board for EVA".into());
+        }
+        let ports=|v:&Vessel|{
+            let mut out=Vec::new();
+            for p in v.parts.iter().filter(|p|p.part_id.starts_with("dock_")){
+                for (offset,attitude) in contact::part_copies(p){
+                    out.push((p.part_id.clone(),v.pos+v.rot*(offset-v.mass_props.com_body),v.rot*attitude*DVec3::Y));
+                }
+            }
+            out
+        };
+        let (pa,pb)=(ports(&a.vessel),ports(&b.vessel));
+        if self.physics.strict_docking && !pa.iter().any(|(id,pos,dir)|pb.iter().any(|(k,q,n)| id==k && pos.distance(*q)<1.0 && dir.dot(*n)< -0.98)) {
+            return Err("Align matching ports within 1 m and 11 degrees".into());
+        }
+        let root=a.vessel.parts.iter().map(|p|p.uid).max().unwrap_or(0)+1+
+            b.vessel.parts.iter().position(|p|p.parent_uid.is_none()).unwrap_or(0) as u64;
+        let module=crate::universe::DockedModule {capacity:crate::universe::seats(&b.vessel),root,id:b.id,name:b.vessel.name.clone(),runtime:b.runtime.clone()};
         let msg = self.universe.try_dock_active_with_target(&self.catalog)?;
+        self.universe.active_vessel_mut().unwrap().runtime.docked.push(module);
         if let Some(av) = self.universe.active_vessel() {
             self.vessel = av.vessel.clone();
             self.vessel.mark_mass_dirty();
@@ -528,7 +571,7 @@ impl SimWorld {
         }
     }
 
-    pub(super) fn refresh_rendezvous(&mut self) {
+    pub fn refresh_rendezvous(&mut self) {
         self.sync_active_to_universe();
         let body = self.body().clone();
         let active = self.universe.active_vessel();
@@ -695,7 +738,7 @@ impl SimWorld {
     pub fn effective_warp_factor(&self) -> f64 {
         let wf = self.current_warp_factor();
         if wf > 4.5 && !self.can_on_rails_warp() {
-            4.0
+            if self.physics.burn_warp && !self.vessel.landed { 10.0 } else { 4.0 }
         } else {
             wf
         }
@@ -704,7 +747,7 @@ impl SimWorld {
     pub fn increase_warp(&mut self) {
         if self.warp_index + 1 < self.warp_levels.len() {
             let next_wf = self.warp_levels[self.warp_index + 1];
-            if next_wf <= 4.5 || self.can_on_rails_warp() {
+            if next_wf <= 4.5 || self.can_on_rails_warp() || (self.physics.burn_warp && !self.vessel.landed && next_wf<=10.0) {
                 self.warp_index += 1;
             }
         }
@@ -755,7 +798,7 @@ impl SimWorld {
                 self.record_event(FlightEventKind::Stage, format!("Stage {s} activated"));
             }
         }
-        self.debris.extend(spawned);
+        self.process_detached(spawned);
     }
 
     /// Current planet rotation angle (radians around +Y) at `mission_time_s`.

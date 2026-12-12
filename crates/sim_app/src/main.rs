@@ -320,13 +320,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
+    let tour=args.iter().any(|a|a=="--demo");
     let native_options = eframe::NativeOptions {
+        vsync: !args.iter().any(|a|a=="--no-vsync"),
         viewport: egui::ViewportBuilder::default()
             .with_title("orbital-ksp-sim — Clean-Room Spaceflight Simulator")
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([960.0, 620.0]),
         depth_buffer: 24,
-        multisampling: 4,
+        multisampling: 0, // MSAA is handled inside the HDR scene framebuffer.
         ..Default::default()
     };
 
@@ -336,15 +338,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         native_options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(
-                OrbitalSimApp::new_with_startup_and_ctl(
+            let mut app=OrbitalSimApp::new_with_startup_and_ctl(
                     cc,
                     data_dir.clone(),
                     start_scene,
                     ctl_server_opt.take(),
                 )
-                .expect("Failed to initialize orbital-ksp-sim"),
-            ))
+                .expect("Failed to initialize orbital-ksp-sim");
+            if tour {app.begin_demo();}
+            Ok(Box::new(app))
         }),
     )?;
 

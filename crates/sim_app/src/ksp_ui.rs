@@ -10,6 +10,7 @@
 
 #![allow(dead_code)]
 
+mod studio;
 use crate::hangar::HangarState;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec2};
 use sim_core::{FlightTelemetry, StageDeltaV};
@@ -46,7 +47,7 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(156, 168, 184);
 /// Draw a crisp, immediately recognizable miniature vector illustration of a catalog `PartDef`
 /// inside a sleek dark KSP tile (default `size = 64.0`), with a compact 1-line label and rich
 /// hover tooltip containing full dry/fuel mass, thrust, Isp, and dimensional telemetry.
-pub fn draw_part_thumbnail(ui: &mut egui::Ui, def: &PartDef, size: f32, active: bool) -> Response {
+pub fn draw_part_thumbnail(ui: &mut egui::Ui, def: &PartDef, size: f32, active: bool, revision:u64, starred:bool) -> Response {
     let tile_w = size.max(48.0);
     let tile_h = (tile_w + 14.0).max(62.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
@@ -91,8 +92,15 @@ pub fn draw_part_thumbnail(ui: &mut egui::Ui, def: &PartDef, size: f32, active: 
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 140, 165, 40)),
         );
 
-        // Draw crisp vector silhouette tailored to the part's real function & colors
-        draw_part_vector_silhouette(&painter, art_rect, def);
+        if let Some(texture) = studio::texture(ui.ctx(),def,revision,hovered) {
+            let square=Rect::from_center_size(art_rect.center(),Vec2::splat(art_rect.width().min(art_rect.height())));
+            painter.image(texture.id(),square,Rect::from_min_max(Pos2::ZERO,Pos2::new(1.0,1.0)),Color32::WHITE);
+        } else {
+            draw_part_vector_silhouette(&painter, art_rect, def);
+        }
+        if starred {
+            painter.text(art_rect.left_top(),Align2::LEFT_TOP,"★",FontId::proportional(11.0),KSP_AMBER);
+        }
 
         // Compact 1-line short label at the bottom of the tile
         let label = short_part_label(&def.name);
@@ -119,6 +127,7 @@ pub fn draw_part_thumbnail(ui: &mut egui::Ui, def: &PartDef, size: f32, active: 
     // Rich hover tooltip with full engineering specs (zero clutter on the grid itself!)
     response.on_hover_ui(|ui| {
         ui.set_max_width(240.0);
+        ui.label(egui::RichText::new("Right click to toggle favorite").small().color(KSP_AMBER));
         ui.horizontal(|ui| {
             ui.strong(egui::RichText::new(&def.name).color(TEXT_BRIGHT));
             ui.label(
@@ -1228,7 +1237,7 @@ fn draw_stage_mini_icon(painter: &egui::Painter, rect: Rect, has_engine: bool, i
 // 4. KSP 1 Bottom-Left VAB Dock (Symmetry Pie, Angle Snap, CoM/CoP, Δv Pill & Engineer)
 // -----------------------------------------------------------------------------
 
-const SYMMETRY_CYCLE: [u8; 6] = [1, 2, 3, 4, 6, 8];
+const SYMMETRY_CYCLE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// Authentic KSP 1 bottom-left VAB tool dock:
 /// - Radial Symmetry pie icon (`1x..8x`, click cycles)
@@ -1292,7 +1301,7 @@ pub fn draw_vab_bottom_dock(
                         TEXT_BRIGHT,
                     );
                 }
-                sym_resp.on_hover_text("Symmetry count (click to cycle 1×, 2×, 3×, 4×, 6×, 8×)");
+                sym_resp.on_hover_text("Symmetry count (click to cycle 1× through 8×)");
 
                 // 2. Angle Snap Hexagon Toggle (32x32)
                 let (snap_rect, snap_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());

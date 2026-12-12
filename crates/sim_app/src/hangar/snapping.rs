@@ -195,8 +195,9 @@ impl HangarState {
                 } else {
                     base_pos
                 };
-                let (o, d) = ray_in_unscaled_space(inst.scale_for(def), pos, ray_origin, dir);
-                if let Some(t) = ray_intersect_part_shape(def, pos, angle, o, d) {
+                let inv=(Quat::from_rotation_y(-angle)*Self::euler_deg_to_quat(inst.local_rotation_deg)).inverse();
+                let (o, d) = ray_in_unscaled_space(inst.scale_for(def), Vec3::ZERO, inv*(ray_origin-pos), inv*dir);
+                if let Some(t) = ray_intersect_part_shape(def, Vec3::ZERO, 0.0, o, d) {
                     if t >= 0.0 && best_hit.map_or(true, |(_, bt)| t < bt) {
                         best_hit = Some((inst.uid, t));
                     }
@@ -229,8 +230,8 @@ impl HangarState {
 
         for parked in &self.parked_subtrees {
             let poses = compute_subtree_part_poses(&parked.subtree, parked.world_pos);
-            for (inst, (part_id, world_pos, sym_u8)) in parked.subtree.parts.iter().zip(poses) {
-                let Some(def) = catalog.part(&part_id) else {
+            for (inst, (_part_id, world_pos, sym_u8)) in parked.subtree.parts.iter().zip(poses) {
+                let Some(def) = catalog.part(&inst.part_id) else {
                     continue;
                 };
                 let sym = sym_u8.max(1) as usize;
@@ -253,8 +254,9 @@ impl HangarState {
                     } else {
                         world_pos
                     };
-                    let (o, d) = ray_in_unscaled_space(inst.scale_for(def), pos, ray_origin, dir);
-                    if let Some(t) = ray_intersect_part_shape(def, pos, angle, o, d) {
+                    let inv=(Quat::from_rotation_y(-angle)*Self::euler_deg_to_quat(inst.local_rotation_deg)).inverse();
+                let (o, d) = ray_in_unscaled_space(inst.scale_for(def), Vec3::ZERO, inv*(ray_origin-pos), inv*dir);
+                    if let Some(t) = ray_intersect_part_shape(def, Vec3::ZERO, 0.0, o, d) {
                         if t >= 0.0 && best_hit.map_or(true, |(_, bt)| t < bt) {
                             best_hit = Some((parked.id, t));
                         }
@@ -315,13 +317,17 @@ impl HangarState {
                     continue;
                 }
                 if let Some(node) = def.node(node_kind) {
-                    let node_world = base_pos
-                        + Vec3::new(
-                            (node.offset[0] * scale.radius) as f32,
-                            (node.offset[1] * scale.height) as f32,
-                            (node.offset[2] * scale.radius) as f32,
-                        );
-                    open.push((inst.uid, mode, node_world));
+                    let local = Self::euler_deg_to_quat(inst.local_rotation_deg)*Vec3::new(
+                        (node.offset[0]*scale.radius) as f32,
+                        (node.offset[1]*scale.height) as f32,
+                        (node.offset[2]*scale.radius) as f32,
+                    );
+                    let count=inst.symmetry_count.max(1);
+                    for i in 0..count {
+                        let angle=if count==1 {0.0} else {base_pos.z.atan2(base_pos.x)+TAU*f32::from(i)/f32::from(count)};
+                        let pivot=if count==1 {base_pos} else {Vec3::new(base_pos.x.hypot(base_pos.z),base_pos.y,0.0)};
+                        open.push((inst.uid,mode,Quat::from_rotation_y(-angle)*(pivot+local)));
+                    }
                 }
             }
         }
@@ -373,24 +379,20 @@ impl HangarState {
                 let Some(parent_inst) = by_uid.get(&parent_uid) else {
                     continue;
                 };
-                let Some(parent_def) = catalog.part(&parent_inst.part_id) else {
-                    continue;
+                let Some(parent_def) = catalog.part(&parent_inst.part_id) else { continue; };
+                let (on_parent,on_child) = if mode == AttachMode::Top {
+                    (AttachNodeKind::Top, AttachNodeKind::Bottom)
+                } else {
+                    (AttachNodeKind::Bottom, AttachNodeKind::Top)
                 };
-
-                let offset = fit_offset_to_scale(
-                    compute_snap_offset(parent_def, new_def, mode),
-                    mode,
-                    parent_inst,
-                    (new_def, PartScale::UNIT),
-                    catalog,
-                );
-                let parent_world = local_positions
-                    .get(&parent_uid)
-                    .copied()
-                    .unwrap_or_default()
-                    .as_vec3();
-                let world_pos = parent_world
-                    + Vec3::new(offset[0] as f32, offset[1] as f32, offset[2] as f32);
+                let (Some(a),Some(b))=(parent_def.node(on_parent),new_def.node(on_child)) else {continue;};
+                let scale=parent_inst.scale_for(parent_def);
+                let parent_axis=Self::euler_deg_to_quat(parent_inst.local_rotation_deg).as_dquat();
+                let child_axis=Self::euler_deg_to_quat(self.held_rotation_deg).as_dquat();
+                let parent_offset=parent_axis*(DVec3::from_array(a.offset)*DVec3::new(scale.radius,scale.height,scale.radius));
+                let child_offset=child_axis*DVec3::from_array(b.offset);
+                let offset=(parent_offset-child_offset).to_array();
+                let world_pos=node_world-child_offset.as_vec3();
 
                 // Measure perpendicular distance from cursor ray to BOTH the open node AND the
                 // resulting part center (so dragging a tall tank/pod near either the node seam or
@@ -435,7 +437,7 @@ impl HangarState {
                                 parent_uid,
                                 attach_mode: mode,
                                 local_offset: offset,
-                                symmetry_count: 1,
+                                symmetry_count: parent_inst.symmetry_count.max(1),
                                 world_pos,
                                 is_stack_node: true,
                             },
@@ -453,7 +455,7 @@ impl HangarState {
             return None;
         }
 
-        let sym = sanitize_symmetry(symmetry_count);
+        let sym = if self.workshop.mirror {1} else {sanitize_symmetry(symmetry_count)};
         let mut best_surface: Option<(f32, SnapTarget)> = None;
 
         for inst in &self.blueprint.parts {
@@ -486,7 +488,8 @@ impl HangarState {
                 } else {
                     base_pos
                 };
-                let part_mat = Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
+                let parent_turn=Self::euler_deg_to_quat(inst.local_rotation_deg);
+                let part_mat = Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle) * Mat4::from_quat(parent_turn);
                 let inv_mat = part_mat.inverse();
 
                 let local_o = inv_mat.transform_point3(ray_origin);
@@ -531,7 +534,7 @@ impl HangarState {
                     hit_azimuth = 0.0;
                 }
                 if angle_snap {
-                    let step = TAU / 24.0; // 15° steps
+                    let step = TAU / if self.workshop.fine_rotation {72.0} else {24.0};
                     hit_azimuth = (hit_azimuth / step).round() * step;
                 }
 
@@ -545,8 +548,8 @@ impl HangarState {
                         attach_r * (hit_azimuth as f64).sin(),
                     )
                 };
-                let local_offset = [ox, y_off as f64, oz];
-                let world_pos = base_pos + Vec3::new(ox as f32, y_off, oz as f32);
+                let local_offset = (parent_turn.as_dquat()*DVec3::new(ox,y_off as f64,oz)).to_array();
+                let world_pos = base_pos + Vec3::from_array(local_offset.map(|v|v as f32));
 
                 best_surface = Some((
                     t,
@@ -574,27 +577,10 @@ impl HangarState {
     pub fn park_subtree(&mut self, subtree: DetachedSubtree, world_pos: Vec3) -> u64 {
         let world_pos = if world_pos.is_finite() { world_pos } else { Vec3::ZERO };
         let count = subtree.parts.len();
-        let blueprint_changed = subtree.original_blueprint.parts.len() != self.blueprint.parts.len()
-            || subtree
-                .original_blueprint
-                .parts
-                .iter()
-                .zip(self.blueprint.parts.iter())
-                .any(|(a, b)| {
-                    a.uid != b.uid
-                        || a.part_id != b.part_id
-                        || a.parent_uid != b.parent_uid
-                        || a.attach_mode != b.attach_mode
-                        || a.symmetry_count != b.symmetry_count
-                        || a.stage_index != b.stage_index
-                        || a.local_offset != b.local_offset
-                        || a.local_rotation_deg != b.local_rotation_deg
-                });
-        if blueprint_changed {
-            self.push_undo_snapshot(subtree.original_blueprint.clone());
-        } else {
-            self.push_undo();
-        }
+        self.record_drop(&subtree);
+        let mut subtree = subtree;
+        subtree.origin_park = None;
+        Self::rotate_assembly(&mut subtree.parts, Self::euler_deg_to_quat(self.held_rotation_deg));
         self.ensure_valid_selection();
 
         let id = self.next_parked_id;
@@ -638,6 +624,7 @@ impl HangarState {
             height_scale: 1.0,
         };
         let subtree = DetachedSubtree {
+            origin_park: None,
             root_uid,
             root_part_id: part_id.to_string(),
             parts: vec![part],
@@ -656,6 +643,7 @@ impl HangarState {
         let idx = self.parked_subtrees.iter().position(|p| p.id == parked_id)?;
         let mut parked = self.parked_subtrees.remove(idx);
         parked.subtree.original_blueprint = self.blueprint.clone();
+        parked.subtree.origin_park = Some((parked.id, parked.world_pos));
         self.revision = self.revision.wrapping_add(1);
         self.status_message = format!(
             "Picked up parked ghost #{parked_id} ({} part(s)).",
@@ -733,7 +721,7 @@ impl HangarState {
 
 /// True if a catalog part is allowed to attach radially onto a tank/core wall (fins, radial
 /// boosters, radial tanks, radial decouplers, landing legs, and compact orbital engines).
-fn part_allows_radial_attach(def: &PartDef) -> bool {
+pub(super) fn part_allows_radial_attach(def: &PartDef) -> bool {
     if def.node(AttachNodeKind::Radial).is_some() {
         return true;
     }

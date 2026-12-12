@@ -1,0 +1,182 @@
+name = "Selene Return"
+description = "Crewed expedition with a 1.25 m docking port. Keep the lander through departure from Selene. Stage the shielded return capsule before Terran entry."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "pod_return"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "dock_125"
+parent_uid = 1
+attach_mode = "Top"
+local_offset = [0.0, 0.805, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "parachute_radial"
+parent_uid = 1
+attach_mode = "Radial"
+local_offset = [0.733864, 0.04, 0.0]
+symmetry_count = 3
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "heat_shield_125"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -0.77, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "decoupler_125"
+parent_uid = 4
+attach_mode = "Bottom"
+local_offset = [0.0, -0.35, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "tank_methalox_med"
+parent_uid = 5
+attach_mode = "Bottom"
+local_offset = [0.0, -1.94, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "landing_leg_heavy"
+parent_uid = 6
+attach_mode = "Radial"
+local_offset = [0.625, -1.23, 0.0]
+symmetry_count = 4
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 8
+part_id = "rcs_block"
+parent_uid = 6
+attach_mode = "Radial"
+local_offset = [0.77, 0.86, 0.0]
+symmetry_count = 4
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 9
+part_id = "battery_250"
+parent_uid = 6
+attach_mode = "Radial"
+local_offset = [0.662913, 0.28, 0.662913]
+symmetry_count = 2
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 10
+part_id = "sci_camera"
+parent_uid = 6
+attach_mode = "Radial"
+local_offset = [-0.56215, 0.28, 0.56215]
+symmetry_count = 2
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 11
+part_id = "eng_terrier_micro"
+parent_uid = 6
+attach_mode = "Bottom"
+local_offset = [0.0, -2.09, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 12
+part_id = "decoupler_250"
+parent_uid = 11
+attach_mode = "Bottom"
+local_offset = [0.0, -0.665, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 13
+part_id = "tank_methalox_superheavy_short"
+parent_uid = 12
+attach_mode = "Bottom"
+local_offset = [0.0, -2.875, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 14
+part_id = "eng_raptor_vac_heavy"
+parent_uid = 13
+attach_mode = "Bottom"
+local_offset = [0.0, -3.425, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 15
+part_id = "decoupler_375"
+parent_uid = 14
+attach_mode = "Bottom"
+local_offset = [0.0, -1.25, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 16
+part_id = "tank_methalox_superheavy"
+parent_uid = 15
+attach_mode = "Bottom"
+local_offset = [0.0, -5.675, 0.0]
+symmetry_count = 1
+stage_index = 3
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 17
+part_id = "eng_raptor_sl_heavy"
+parent_uid = 16
+attach_mode = "Bottom"
+local_offset = [0.0, -6.3, 0.0]
+symmetry_count = 1
+stage_index = 3
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 18
+part_id = "wing_delta_heavy"
+parent_uid = 16
+attach_mode = "Radial"
+local_offset = [1.875, -3.89, 0.0]
+symmetry_count = 4
+stage_index = 3
+fuel_fill_ratio = 1.0

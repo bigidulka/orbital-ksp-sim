@@ -14,6 +14,14 @@ use sim_data::BodyDef;
 impl SimWorld {
     /// Advance the world by one real-time frame `real_dt_s` respecting current time warp.
     pub fn step_frame(&mut self, real_dt_s: f64) {
+        // A player-armed automatic burn needs the full attitude, fuel and thrust solver.
+        // Return control 25 s early instead of silently flying through its execution window.
+        if self.universe.vessels.len()>1 && !self.maneuver_auto_execute {
+            let due=self.universe.vessels.iter().filter(|v|v.id!=self.universe.active_vessel_id && v.runtime.auto_burn && !v.vessel.destroyed)
+                .filter_map(|v|v.runtime.node.as_ref().map(|n|(n.burn_time_s,v.id)))
+                .filter(|(t,_)|*t<=self.mission_time_s+25.00001).min_by(|a,b|a.0.total_cmp(&b.0));
+            if let Some((_,id))=due {let _=self.switch_to_vessel(id);}
+        }
         let clamped_dt = real_dt_s.clamp(0.0, 0.05);
         let mut warp_clamp_rem = None;
         if let Some(tgt) = self.warp_target_met_s {
@@ -50,7 +58,7 @@ impl SimWorld {
             self.step_on_rails(total_sim_dt);
         } else {
             // Substep at fixed_dt for rock-solid RK4 + PID stability
-            let substeps = ((total_sim_dt / self.fixed_dt).ceil() as usize).clamp(1, 16);
+            let substeps = ((total_sim_dt / self.fixed_dt).ceil() as usize).clamp(1, 32);
             let dt = total_sim_dt / (substeps as f64);
             for _ in 0..substeps {
                 self.step_physics_tick(dt);
@@ -81,6 +89,13 @@ impl SimWorld {
         self.refresh_remaining_dv_cache_if_stale();
     }
 
+    fn charge_on_rails(&mut self,dt:f64){
+        let sun=self.sun_direction_world();
+        let r=self.body().radius_m;
+        self.power_state=step_electrical_system(&mut self.vessel,&self.catalog,sun,r,false,0.0,self.solar_deployed,dt);
+        self.step_environment_heat(self.last_atmo,dt);
+    }
+
     /// Analytical Keplerian on-rails warp (exact two-body propagation, zero numerical drift!).
     /// Automatically clamps step & drops warp to 1× right before an SOI crossing or maneuver burn!
     pub fn step_on_rails(&mut self, mut dt: f64) {
@@ -90,7 +105,14 @@ impl SimWorld {
             .or_else(|| catalog.home_body())
             .expect("catalog validated to contain at least one body");
 
+        let until_event=self.universe.vessels.iter()
+            .filter(|v|v.id!=self.universe.active_vessel_id)
+            .filter_map(|v|v.runtime.node.as_ref())
+            .map(|n|n.burn_time_s-self.mission_time_s-25.)
+            .filter(|&left|left>0. && left<=dt).min_by(f64::total_cmp);
+        if let Some(left)=until_event {dt=left;self.reset_warp();}
         if self.vessel.landed {
+            self.charge_on_rails(dt);
             // Exact landed on-rails planetary rotation: fast-forward day/night & launch windows cleanly.
             let omega_rad_s = body.angular_velocity_rad_s();
             let omega_vec = DVec3::new(0.0, omega_rad_s, 0.0);
@@ -100,7 +122,7 @@ impl SimWorld {
             self.vessel.vel = omega_vec.cross(self.vessel.pos);
             self.vessel.ang_vel = DVec3::ZERO;
             self.mission_time_s += dt;
-            self.universe.step_background_vessels(&self.catalog, dt);
+            self.step_fleet(dt);
             self.sync_active_kinematics_to_universe();
             let alt = self.vessel.pos.length() - body.radius_m;
             self.last_atmo = sample_atmosphere(body.atmosphere.as_ref(), alt);
@@ -139,6 +161,7 @@ impl SimWorld {
         self.vessel.vel = new_vel;
         self.vessel.ang_vel = DVec3::ZERO;
 
+        self.charge_on_rails(dt);
         // Also propagate any debris on rails
         for d in &mut self.debris {
             let (dp, dv) = KeplerianElements::propagate_two_body(d.pos, d.vel, body.mu_m3_s2, dt);
@@ -149,7 +172,7 @@ impl SimWorld {
 
         self.mission_time_s += dt;
         // Propagate all background persistent vessels cleanly on rails / in atmo
-        self.universe.step_background_vessels(&self.catalog, dt);
+        self.step_fleet(dt);
         self.sync_active_kinematics_to_universe();
         let alt = self.vessel.pos.length() - body.radius_m;
         self.last_atmo = sample_atmosphere(body.atmosphere.as_ref(), alt);
@@ -266,7 +289,7 @@ impl SimWorld {
             if rem_dv <= 0.6 {
                 self.vessel.throttle = 0.0;
                 self.maneuver_auto_execute = false;
-                self.clear_maneuver_node();
+                self.advance_burn();
                 self.record_event(FlightEventKind::ManeuverComplete, "Maneuver burn complete!");
                 DVec3::ZERO
             } else {
@@ -429,15 +452,16 @@ impl SimWorld {
         if completed_auto_maneuver {
             self.vessel.throttle = 0.0;
             self.maneuver_auto_execute = false;
-            self.clear_maneuver_node();
+            self.advance_burn();
             self.record_event(FlightEventKind::ManeuverComplete, "Maneuver burn complete!");
         }
 
         // 2b. Smooth parachute canopy inflation (drogue -> full canopy over ~2.5 s)
         let up_now = self.vessel.pos / r_mag;
         let vertical_speed_now = v_surface.dot(up_now);
+        let v_air=v_surface-self.wind_velocity(atmo);
         let mach_est = if atmo.speed_of_sound_m_s > 1.0 {
-            v_surface.length() / atmo.speed_of_sound_m_s
+            v_air.length() / atmo.speed_of_sound_m_s
         } else {
             0.0
         };
@@ -452,24 +476,26 @@ impl SimWorld {
         }
 
         // 3. Aerodynamic drag, lift, stability torque, parachute pendulum torque, and Sutton-Graves heating
-        let aero = compute_aero_forces_full(
+        let mut aero = compute_aero_forces_full(
             atmo,
-            v_surface,
+            v_air,
             self.vessel.rot,
             self.vessel.mass_props.com_body,
             self.vessel.mass_props.cop_body,
             self.vessel.mass_props.effective_drag_area,
             self.vessel.mass_props.wave_drag_factor,
-            self.vessel.mass_props.effective_lift_coeff,
+            if self.physics.advanced_aero {0.0} else {self.vessel.mass_props.effective_lift_coeff},
             self.vessel.mass_props.parachute_drag_area,
             self.vessel.mass_props.parachute_anchor_body,
             self.vessel.mass_props.nose_radius_m,
-            self.vessel.mass_props.fin_control_torque_scale,
+            if self.physics.advanced_aero {0.0} else {self.vessel.mass_props.fin_control_torque_scale},
             pilot_cmd_body,
         );
 
         // 3b. Heat-shield ablation, thermal integration, and overheat destruction
-        let max_temp = self.step_thermal_and_overheat(atmo, v_surface, &aero, dt);
+        self.apply_wing_forces(atmo, v_air, pilot_cmd_body, &mut aero);
+        self.step_environment_heat(atmo,dt);
+        let max_temp = self.step_thermal_and_overheat(atmo, v_air, &aero, dt);
 
         // 3c. Analytical aerodynamic structural breakup (Max-Q * sin(AoA) * slenderness)
         self.step_aerodynamic_breakup(&aero, dt);
@@ -506,6 +532,7 @@ impl SimWorld {
             }
             self.step_debris(dt, body, omega_vec);
             self.mission_time_s += dt;
+            self.step_fleet(dt);
             self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
             let alt_now = self.vessel.pos.length() - r_body;
             let spd_now = (self.vessel.vel - omega_vec.cross(self.vessel.pos)).length();
@@ -534,6 +561,15 @@ impl SimWorld {
                 self.vessel.splashed = false;
                 self.record_event(FlightEventKind::Liftoff, format!("{} liftoff!", self.vessel.name));
             } else {
+                if self.step_landed_surface(body, omega_vec, dt) {
+                    self.mission_time_s += dt;
+                    self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
+                    self.update_mission_stats(body, ground_h, (self.vessel.vel - omega_vec.cross(self.vessel.pos)).length(), 1.0);
+                    self.prune_explosions();
+                    self.step_fleet(dt);
+                    self.step_debris(dt,body,omega_vec);
+                    return;
+                }
                 // Stay cleanly clamped to rotating planetary surface
                 let rot_step = DQuat::from_rotation_y(body.angular_velocity_rad_s() * dt);
                 self.vessel.pos = (rot_step * self.vessel.pos).normalize() * pad_surface_r;
@@ -543,6 +579,8 @@ impl SimWorld {
                 self.mission_time_s += dt;
                 self.orbit =
                     KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
+                self.step_fleet(dt);
+                self.step_debris(dt,body,omega_vec);
                 self.update_mission_stats(body, ground_h, 0.0, 1.0);
                 self.prune_explosions();
                 return;
@@ -616,7 +654,7 @@ impl SimWorld {
 
         self.mission_time_s += dt;
         if self.universe.vessels.len() > 1 {
-            self.universe.step_background_vessels(&self.catalog, dt);
+            self.step_fleet(dt);
         }
         self.orbit = KeplerianElements::from_state(self.vessel.pos, self.vessel.vel, mu, r_body);
         let alt_end = self.vessel.pos.length() - r_body;

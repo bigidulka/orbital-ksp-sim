@@ -1,7 +1,7 @@
 use super::{
-    build_display_stages, EngineerTab, OrbitalSimApp, BEZEL_DARK, BEZEL_LIGHT, KSP_AMBER,
-    KSP_CYAN, KSP_GREEN, KSP_ORANGE_BRIGHT, KSP_RED, PANEL_BG, SYMMETRY_CYCLE, TEXT_BRIGHT,
-    TEXT_MUTED, TILE_BG, TILE_BG_HOVER,
+    build_display_stages, EngineerTab, OrbitalSimApp, BEZEL_DARK, BEZEL_LIGHT, KSP_AMBER, KSP_CYAN,
+    KSP_GREEN, KSP_ORANGE_BRIGHT, KSP_RED, PANEL_BG, SYMMETRY_CYCLE, TEXT_BRIGHT, TEXT_MUTED,
+    TILE_BG,
 };
 use crate::hangar::CheckSeverity;
 use crate::ksp_ui::{
@@ -9,10 +9,9 @@ use crate::ksp_ui::{
     PawAction, StagingAction,
 };
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use sim_audio::SoundEvent;
 use sim_core::CareerMode;
-use sim_data::PartCategory;
 
 impl OrbitalSimApp {
     pub(super) fn cycle_symmetry(&mut self, forward: bool) {
@@ -27,22 +26,13 @@ impl OrbitalSimApp {
             (idx + len - 1) % len
         };
         self.hangar.symmetry_count = SYMMETRY_CYCLE[next];
+        self.hangar.workshop.mirror = false;
         self.vab_pick_cache = None;
         self.audio.trigger(SoundEvent::UiClick);
     }
 
     pub(super) fn reorder_vab_stage(&mut self, stage_idx: u32, delta: i32) {
-        let uids: Vec<u64> = self
-            .hangar
-            .blueprint
-            .parts
-            .iter()
-            .filter(|p| p.stage_index == stage_idx)
-            .map(|p| p.uid)
-            .collect();
-        for uid in uids {
-            self.hangar.adjust_part_stage(uid, delta);
-        }
+        self.hangar.swap_stage(stage_idx, delta);
         self.audio.trigger(SoundEvent::UiClick);
     }
 
@@ -75,21 +65,55 @@ impl OrbitalSimApp {
         let holding = self.dragging_part_id.is_some() || self.dragging_subtree.is_some();
         if holding {
             let (w_p, s_p, q_p, e_p, a_p, d_p, reset_p) = vab_rot_keys;
-            let step = if shift_held { 5.0 } else { 90.0 };
+            let step = if shift_held || self.hangar.workshop.fine_rotation {
+                5.0
+            } else if self.angle_snap {
+                15.0
+            } else {
+                1.0
+            };
             let mut rotated = false;
-            if w_p { self.hangar.rotate_held_axis(0, step); rotated = true; }
-            if s_p { self.hangar.rotate_held_axis(0, -step); rotated = true; }
-            if q_p { self.hangar.rotate_held_axis(1, step); rotated = true; }
-            if e_p { self.hangar.rotate_held_axis(1, -step); rotated = true; }
-            if a_p { self.hangar.rotate_held_axis(2, step); rotated = true; }
-            if d_p { self.hangar.rotate_held_axis(2, -step); rotated = true; }
-            if reset_p { self.hangar.reset_held_rotation(); rotated = true; }
+            if w_p {
+                self.hangar.rotate_held_axis(0, step);
+                rotated = true;
+            }
+            if s_p {
+                self.hangar.rotate_held_axis(0, -step);
+                rotated = true;
+            }
+            if q_p {
+                self.hangar.rotate_held_axis(1, step);
+                rotated = true;
+            }
+            if e_p {
+                self.hangar.rotate_held_axis(1, -step);
+                rotated = true;
+            }
+            if a_p {
+                self.hangar.rotate_held_axis(2, step);
+                rotated = true;
+            }
+            if d_p {
+                self.hangar.rotate_held_axis(2, -step);
+                rotated = true;
+            }
+            if reset_p {
+                self.hangar.reset_held_rotation();
+                rotated = true;
+            }
             if rotated {
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::UiClick);
             }
         }
 
+        if self.hangar.workshop.drag.is_some() {
+            if esc_pressed || undo_pressed {
+                self.hangar.end_gizmo(true);
+                self.vab_pick_cache = None;
+            }
+            return;
+        }
         if esc_pressed {
             if let Some(sub) = self.dragging_subtree.take() {
                 self.hangar.cancel_subtree_grab(sub);
@@ -103,6 +127,8 @@ impl OrbitalSimApp {
                 self.current_snap = None;
                 self.vab_pick_cache = None;
                 self.audio.trigger(SoundEvent::UiClick);
+            } else if self.hangar.workshop.tool != crate::hangar::BuildTool::Place {
+                self.hangar.workshop.tool = crate::hangar::BuildTool::Place;
             } else if self.paw_anchor.take().is_some()
                 || std::mem::replace(&mut self.engineer_open, false)
                 || std::mem::replace(&mut self.show_subassemblies, false)
@@ -166,117 +192,309 @@ impl OrbitalSimApp {
         }
     }
 
-    /// KSP 1 VAB Left Part Palette (~238 px).
+    /// Catalog categories are presentation-only. Existing saves keep their original part IDs.
     pub(super) fn draw_vab_left_palette(&mut self, ctx: &egui::Context) {
-        let panel_frame = egui::Frame::new()
+        use crate::hangar::{BuildTool, Fit, Shelf, Workshop};
+        use egui::RichText;
+        let mut picked = None;
+        let mut favorite = None;
+        let holding = self.dragging_subtree.is_some() || self.dragging_part_id.is_some();
+        let mut trash = false;
+        let mut tool = self.hangar.workshop.tool;
+        let panel = egui::Frame::new()
             .fill(PANEL_BG)
             .stroke(Stroke::new(1.0_f32, BEZEL_DARK))
-            .inner_margin(egui::Margin::same(5));
-        let holding_subtree = self.dragging_subtree.is_some();
-        let holding_any = holding_subtree || self.dragging_part_id.is_some();
-        let mut trash_drop_clicked = false;
-
+            .inner_margin(egui::Margin::same(6));
         egui::SidePanel::left("ksp_vab_palette")
-            .exact_width(238.0)
+            .exact_width(256.0)
             .resizable(false)
-            .frame(panel_frame)
+            .frame(panel)
             .show(ctx, |ui| {
-                if holding_subtree {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(120, 32, 24, 170))
-                        .stroke(Stroke::new(1.0_f32, KSP_RED))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(egui::RichText::new("🗑 Drop here to trash").strong().size(10.5).color(TEXT_BRIGHT));
-                        });
-                    ui.add_space(4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 4.0);
+                let line = |s: &str| RichText::new(s).strong().size(11.0);
+                ui.horizontal(|ui| {
+                    for (mode, label, hint) in [
+                        (BuildTool::Place, "Place", "Attach or detach an assembly"),
+                        (
+                            BuildTool::Move,
+                            "Move",
+                            "Select a part and drag a colored axis",
+                        ),
+                        (
+                            BuildTool::Rotate,
+                            "Rotate",
+                            "Select a part and drag a colored ring",
+                        ),
+                        (BuildTool::Root, "Root", "Click the new root of the vessel"),
+                    ] {
+                        if ui
+                            .selectable_label(tool == mode, line(label))
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            tool = mode;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let w = &mut self.hangar.workshop;
+                    for (text, angle, fine) in [
+                        ("5°", true, true),
+                        ("15°", true, false),
+                        ("Free", false, false),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                self.angle_snap == angle && (!angle || fine == w.fine_rotation),
+                                line(text),
+                            )
+                            .on_hover_text("Rotation and surface snap • Shift for fine adjustment")
+                            .clicked()
+                        {
+                            self.angle_snap = angle;
+                            w.fine_rotation = fine;
+                            self.vab_pick_cache = None;
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .selectable_label(w.mirror, line("Mirror"))
+                        .on_hover_text("Reflect new radial assemblies across the parent’s YZ plane")
+                        .clicked()
+                    {
+                        w.mirror = !w.mirror;
+                        if w.mirror {
+                            self.hangar.symmetry_count = 1;
+                        }
+                        self.vab_pick_cache = None;
+                    }
+                });
+                ui.separator();
+                if holding {
+                    trash = ui
+                        .add_sized(
+                            [ui.available_width(), 25.0],
+                            egui::Button::new(line("Discard held assembly   [Del]").color(KSP_RED)),
+                        )
+                        .clicked();
                 }
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.hangar.search_query).desired_width(198.0).hint_text("Search parts..."));
-                    if !self.hangar.search_query.is_empty() && ui.small_button("×").clicked() {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hangar.search_query)
+                            .desired_width(209.0)
+                            .hint_text("Search parts…"),
+                    );
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Clear search and filters")
+                        .clicked()
+                    {
                         self.hangar.search_query.clear();
+                        self.hangar.workshop.fit = Fit::Any;
+                        self.hangar.workshop.diameter = 0;
                     }
                 });
-                ui.add_space(4.0);
-
-                let filtered_ids: Vec<String> = self.hangar.filtered_catalog_parts(&self.catalog).into_iter().map(|p| p.id.clone()).collect();
-                let mut picked_part: Option<String> = None;
-
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(34.0);
-                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
-                        for cat in PartCategory::ALL {
-                            let active = self.hangar.search_query.trim().is_empty() && self.hangar.selected_category == cat;
-                            if draw_category_icon_button(ui, cat, active).clicked() {
-                                self.hangar.selected_category = cat;
-                                self.hangar.search_query.clear();
-                                self.audio.trigger(SoundEvent::UiClick);
-                            }
+                ui.horizontal(|ui| {
+                    for (cat, label) in [
+                        (Shelf::All, "All parts"),
+                        (Shelf::Starred, "★ Saved"),
+                        (Shelf::Recent, "Recent"),
+                    ] {
+                        if ui
+                            .selectable_label(self.hangar.workshop.shelf == cat, line(label))
+                            .clicked()
+                        {
+                            self.hangar.workshop.shelf = cat;
+                            self.hangar.search_query.clear();
                         }
-                    });
-
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Ø").small().color(TEXT_MUTED));
+                    for (index, label) in ["All", "0.625", "1.25", "2.5", "3.75"].iter().enumerate()
+                    {
+                        ui.selectable_value(&mut self.hangar.workshop.diameter, index, line(label))
+                            .on_hover_text(if index == 0 {
+                                String::from("Any diameter")
+                            } else {
+                                format!("Nearest diameter class: {} m", Workshop::SIZES[index])
+                            });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for (fit, text) in [
+                        (Fit::Any, "Any"),
+                        (Fit::Radial, "Radial"),
+                        (Fit::Selected, "Fits selected"),
+                    ] {
+                        ui.selectable_value(&mut self.hangar.workshop.fit, fit, line(text))
+                            .on_hover_text(
+                                "Match free sockets by diameter class, or attach to a side wall",
+                            );
+                    }
+                });
+                ui.separator();
+                let which = self.hangar.workshop.shelf;
+                let name = match which {
+                    Shelf::Starred => "Saved",
+                    Shelf::Recent => "Recent",
+                    _ if !self.hangar.search_query.trim().is_empty() => "Search results",
+                    _ => Shelf::GROUPS
+                        .iter()
+                        .find(|r| r.0 == which)
+                        .map_or("All parts", |r| r.2),
+                };
+                let parts = self.hangar.workshop_parts(&self.catalog);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).size(12.0).color(KSP_CYAN).strong());
+                    ui.label(
+                        RichText::new(format!("({})", parts.len()))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                });
+                let height = ui.available_height().max(86.0);
+                ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(188.0);
-                        egui::ScrollArea::vertical().id_salt("ksp_vab_tile_grid").auto_shrink([false, false]).show(ui, |ui| {
-                            if filtered_ids.is_empty() {
-                                ui.label(egui::RichText::new("No matching parts").small().color(TEXT_MUTED));
-                                return;
-                            }
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                            for row in filtered_ids.chunks(3) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                    for pid in row {
-                                        if let Some(def) = self.catalog.part(pid) {
-                                            let unlocked = self.career.mode != CareerMode::Career || self.career.is_part_unlocked(pid);
-                                            let is_holding = self.dragging_part_id.as_deref() == Some(pid.as_str());
-                                            if unlocked {
-                                                if draw_part_thumbnail(ui, def, 58.0, is_holding).clicked() {
-                                                    picked_part = Some(pid.clone());
-                                                }
-                                            } else {
-                                                ui.add_enabled_ui(false, |ui| {
-                                                    draw_part_thumbnail(ui, def, 58.0, false).on_disabled_hover_text("Unlock in Tech Tree (SCI)");
-                                                });
+                        ui.set_width(40.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("studio_shelves")
+                            .max_height(height)
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                for (group, tag, description) in Shelf::GROUPS {
+                                    let active = self.hangar.workshop.shelf == group
+                                        && self.hangar.search_query.trim().is_empty();
+                                    let bg = if active {
+                                        Color32::from_rgb(44, 76, 92)
+                                    } else {
+                                        TILE_BG
+                                    };
+                                    let color = if active { KSP_CYAN } else { TEXT_MUTED };
+                                    let btn = egui::Button::new(
+                                        RichText::new(tag)
+                                            .monospace()
+                                            .size(10.0)
+                                            .strong()
+                                            .color(color),
+                                    )
+                                    .fill(bg);
+                                    if ui
+                                        .add_sized([39.0, 29.0], btn)
+                                        .on_hover_text(description)
+                                        .clicked()
+                                    {
+                                        self.hangar.workshop.shelf = group;
+                                        self.hangar.search_query.clear();
+                                    }
+                                }
+                            });
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(196.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("studio_grid", which as u8))
+                            .max_height(height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if parts.is_empty() {
+                                    ui.label(
+                                        RichText::new(if which == Shelf::Starred {
+                                            "Right click a part to save it here."
+                                        } else if which == Shelf::Recent {
+                                            "Pick a part to see it here."
+                                        } else {
+                                            "No matching parts. Try clearing filters."
+                                        })
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                    );
+                                }
+                                for row in parts.chunks(3) {
+                                    ui.horizontal(|ui| {
+                                        for &def in row {
+                                            let enabled = self.career.mode != CareerMode::Career
+                                                || self.career.is_part_unlocked(&def.id);
+                                            let active =
+                                                self.dragging_part_id.as_ref() == Some(&def.id);
+                                            let marked =
+                                                self.hangar.workshop.starred.contains(&def.id);
+                                            let r = ui
+                                                .add_enabled_ui(enabled, |ui| {
+                                                    draw_part_thumbnail(
+                                                        ui,
+                                                        def,
+                                                        60.0,
+                                                        active,
+                                                        self.catalog.revision,
+                                                        marked,
+                                                    )
+                                                    .on_disabled_hover_text(
+                                                        "Unlock in Tech Tree (SCI)",
+                                                    )
+                                                })
+                                                .inner;
+                                            if r.clicked() {
+                                                picked = Some(def.id.clone());
+                                            }
+                                            if r.secondary_clicked() {
+                                                favorite = Some(def.id.clone());
                                             }
                                         }
-                                    }
-                                });
-                            }
-                        });
+                                    });
+                                }
+                            });
                     });
                 });
-
-                if let Some(pid) = picked_part {
-                    if let Some(sub) = self.dragging_subtree.take() {
-                        self.hangar.cancel_subtree_grab(sub);
-                    }
-                    self.hangar.reset_held_rotation();
-                    if self.dragging_part_id.as_deref() == Some(pid.as_str()) {
-                        self.dragging_part_id = None;
-                    } else {
-                        self.dragging_part_id = Some(pid);
-                        self.paw_anchor = None;
-                    }
-                    self.current_snap = None;
-                    self.vab_pick_cache = None;
-                    self.audio.trigger(SoundEvent::UiClick);
-                } else if holding_any {
-                    trash_drop_clicked = ui.input(|i| {
-                        i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|p| ui.max_rect().contains(p))
-                    });
-                }
             });
-        if trash_drop_clicked {
+        if tool != self.hangar.workshop.tool {
+            self.hangar.end_gizmo(true);
+            if let Some(sub) = self.dragging_subtree.take() {
+                self.hangar.cancel_subtree_grab(sub);
+            }
+            self.dragging_part_id = None;
+            self.hangar.reset_held_rotation();
+            self.current_snap = None;
+            self.paw_anchor = None;
+            self.hangar.workshop.tool = tool;
+            self.vab_pick_cache = None;
+        }
+        let save = favorite.is_some() || picked.is_some();
+        if let Some(pid) = favorite {
+            let ids = &mut self.hangar.workshop.starred;
+            if !ids.remove(&pid) {
+                ids.insert(pid);
+            }
+        }
+        if let Some(pid) = picked {
+            if let Some(sub) = self.dragging_subtree.take() {
+                self.hangar.cancel_subtree_grab(sub);
+            }
+            self.hangar.workshop.tool = BuildTool::Place;
+            self.hangar.reset_held_rotation();
+            if self.dragging_part_id.as_ref() == Some(&pid) {
+                self.dragging_part_id = None;
+            } else {
+                self.hangar.workshop.remember(&pid);
+                self.dragging_part_id = Some(pid);
+                self.paw_anchor = None;
+            }
+            self.current_snap = None;
+            self.vab_pick_cache = None;
+            self.audio.trigger(SoundEvent::UiClick);
+        }
+        if save {
+            if let Err(e) = self.hangar.workshop.save(&self.data_dir) {
+                self.toast_message = format!("Cannot save shelf: {e}");
+            }
+        }
+        if trash {
             if let Some(sub) = self.dragging_subtree.take() {
                 self.hangar.discard_subtree(sub);
-            } else {
-                self.dragging_part_id = None;
             }
+            self.dragging_part_id = None;
             self.hangar.reset_held_rotation();
             self.current_snap = None;
             self.vab_pick_cache = None;
@@ -332,7 +550,9 @@ impl OrbitalSimApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("Auto")
-                                .on_hover_text("Auto-assign KSP staging across decouplers & boosters")
+                                .on_hover_text(
+                                    "Auto-assign KSP staging across decouplers & boosters",
+                                )
                                 .clicked()
                             {
                                 auto_stage_clicked = true;
@@ -397,6 +617,9 @@ impl OrbitalSimApp {
                     warn_count,
                     &mut self.engineer_open,
                 );
+                if self.hangar.symmetry_count != prev_sym {
+                    self.hangar.workshop.mirror = false;
+                }
                 if self.hangar.symmetry_count != prev_sym
                     || self.angle_snap != prev_snap
                     || self.show_com != prev_com
@@ -417,12 +640,24 @@ impl OrbitalSimApp {
             self.draw_subassemblies_window(ctx);
         }
 
+        if let Err(e) = self
+            .hangar
+            .save_draft(self.dragging_subtree.as_ref(), false)
+        {
+            self.toast_message = e;
+        }
         // 4. Placement hint pill while holding a new part or detached subtree
         self.draw_vab_placing_hint(ctx, viewport_rect);
 
         // 5. Right-Click Floating Part Action Window (PAW)
         if let Some(anchor) = self.paw_anchor {
-            match draw_part_action_window(ctx, anchor, &mut self.hangar, &self.catalog, &self.career) {
+            match draw_part_action_window(
+                ctx,
+                anchor,
+                &mut self.hangar,
+                &self.catalog,
+                &self.career,
+            ) {
                 PawAction::None => {}
                 PawAction::Changed | PawAction::Duplicated => {
                     self.vab_pick_cache = None;
@@ -656,7 +891,7 @@ impl OrbitalSimApp {
                 Some(s) if s.is_stack_node => "SNAP: Stack Node",
                 Some(s) if s.symmetry_count > 1 => "SNAP: Radial Surface",
                 Some(_) => "SNAP: Surface",
-                None => "Click air to park ghost · Aim at green node to snap",
+                None => "Aim at a socket or click to park",
             };
             let [rx, ry, rz] = self.hangar.held_rotation_deg;
             let tail = if is_subtree {
@@ -664,14 +899,25 @@ impl OrbitalSimApp {
             } else {
                 "[WASD/QE] Rotate · [Space/R] Reset · [X] Sym · [C] Snap · [RMB/Esc] Cancel"
             };
+            let symmetry = match &self.current_snap {
+                Some(s) if s.is_stack_node => format!("{}×",s.symmetry_count),
+                _ if self.hangar.workshop.mirror => "Mirror".to_owned(),
+                _ => format!("{}×", self.hangar.symmetry_count),
+            };
             let hint_text = format!(
-                "{prefix} · {snap_status} · Rot {rx:+.0}/{ry:+.0}/{rz:+.0}° · Sym {}× · {tail}",
-                self.hangar.symmetry_count,
+                "{prefix} · {snap_status} · {symmetry}\n{tail} · {rx:+.0}/{ry:+.0}/{rz:+.0}°"
             );
             let center_x = viewport_rect.center().x;
-            let accent = if self.current_snap.is_some() { KSP_GREEN } else { KSP_AMBER };
+            let accent = if self.current_snap.is_some() {
+                KSP_GREEN
+            } else {
+                KSP_AMBER
+            };
             egui::Area::new(egui::Id::new("ksp_vab_placing_hint"))
-                .fixed_pos(Pos2::new((center_x - 300.0).max(viewport_rect.left() + 8.0), 44.0))
+                .fixed_pos(Pos2::new(
+                    (center_x - 300.0).max(viewport_rect.left() + 8.0),
+                    44.0,
+                ))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::new()
@@ -680,13 +926,22 @@ impl OrbitalSimApp {
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 4))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(hint_text).monospace().size(11.0).color(TEXT_BRIGHT));
+                            ui.set_max_width((viewport_rect.width()-175.0).clamp(185.0,590.0));
+                            ui.label(
+                                egui::RichText::new(hint_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_BRIGHT),
+                            );
                         });
                 });
         } else if let Some(pid) = self.hovered_parked_id {
             let center_x = viewport_rect.center().x;
             egui::Area::new(egui::Id::new("ksp_vab_parked_hint"))
-                .fixed_pos(Pos2::new((center_x - 190.0).max(viewport_rect.left() + 8.0), 44.0))
+                .fixed_pos(Pos2::new(
+                    (center_x - 190.0).max(viewport_rect.left() + 8.0),
+                    44.0,
+                ))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::new()
@@ -696,76 +951,15 @@ impl OrbitalSimApp {
                         .inner_margin(egui::Margin::symmetric(12, 4))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(format!("Parked Ghost #{pid} · [LMB] Pick up · [RMB / Del] Delete"))
-                                    .monospace().size(11.0).color(TEXT_BRIGHT),
+                                egui::RichText::new(format!(
+                                    "Parked Ghost #{pid} · [LMB] Pick up · [RMB / Del] Delete"
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(TEXT_BRIGHT),
                             );
                         });
                 });
         }
     }
-}
-
-fn draw_category_icon_button(ui: &mut egui::Ui, cat: PartCategory, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter_at(rect);
-        let bg = if active {
-            Color32::from_rgb(44, 62, 78)
-        } else if resp.hovered() {
-            TILE_BG_HOVER
-        } else {
-            TILE_BG
-        };
-        let col = if active { KSP_ORANGE_BRIGHT } else { TEXT_BRIGHT };
-        p.rect_filled(rect, CornerRadius::same(4), bg);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(4),
-            Stroke::new(
-                if active { 1.5_f32 } else { 1.0_f32 },
-                if active { KSP_ORANGE_BRIGHT } else { BEZEL_DARK },
-            ),
-            StrokeKind::Inside,
-        );
-
-        let c = rect.center();
-        match cat {
-            PartCategory::Pod => {
-                p.add(egui::Shape::convex_polygon(
-                    vec![Pos2::new(c.x - 4.0, c.y - 7.0), Pos2::new(c.x + 4.0, c.y - 7.0), Pos2::new(c.x + 8.0, c.y + 7.0), Pos2::new(c.x - 8.0, c.y + 7.0)],
-                    Color32::TRANSPARENT, Stroke::new(1.5_f32, col),
-                ));
-                p.circle_filled(Pos2::new(c.x, c.y - 1.0), 2.2, KSP_CYAN);
-            }
-            PartCategory::Tank => {
-                let r = Rect::from_center_size(c, Vec2::new(12.0, 16.0));
-                p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5_f32, col), StrokeKind::Inside);
-                p.line_segment([Pos2::new(r.left() + 1.0, c.y - 2.0), Pos2::new(r.right() - 1.0, c.y - 2.0)], Stroke::new(2.0_f32, KSP_AMBER));
-            }
-            PartCategory::Engine => {
-                p.add(egui::Shape::convex_polygon(
-                    vec![Pos2::new(c.x - 3.0, c.y - 7.0), Pos2::new(c.x + 3.0, c.y - 7.0), Pos2::new(c.x + 7.0, c.y + 3.0), Pos2::new(c.x - 7.0, c.y + 3.0)],
-                    Color32::TRANSPARENT, Stroke::new(1.5_f32, col),
-                ));
-                p.line_segment([Pos2::new(c.x, c.y + 4.0), Pos2::new(c.x, c.y + 9.0)], Stroke::new(2.0_f32, KSP_ORANGE_BRIGHT));
-            }
-            PartCategory::Decoupler => {
-                p.line_segment([Pos2::new(c.x - 7.0, c.y - 3.0), Pos2::new(c.x + 7.0, c.y - 3.0)], Stroke::new(2.2_f32, KSP_AMBER));
-                p.line_segment([Pos2::new(c.x - 7.0, c.y + 3.0), Pos2::new(c.x + 7.0, c.y + 3.0)], Stroke::new(2.2_f32, col));
-                p.line_segment([Pos2::new(c.x, c.y - 9.0), Pos2::new(c.x, c.y - 4.5)], Stroke::new(1.4_f32, KSP_AMBER));
-            }
-            PartCategory::Aero => {
-                p.add(egui::Shape::convex_polygon(
-                    vec![Pos2::new(c.x - 6.0, c.y - 7.0), Pos2::new(c.x - 1.0, c.y - 7.0), Pos2::new(c.x + 7.0, c.y + 6.0), Pos2::new(c.x - 6.0, c.y + 6.0)],
-                    Color32::TRANSPARENT, Stroke::new(1.5_f32, col),
-                ));
-            }
-            PartCategory::Utility => {
-                p.circle_stroke(Pos2::new(c.x, c.y - 2.0), 6.0, Stroke::new(1.5_f32, col));
-                p.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x, c.y + 8.0)], Stroke::new(1.2_f32, KSP_GREEN));
-                p.line_segment([Pos2::new(c.x + 5.0, c.y), Pos2::new(c.x, c.y + 8.0)], Stroke::new(1.2_f32, KSP_GREEN));
-            }
-        }
-    }
-    resp.on_hover_text(cat.label())
 }

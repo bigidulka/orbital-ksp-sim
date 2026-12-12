@@ -2,9 +2,17 @@
 
 Clean-room, 100% data-driven KSP-class rocket building & spaceflight simulator written in Rust.
 
+## Flight preview
+
+Run `./target/release/sim_app --demo --no-vsync` for the live tour. F6 starts the tour from an existing session. Esc restores it. Enter takes the controls in a practice session, then F6 returns to your own flight. Omit `--demo` for free assembly. Saves remain under `data/saves/`.
+
+[Flight guide](docs/FLIGHT_GUIDE.md) · [Roadmap](ROADMAP.md) · [Open work](docs/BACKLOG.md) · [Measurements](docs/BENCHMARKS.md)
+
 ## Architecture
 
-3-crate Cargo workspace with strict separation of concerns:
+4-crate Cargo workspace with strict separation of concerns:
+
+- **`crates/sim_audio`**: Procedural sound synthesis and audio mixing.
 
 - **`crates/sim_data`**: Pure `serde`/`toml` schema, validator, and lock-free `Arc<GameCatalog>` loader with live hot-reload. Zero physics or graphics dependencies.
 - **`crates/sim_core`**: Deterministic `f64` (`glam::DVec3` / `DQuat`) orbital & atmospheric physics kernel with zero UI/graphics dependencies:
@@ -16,7 +24,7 @@ Clean-room, 100% data-driven KSP-class rocket building & spaceflight simulator w
   - PID-tuned SAS (`OFF`, `HOLD`, `PROGRADE`, `RETROGRADE`, `RADIAL OUT`, `NORMAL`), TVG engine gimbal + reaction wheels + aero fin authority, plus 1-click Gravity-Turn Ascent Autopilot.
   - Live osculating conic elements (`Ap`, `Pe`, `e`, `i`, `a`, `T`, `T-to-Ap/Pe`) and 192-point Keplerian ellipse sampling.
 - **`crates/sim_app`**: Native Rust GPU application (`eframe` + `egui` + `glow` OpenGL 3.3+ custom 3D renderer via `egui::PaintCallback`) featuring:
-  1. **Hangar / VAB**: Part catalog from `data/parts/*.toml`, Top/Bottom/Radial attach with `1×..4×` symmetry, live 3D CoM/CoP markers, stage-by-stage Δv/TWR/mass breakdown, staging editor, save/load TOML blueprints, and live TOML hot-reload.
+  1. **Hangar / VAB**: Part catalog from `data/parts/*.toml`, Top/Bottom/Radial attach with `1×..8×` symmetry, live 3D CoM/CoP markers, stage-by-stage Δv/TWR/mass breakdown, staging editor, save/load TOML blueprints, and live TOML hot-reload.
   2. **Launchpad & 3D Flight**: Floating-origin `f64`-backed 3D rendering, planet curvature, sky-to-space atmospheric scattering transition, animated pressure-expanding engine exhaust plumes, staging debris, aeroheating glow, artificial-horizon Navball, and mission HUD.
   3. **Orbital Map View (`M`)**: Full planet + atmosphere shell + Moon (`Selene`) + analytical Keplerian orbit ellipse with projected `Ap`, `Pe`, and vessel badges.
 

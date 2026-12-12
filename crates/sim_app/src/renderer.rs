@@ -697,6 +697,7 @@ impl ShadowMap {
 /// Runtime graphics quality & post-processing settings for `GlSceneRenderer`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraphicsSettings {
+    pub render_scale:f32,
     pub msaa_samples: i32,     // 2 or 4 (default 4)
     pub shadows_enabled: bool, // default true
     pub ssao_enabled: bool,    // default true
@@ -706,6 +707,7 @@ pub struct GraphicsSettings {
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
+            render_scale:1.0,
             msaa_samples: 4,
             shadows_enabled: true,
             ssao_enabled: true,
@@ -721,6 +723,7 @@ impl Default for GraphicsSettings {
 /// - Procedural tri-planar aerospace PBR surface micro-detail (panel seams, rivets, brushed steel, cryo-foam)
 /// - GPU-accelerated photorealistic procedural 3D Earth, local terrain clipmap, Rayleigh/Mie atmosphere & starfield
 pub struct GlSceneRenderer {
+    timers:PassTimers,
     planet_gfx: PlanetGfx,
     instanced_gfx: InstancedPartGfx,
     /// Resized-tank meshes uploaded since the last eviction.
@@ -746,7 +749,49 @@ pub struct GlSceneRenderer {
     graphics_settings: Cell<GraphicsSettings>,
 }
 
+// Non-blocking TIME_ELAPSED ring. Only read an older query after the driver
+// reports completion. A busy GPU drops that sample instead of stalling the frame.
+struct PassTimers {
+    ring: [[Option<glow::Query>;3];5],
+    cursor: Cell<usize>,
+    ready: Cell<[bool;5]>,
+    measuring: Cell<bool>,
+    elapsed_us: Cell<[f64;3]>,
+}
+impl PassTimers {
+    unsafe fn new(gl:&glow::Context)->Self {
+        Self{ring:std::array::from_fn(|_| std::array::from_fn(|_|gl.create_query().ok())),
+            cursor:Cell::new(0),ready:Cell::new([false;5]),measuring:Cell::new(false),elapsed_us:Cell::new([0.;3])}
+    }
+    unsafe fn start(&self,gl:&glow::Context){
+        let idx=(self.cursor.get()+1)%self.ring.len();
+        self.cursor.set(idx);
+        let [Some(a),Some(b),Some(c)]=self.ring[idx] else {return};
+        if self.ready.get()[idx] {
+            if gl.get_query_parameter_u32(c,glow::QUERY_RESULT_AVAILABLE)==0 {return;}
+            self.elapsed_us.set([a,b,c].map(|q| f64::from(gl.get_query_parameter_u32(q,glow::QUERY_RESULT))/1000.));
+        }
+        self.measuring.set(true);
+        gl.begin_query(glow::TIME_ELAPSED,a);
+    }
+    unsafe fn next(&self,gl:&glow::Context,pass:usize){
+        if !self.measuring.get(){return;}
+        gl.end_query(glow::TIME_ELAPSED);
+        let idx=self.cursor.get();
+        if pass==3 {
+            self.measuring.set(false);
+            let mut ready=self.ready.get();ready[idx]=true;self.ready.set(ready);
+        } else {
+            gl.begin_query(glow::TIME_ELAPSED,self.ring[idx][pass].unwrap());
+        }
+    }
+    unsafe fn destroy(&self,gl:&glow::Context){
+        for &q in self.ring.iter().flatten().flatten(){gl.delete_query(q);}
+    }
+}
+
 impl GlSceneRenderer {
+    pub fn gpu_us(&self)->[f64;3]{self.timers.elapsed_us.get()}
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let planet_gfx = PlanetGfx::new(gl)?;
@@ -844,7 +889,7 @@ impl GlSceneRenderer {
                 line_vbo_cap: Cell::new(0),
                 engine_light_override: Cell::new(None),
                 plasma_params: Cell::new(PlasmaRenderParams::default()),
-                graphics_settings: Cell::new(GraphicsSettings::default()),
+                timers:PassTimers::new(gl),graphics_settings: Cell::new(GraphicsSettings::default()),
             })
         }
     }
@@ -870,6 +915,7 @@ impl GlSceneRenderer {
     #[allow(dead_code)]
     pub fn set_graphics_settings(&self, s: GraphicsSettings) {
         self.graphics_settings.set(GraphicsSettings {
+            render_scale:s.render_scale.clamp(0.85,1.0),
             msaa_samples: s.msaa_samples.clamp(1, 4),
             shadows_enabled: s.shadows_enabled,
             ssao_enabled: s.ssao_enabled,
@@ -988,6 +1034,7 @@ impl GlSceneRenderer {
         viewport_override: Option<([i32; 4], [i32; 4], bool)>,
     ) {
         unsafe {
+            self.timers.start(gl);
             let vp = scene.view_proj.to_cols_array();
             // Set explicitly by the map params builders. Never infer it from `planet.radius`: the flight
             // view shrinks far planets (Terran beyond ~10,000 km drops below 50 km).
@@ -1034,7 +1081,7 @@ impl GlSceneRenderer {
             let settings = self.graphics_settings.get();
             let saved_frame =
                 self.post_fx
-                    .begin_hdr_pass(gl, viewport_override, settings.msaa_samples);
+                    .begin_hdr_pass(gl, viewport_override, settings.msaa_samples,settings.render_scale);
             let deep_orbit = planet.enabled && !is_map_mode && planet.altitude_norm > 0.85;
             let skip_deep_orbit_shadow =
                 deep_orbit && !has_instanced && scene.solid_vertices.len() < 600;
@@ -1106,6 +1153,7 @@ impl GlSceneRenderer {
                 }
             }
 
+            self.timers.next(gl,1);
             self.paint_main_and_post(
                 gl,
                 scene,
@@ -1120,6 +1168,7 @@ impl GlSceneRenderer {
                 shadow_active,
                 &saved_frame,
             );
+            self.timers.next(gl,3);
             self.instanced_gfx.end_frame();
         }
     }
@@ -1530,7 +1579,7 @@ impl GlSceneRenderer {
         let bloom_scale = settings.bloom_scale.clamp(0.0, 1.5);
         let bloom_strength = (if is_map_mode { 0.24 } else { 0.34 }) * bloom_scale;
         let vignette_strength = if is_map_mode { 0.08 } else { 0.14 };
-        let skip_fxaa_cas = is_map_mode;
+        let skip_fxaa_cas = is_map_mode || settings.msaa_samples == 1;
         // Smart SSAO gating: skip when disabled in GraphicsSettings, in Map mode (all 11 bodies!),
         // OR distant high-orbit views (`altitude_norm > 0.7 && cam_dist > 110m`) where SSAO already outputs 1.0!
         let cam_dist = scene.camera_pos.length();
@@ -1545,6 +1594,7 @@ impl GlSceneRenderer {
             0.42 // crisp contact occlusion on rocket interstages & launchpad
         };
         let (near_plane, far_plane) = (scene.near_plane.max(0.05), scene.far_plane.max(10.0));
+        self.timers.next(gl,2);
         self.post_fx.end_hdr_and_composite(
             gl,
             saved_frame,
@@ -1575,6 +1625,7 @@ impl GlSceneRenderer {
         self.planet_gfx.destroy(gl);
         self.instanced_gfx.destroy(gl);
         self.particles_gfx.destroy(gl);
+        unsafe{self.timers.destroy(gl);}
         self.post_fx.destroy(gl);
         unsafe {
             if let Some(sm) = &self.shadow_map {

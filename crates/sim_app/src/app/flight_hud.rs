@@ -11,7 +11,7 @@ use eframe::egui;
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Vec2};
 use glam::DVec3;
 use sim_audio::SoundEvent;
-use sim_core::{FlightEventKind, RuntimePart, SasMode, SimWorld, StageDeltaV, WarpMode};
+use sim_core::{RuntimePart, SasMode, SimWorld, StageDeltaV, WarpMode};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -87,8 +87,11 @@ impl OrbitalSimApp {
 
         let mut staged_now = false;
         let mut ui_clicked = false;
+        let mut request_save=false;
+        let mut revert_to_vab=false;
         let mut revert_to_pad = false;
         let mut go_to_vab = false;
+        let mut recover=false;let mut analyze_req=false;
         let mut toggle_map = false;
         let mut plant_flag_req = false;
         let mut run_science_req = false;
@@ -317,9 +320,9 @@ impl OrbitalSimApp {
                                 }
                                 ui.separator();
                                 if draw_toolbar_icon(ui, "F5", false, KSP_GREEN, "Quicksave Flight State [F5]").clicked()
-                                    && world.quicksave_to_path(&self.quicksave_path).is_ok()
+
                                 {
-                                    world.record_event(FlightEventKind::Stage, format!("Quicksaved (F5) at T+{:.0}s", world.mission_time_s));
+                                    request_save=true;
                                     ui_clicked = true;
                                 }
                                 if draw_toolbar_icon(ui, "PAD", false, KSP_ORANGE_BRIGHT, "Revert to Launchpad").clicked() { revert_to_pad = true; }
@@ -418,6 +421,7 @@ impl OrbitalSimApp {
                     &mut self.show_fleet_docking,
                     &mut plant_flag_req,
                     &mut run_science_req,
+                    &mut analyze_req,
                     &mut ui_clicked,
                     &mut new_toast,
                 );
@@ -658,7 +662,8 @@ impl OrbitalSimApp {
                 &mut self.mission_summary_open,
                 &mut self.mission_summary_dismissed,
                 &mut revert_to_pad,
-                &mut go_to_vab,
+                &mut revert_to_vab,
+                &mut recover,
                 &mut ui_clicked,
             );
         }
@@ -669,6 +674,11 @@ impl OrbitalSimApp {
         if cycle_hud { self.cycle_hud_mode(); }
         if plant_flag_req { self.plant_surface_flag_now(); }
         if run_science_req { self.run_all_onboard_science(); }
+        if analyze_req {
+            self.toast_message=self.world.as_mut().unwrap().analyze_surface_samples(&mut self.career).unwrap_or_else(|e|e);
+            self.save_career();
+        }
+        if recover {self.toast_message=self.recover_vehicle().unwrap_or_else(|e|e);}
         if let Some(dir) = cycle_focus_dir { self.cycle_map_focus(dir); }
         else if let Some(target_opt) = focus_change { self.set_map_focus(target_opt); }
         if staged_now || ui_clicked { self.audio.trigger(SoundEvent::UiClick); }
@@ -680,7 +690,9 @@ impl OrbitalSimApp {
             };
             self.audio.trigger(SoundEvent::UiClick);
         }
-        if revert_to_pad { self.launch_current_vessel(); }
+        if request_save {self.trigger_quicksave();}
+        if revert_to_pad { self.revert(true); }
+        if revert_to_vab { self.revert(false); }
         if go_to_vab {
             self.scene = AppScene::Hangar;
             self.audio.trigger(SoundEvent::UiClick);

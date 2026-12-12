@@ -1,0 +1,472 @@
+[[contracts]]
+id = "first_launch"
+program = "First flights"
+title = "First Liftoff"
+description = "Fly above 500 m on Terran."
+kind = "altitude"
+bodies = ["terran"]
+reward_funds = 15000.0
+reward_science = 15.0
+threshold = 500.0
+
+[[contracts]]
+id = "escape_atmo"
+program = "First flights"
+title = "Cross the Karman Line"
+description = "Leave the 70 km Terran atmosphere."
+kind = "altitude"
+bodies = ["terran"]
+reward_funds = 30000.0
+reward_science = 30.0
+threshold = 70000.0
+
+[[contracts]]
+id = "stable_orbit"
+program = "First flights"
+title = "Stable Terran Orbit"
+description = "Establish a closed orbit with periapsis above 70 km."
+kind = "orbit"
+bodies = ["terran"]
+reward_funds = 75000.0
+reward_science = 60.0
+threshold = 70000.0
+
+[[contracts]]
+id = "selene_soi"
+program = "Lunar exploration"
+title = "Selene Encounter"
+description = "Enter the sphere of influence of Selene."
+kind = "visit"
+bodies = ["selene"]
+reward_funds = 120000.0
+reward_science = 100.0
+
+[[contracts]]
+id = "selene_land"
+program = "Lunar exploration"
+title = "First Moon Landing"
+description = "Touch down intact on Selene."
+kind = "land"
+bodies = ["selene"]
+reward_funds = 250000.0
+reward_science = 180.0
+
+[[contracts]]
+id = "glacies_visit"
+program = "Lunar exploration"
+title = "Far Moon"
+description = "Reach Glacies beyond the orbit of Selene."
+kind = "visit"
+bodies = ["glacies"]
+reward_funds = 180000.0
+reward_science = 140.0
+
+[[contracts]]
+id = "ares_transfer"
+program = "Planetary exploration"
+title = "Red Planet"
+description = "Enter the sphere of influence of Ares."
+kind = "visit"
+bodies = ["ares"]
+reward_funds = 400000.0
+reward_science = 280.0
+
+[[contracts]]
+id = "jovian_expedition"
+program = "Planetary exploration"
+title = "Jovian Expedition"
+description = "Reach Jovian, Thalassa or Cryon."
+kind = "visit"
+bodies = ["jovian", "thalassa", "cryon"]
+reward_funds = 700000.0
+reward_science = 450.0
+
+[[contracts]]
+id = "selene_orbit"
+program = "Lunar exploration"
+title = "Selene Survey Orbit"
+description = "Establish a closed orbit above 15 km at periapsis."
+kind = "orbit"
+bodies = ["selene"]
+reward_funds = 155000.0
+reward_science = 90.0
+threshold = 15000.0
+
+[[contracts]]
+id = "glacies_land"
+program = "Lunar exploration"
+title = "Frost Line"
+description = "Touch down safely on Glacies."
+kind = "land"
+bodies = ["glacies"]
+reward_funds = 220000.0
+reward_science = 115.0
+
+[[contracts]]
+id = "ares_land"
+program = "Planetary exploration"
+title = "Rust and Dust"
+description = "Touch down safely on Ares."
+kind = "land"
+bodies = ["ares"]
+reward_funds = 325000.0
+reward_science = 185.0
+
+[[contracts]]
+id = "deimos_visit"
+program = "Planetary exploration"
+title = "Dark Companion"
+description = "Reach the sphere of influence of Deimos."
+kind = "visit"
+bodies = ["deimos"]
+reward_funds = 285000.0
+reward_science = 160.0
+
+[[contracts]]
+id = "cythera_orbit"
+program = "Planetary exploration"
+title = "Ultraviolet Sky"
+description = "Keep periapsis above 180 km in a closed Cythera orbit."
+kind = "orbit"
+bodies = ["cythera"]
+reward_funds = 390000.0
+reward_science = 220.0
+threshold = 180000.0
+
+[[contracts]]
+id = "pyros_visit"
+program = "Planetary exploration"
+title = "Inner Frontier"
+description = "Fly into the sphere of influence of Pyros."
+kind = "visit"
+bodies = ["pyros"]
+reward_funds = 425000.0
+reward_science = 245.0
+
+[[contracts]]
+id = "cryon_land"
+program = "Planetary exploration"
+title = "Ice Survey"
+description = "Touch down safely on Cryon."
+kind = "land"
+bodies = ["cryon"]
+reward_funds = 670000.0
+reward_science = 340.0
+
+[[contracts]]
+id = "thalassa_land"
+program = "Planetary exploration"
+title = "Tidal Station"
+description = "Land or splash down safely on Thalassa."
+kind = "land"
+bodies = ["thalassa"]
+reward_funds = 705000.0
+reward_science = 385.0
+
+[[contracts]]
+id = "sound_barrier"
+program = "First flights"
+title = "Through Sound"
+description = "Exceed Mach 1 in the atmosphere of Terran."
+kind = "mach"
+bodies = ["terran"]
+reward_funds = 14000.0
+reward_science = 8.0
+threshold = 1.0
+
+[[contracts]]
+id = "hypersonic"
+program = "First flights"
+title = "Hot Air"
+description = "Exceed Mach 5 in the atmosphere of Terran."
+kind = "mach"
+bodies = ["terran"]
+reward_funds = 28000.0
+reward_science = 13.0
+threshold = 5.0
+
+[[contracts]]
+id = "chute_trial"
+program = "First flights"
+title = "Canopy Trial"
+description = "Open a parachute to at least 90% in flight."
+kind = "parachute"
+bodies = ["terran"]
+reward_funds = 12000.0
+reward_science = 9.0
+threshold = 0.9
+
+[[contracts]]
+id = "return_home"
+program = "First flights"
+title = "Back on the Ground"
+description = "Return intact to Terran after reaching space on this flight."
+kind = "return_space"
+bodies = ["terran"]
+reward_funds = 45000.0
+reward_science = 28.0
+
+[[contracts]]
+id = "water_return"
+program = "First flights"
+title = "Blue Water"
+description = "Splash down on Terran after reaching space."
+kind = "splash_space"
+bodies = ["terran"]
+reward_funds = 60000.0
+reward_science = 32.0
+
+[[contracts]]
+id = "staged_climb"
+program = "First flights"
+title = "Relay Ignition"
+description = "Reach 30 km after firing at least two stages."
+kind = "stage_climb"
+bodies = ["terran"]
+reward_funds = 21000.0
+reward_science = 15.0
+threshold = 30000.0
+
+[[contracts]]
+id = "precise_orbit"
+program = "Orbit operations"
+title = "Circular Survey"
+description = "Hold a Terran orbit above the atmosphere with eccentricity under 0.02."
+kind = "circular"
+bodies = ["terran"]
+reward_funds = 80000.0
+reward_science = 35.0
+threshold = 0.02
+
+[[contracts]]
+id = "high_orbit"
+program = "Orbit operations"
+title = "High Watch"
+description = "Maintain a closed orbit with periapsis above 300 km."
+kind = "orbit"
+bodies = ["terran"]
+reward_funds = 85000.0
+reward_science = 40.0
+threshold = 300000.0
+
+[[contracts]]
+id = "sunlight"
+program = "Orbit operations"
+title = "Energy Positive"
+description = "Generate net positive power in Terran orbit with deployed solar arrays."
+kind = "solar"
+bodies = ["terran"]
+reward_funds = 52000.0
+reward_science = 22.0
+
+[[contracts]]
+id = "darkness"
+program = "Orbit operations"
+title = "Eclipse Patrol"
+description = "Fly through eclipse in Terran orbit with at least half the battery left."
+kind = "eclipse"
+bodies = ["terran"]
+reward_funds = 48000.0
+reward_science = 19.0
+threshold = 0.5
+
+[[contracts]]
+id = "uncrewed"
+program = "Orbit operations"
+title = "Quiet Observer"
+description = "Place an autonomous probe in stable Terran orbit."
+kind = "probe"
+bodies = ["terran"]
+reward_funds = 45000.0
+reward_science = 24.0
+
+[[contracts]]
+id = "station_orbit"
+program = "Orbit operations"
+title = "Open Laboratory"
+description = "Deliver a Haven laboratory to a stable orbit of Terran."
+kind = "part_orbit"
+bodies = ["terran"]
+reward_funds = 112000.0
+reward_science = 54.0
+part = "pod_habitat"
+
+[[contracts]]
+id = "rendezvous"
+program = "Orbit operations"
+title = "Close Formation"
+description = "Approach a non-EVA target in Terran orbit within 100 m at less than 2 m/s."
+kind = "rendezvous"
+bodies = ["terran"]
+reward_funds = 79000.0
+reward_science = 36.0
+threshold = 100.0
+
+[[contracts]]
+id = "station_dock"
+program = "Orbit operations"
+title = "Linked Up"
+description = "Complete a docking in stable Terran orbit."
+kind = "docked"
+bodies = ["terran"]
+reward_funds = 125000.0
+reward_science = 58.0
+
+[[contracts]]
+id = "spacewalk"
+program = "Orbit operations"
+title = "Outside the Hull"
+description = "Perform an EVA in stable Terran orbit."
+kind = "eva_orbit"
+bodies = ["terran"]
+reward_funds = 65000.0
+reward_science = 29.0
+
+[[contracts]]
+id = "selene_eva"
+program = "Lunar exploration"
+title = "First Footprint"
+description = "Step onto Selene in an EVA suit."
+kind = "eva_land"
+bodies = ["selene"]
+reward_funds = 110000.0
+reward_science = 51.0
+
+[[contracts]]
+id = "selene_flag"
+program = "Lunar exploration"
+title = "Tranquil Base"
+description = "Plant a flag on Selene."
+kind = "flag"
+bodies = ["selene"]
+reward_funds = 78000.0
+reward_science = 30.0
+
+[[contracts]]
+id = "glacies_orbit"
+program = "Lunar exploration"
+title = "Ice Mapping"
+description = "Orbit Glacies with a periapsis above 12 km."
+kind = "orbit"
+bodies = ["glacies"]
+reward_funds = 137000.0
+reward_science = 54.0
+threshold = 12000.0
+
+[[contracts]]
+id = "lunar_dock"
+program = "Lunar exploration"
+title = "Two Ships, One Moon"
+description = "Dock two craft while in orbit around Selene."
+kind = "docked"
+bodies = ["selene"]
+reward_funds = 160000.0
+reward_science = 75.0
+
+[[contracts]]
+id = "survey_barometer"
+program = "Field science"
+title = "Weather Balloon"
+description = "Collect a thermal report in the lower atmosphere."
+kind = "report"
+bodies = ["terran"]
+reward_funds = 12000.0
+reward_science = 6.0
+experiment = "thermo_baro"
+situation = "FlyingLow"
+
+[[contracts]]
+id = "survey_radio"
+program = "Field science"
+title = "Terrestrial Radio"
+description = "Record plasma waves from low space over Terran."
+kind = "report"
+bodies = ["terran"]
+reward_funds = 27000.0
+reward_science = 10.0
+experiment = "plasma_waves"
+situation = "SpaceLow"
+
+[[contracts]]
+id = "survey_cartography"
+program = "Field science"
+title = "Near Side"
+description = "Take an optical image of Selene from low space."
+kind = "report"
+bodies = ["selene"]
+reward_funds = 82000.0
+reward_science = 32.0
+experiment = "camera"
+situation = "SpaceLow"
+
+[[contracts]]
+id = "survey_field"
+program = "Field science"
+title = "Local Magnetism"
+description = "Measure the magnetic field on the surface of Selene."
+kind = "report"
+bodies = ["selene"]
+reward_funds = 92000.0
+reward_science = 38.0
+experiment = "magnetometer"
+situation = "Landed"
+
+[[contracts]]
+id = "survey_ice"
+program = "Field science"
+title = "Water Ice"
+description = "Take a spectrum on the surface of Glacies."
+kind = "report"
+bodies = ["glacies"]
+reward_funds = 108000.0
+reward_science = 39.0
+experiment = "spectrometer"
+situation = "Landed"
+
+[[contracts]]
+id = "survey_dust"
+program = "Field science"
+title = "Dust Storm"
+description = "Collect dust in the lower atmosphere of Ares."
+kind = "report"
+bodies = ["ares"]
+reward_funds = 136000.0
+reward_science = 42.0
+experiment = "dust"
+situation = "FlyingLow"
+
+[[contracts]]
+id = "survey_gravity"
+program = "Field science"
+title = "Low Gravity"
+description = "Collect gravity readings on the surface of Deimos."
+kind = "report"
+bodies = ["deimos"]
+reward_funds = 193000.0
+reward_science = 54.0
+experiment = "gravimeter"
+situation = "Landed"
+
+[[contracts]]
+id = "survey_radio_outer"
+program = "Field science"
+title = "Gas Giant Survey"
+description = "Map the microwave background from high space over Jovian."
+kind = "report"
+bodies = ["jovian"]
+reward_funds = 231000.0
+reward_science = 82.0
+experiment = "microwave_map"
+situation = "SpaceHigh"
+
+[[contracts]]
+id = "survey_orbital_lab"
+program = "Field science"
+title = "Habitat Study"
+description = "Conduct a microgravity experiment at a low Terran orbital altitude."
+kind = "report"
+bodies = ["terran"]
+reward_funds = 103000.0
+reward_science = 37.0
+experiment = "habitat_lab"
+situation = "SpaceLow"

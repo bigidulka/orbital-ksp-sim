@@ -28,9 +28,10 @@ fn collect_onboard_experiments(world: &SimWorld) -> Vec<(String, String, f64)> {
     let mut has_cmd = false;
     for part in &world.vessel.parts {
         if let Some(def) = world.catalog.part(&part.part_id) {
-            has_cmd |= def.has_command();
+            has_cmd |= def.has_command() && world.universe.active_vessel().is_some_and(|v|!v.runtime.crew.is_empty() && v.runtime.eva_parent.is_none());
             for m in &def.modules {
                 if let PartModule::Science { experiment_id, base_value } = m {
+                    if !world.power_state.powered {continue;}
                     if !exps.iter().any(|(id, _, _)| id == experiment_id) {
                         exps.push((experiment_id.clone(), def.name.clone(), *base_value));
                     }
@@ -45,12 +46,16 @@ fn collect_onboard_experiments(world: &SimWorld) -> Vec<(String, String, f64)> {
 }
 
 impl OrbitalSimApp {
-    /// Save `self.career` atomically to `<data_dir>/saves/career.toml`.
+    /// Save to the active campaign or sandbox profile.
     pub(super) fn save_career(&mut self) {
-        let path = self.data_dir.join("saves").join("career.toml");
-        if let Err(e) = self.career.save_atomic(&path) {
-            self.toast_message = format!("Career save error: {e}");
-        }
+        if self.tour_return.is_some() || self.demo.is_some(){ return; }
+        let dir=self.data_dir.join("saves");
+        let (file,name)=if self.career.mode==CareerMode::Career {("campaign.toml","career")}else{("sandbox.toml","sandbox")};
+        let result=self.career.save_atomic(&dir.join(file)).and_then(|()|{
+            let temp=dir.join(format!(".active-profile.{}",std::process::id()));
+            std::fs::write(&temp,name).and_then(|_|std::fs::rename(temp,dir.join("active-profile"))).map_err(|e|e.to_string())
+        });
+        if let Err(e)=result {self.toast_message=format!("Save error: {e}");}
     }
 
     /// Run all onboard science experiments + Crew Report at the active vessel's location.
@@ -144,7 +149,7 @@ impl OrbitalSimApp {
                     ui.selectable_value(&mut tab, CareerTab::FlagsMode, "Flags & Mode");
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().id_salt("ksp_career_tab_scroll").auto_shrink([false, false]).show(ui, |ui| match tab {
+                egui::ScrollArea::vertical().id_salt(("ksp_career_tab_scroll", tab as u8)).auto_shrink([false, false]).show(ui, |ui| match tab {
                     CareerTab::Science => self.draw_science_tab(ui, &mut run_all, &mut run_single),
                     CareerTab::Contracts => self.draw_contracts_tab(ui),
                     CareerTab::TechTree => self.draw_tech_tree_tab(ui, &mut unlock_id),
@@ -183,7 +188,7 @@ impl OrbitalSimApp {
             }
         }
         if let Some(new_mode) = mode_change {
-            self.career.mode = new_mode;
+            self.set_mode(new_mode);
             self.ui_settings.career_mode = new_mode == CareerMode::Career;
             self.save_career();
             self.audio.trigger(SoundEvent::UiClick);
@@ -259,52 +264,252 @@ impl OrbitalSimApp {
     }
 
     fn draw_contracts_tab(&self, ui: &mut egui::Ui) {
-        let done_n = self.career.contracts.iter().filter(|c| c.completed).count();
-        ui.label(egui::RichText::new(format!("Milestone Contracts: {done_n} / {}", self.career.contracts.len())).strong().color(KSP_AMBER));
-        ui.add_space(4.0);
-        for c in &self.career.contracts {
-            egui::Frame::new().fill(TILE_BG).stroke(Stroke::new(1.0_f32, if c.completed { KSP_GREEN } else { BEZEL_DARK })).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (badge, bcol) = if c.completed { ("✓ DONE", KSP_GREEN) } else { ("ACTIVE", KSP_AMBER) };
-                    ui.label(egui::RichText::new(badge).monospace().strong().size(9.5).color(bcol));
-                    ui.label(egui::RichText::new(&c.title).strong().color(TEXT_BRIGHT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("+{:.0} Sci · +${:.0}k", c.reward_science, c.reward_funds / 1000.0)).monospace().size(9.5).color(KSP_CYAN));
+        let jobs = &self.career.contracts;
+        let done_n = jobs.iter().filter(|c| c.completed).count();
+        let sandbox = self.career.mode == CareerMode::Sandbox;
+        let key = ui.id().with("contract_filters");
+        let (mut program, mut open_only) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(String, bool)>(key))
+            .unwrap_or_default();
+        let programs: std::collections::BTreeSet<_> =
+            jobs.iter().map(|c| c.program.as_str()).collect();
+        if !programs.contains(program.as_str()) {
+            program.clear();
+        }
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("contract_program")
+                .selected_text(if program.is_empty() {
+                    "All programs"
+                } else {
+                    program.as_str()
+                })
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut program, String::new(), "All programs");
+                    for name in programs {
+                        ui.selectable_value(&mut program, name.to_owned(), name);
+                    }
+                });
+            ui.checkbox(&mut open_only, "Open only");
+            ui.label(
+                egui::RichText::new(format!("{done_n} / {} done", jobs.len()))
+                    .small()
+                    .color(KSP_GREEN),
+            );
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(key, (program.clone(), open_only)));
+        if sandbox {
+            ui.label(
+                egui::RichText::new("Preview only. Switch to Career to earn rewards.")
+                    .small()
+                    .color(KSP_AMBER),
+            );
+        }
+        let mut count = 0;
+        for c in jobs.iter().filter(|c| {
+            (!open_only || !c.completed) && (program.is_empty() || program == c.program)
+        }) {
+            count += 1;
+            let locations = c
+                .bodies
+                .iter()
+                .map(|id| {
+                    self.catalog
+                        .body(id)
+                        .map_or(id.as_str(), |b| b.name.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let here = self
+                .world
+                .as_ref()
+                .is_some_and(|w| c.bodies.contains(&w.body_id));
+            let (badge, color) = if c.completed {
+                ("DONE", KSP_GREEN)
+            } else if sandbox {
+                ("PREVIEW", TEXT_MUTED)
+            } else if here {
+                ("LOCAL", KSP_CYAN)
+            } else {
+                ("OPEN", KSP_AMBER)
+            };
+            egui::Frame::new()
+                .fill(TILE_BG)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if c.completed { KSP_GREEN } else { BEZEL_DARK },
+                ))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(badge)
+                                .monospace()
+                                .strong()
+                                .size(9.5)
+                                .color(color),
+                        );
+                        ui.label(egui::RichText::new(&c.title).strong().color(TEXT_BRIGHT));
+                    });
+                    ui.label(
+                        egui::RichText::new(&c.description)
+                            .small()
+                            .color(TEXT_BRIGHT),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(locations).small().color(TEXT_MUTED));
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{:.0} Sci   ${:.0}k",
+                                c.reward_science,
+                                c.reward_funds / 1000.0
+                            ))
+                            .monospace()
+                            .size(10.)
+                            .color(KSP_CYAN),
+                        );
                     });
                 });
-                ui.label(egui::RichText::new(&c.description).small().color(TEXT_MUTED));
-            });
             ui.add_space(3.0);
+        }
+        if count == 0 {
+            ui.label("No contracts match the selected filters.");
         }
     }
 
     fn draw_tech_tree_tab(&self, ui: &mut egui::Ui, unlock_id: &mut Option<String>) {
-        if self.career.mode == CareerMode::Sandbox {
-            ui.label(egui::RichText::new("Sandbox active: all VAB parts unlocked. Switch to Career for tech gating.").small().color(KSP_AMBER));
-            ui.add_space(4.0);
+        let sandbox = self.career.mode == CareerMode::Sandbox;
+        let tree = &self.career.tech_tree;
+        let key = ui.id().with("research_filters");
+        let (mut query, mut researchable) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(String, bool)>(key))
+            .unwrap_or_default();
+        if sandbox {
+            ui.label(
+                egui::RichText::new(
+                    "All parts are available in Sandbox. Research is recorded in Career.",
+                )
+                .small()
+                .color(KSP_AMBER),
+            );
         }
-        for node in &self.career.tech_tree {
-            let prev_ok = node.tier == 0 || self.career.tech_tree.iter().any(|n| n.tier == node.tier - 1 && n.unlocked);
-            let can_buy = !node.unlocked && prev_ok && self.career.science_points + 1e-6 >= node.cost_science;
-            let border = if node.unlocked { KSP_GREEN } else if can_buy { KSP_CYAN } else { BEZEL_DARK };
-            egui::Frame::new().fill(TILE_BG).stroke(Stroke::new(1.0_f32, border)).corner_radius(CornerRadius::same(5)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("T{}", node.tier)).monospace().strong().color(KSP_ORANGE_BRIGHT));
-                    ui.label(egui::RichText::new(&node.title).strong().color(TEXT_BRIGHT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .desired_width(146.)
+                    .hint_text("Find part or technology"),
+            );
+            ui.checkbox(&mut researchable, "Next steps");
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} / {}",
+                    tree.iter().filter(|n| n.unlocked).count(),
+                    tree.len()
+                ))
+                .small()
+                .color(KSP_GREEN),
+            );
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(key, (query.clone(), researchable)));
+        let query = query.trim().to_ascii_lowercase();
+        let mut count = 0;
+        for node in tree {
+            let prev_ok = self.career.prerequisites_met(node);
+            if researchable && (node.unlocked || !prev_ok) {
+                continue;
+            }
+            let parts = node
+                .part_ids
+                .iter()
+                .map(|id| {
+                    self.catalog
+                        .part(id)
+                        .map_or(id.as_str(), |p| p.name.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !query.is_empty()
+                && !parts.to_ascii_lowercase().contains(&query)
+                && !node.title.to_ascii_lowercase().contains(&query)
+                && !node.part_ids.iter().any(|id| id.contains(&query))
+            {
+                continue;
+            }
+            count += 1;
+            let can_buy = !sandbox
+                && !node.unlocked
+                && prev_ok
+                && self.career.science_points + 1e-6 >= node.cost_science;
+            let border = if node.unlocked {
+                KSP_GREEN
+            } else if can_buy {
+                KSP_CYAN
+            } else {
+                BEZEL_DARK
+            };
+            egui::Frame::new()
+                .fill(TILE_BG)
+                .stroke(Stroke::new(1.0_f32, border))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("T{}", node.tier))
+                                .monospace()
+                                .strong()
+                                .color(KSP_ORANGE_BRIGHT),
+                        );
+                        ui.label(egui::RichText::new(&node.title).strong().color(TEXT_BRIGHT));
                         if node.unlocked {
-                            ui.label(egui::RichText::new("UNLOCKED").monospace().strong().size(9.5).color(KSP_GREEN));
+                            ui.label(
+                                egui::RichText::new("UNLOCKED")
+                                    .monospace()
+                                    .strong()
+                                    .size(9.5)
+                                    .color(KSP_GREEN),
+                            );
                         } else {
-                            let btn = egui::Button::new(egui::RichText::new(format!("Unlock ({:.0} Sci)", node.cost_science)).monospace().size(9.5));
-                            if ui.add_enabled(can_buy, btn).clicked() { *unlock_id = Some(node.id.clone()); }
+                            let btn = egui::Button::new(
+                                egui::RichText::new(format!(
+                                    "Unlock · {:.0} Sci",
+                                    node.cost_science
+                                ))
+                                .monospace()
+                                .size(10.),
+                            );
+                            if ui.add_enabled(can_buy, btn).clicked() {
+                                *unlock_id = Some(node.id.clone());
+                            }
                         }
                     });
+                    if !prev_ok && !node.unlocked {
+                        let needed = tree
+                            .iter()
+                            .filter(|n| !n.unlocked && node.requires.contains(&n.id))
+                            .map(|n| n.title.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" + ");
+                        ui.label(
+                            egui::RichText::new(format!("Requires {needed}"))
+                                .small()
+                                .color(KSP_AMBER),
+                        );
+                    }
+                    ui.label(egui::RichText::new(parts).small().color(TEXT_MUTED));
                 });
-                ui.label(egui::RichText::new(format!("Parts: {}", node.part_ids.join(", "))).small().color(TEXT_MUTED));
-            });
             ui.add_space(3.0);
+        }
+        if count == 0 {
+            ui.label("No matching technologies.");
         }
     }
 

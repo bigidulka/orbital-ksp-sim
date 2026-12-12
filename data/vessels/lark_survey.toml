@@ -1,0 +1,72 @@
+name = "Lark Weather Flight"
+description = "A light two-stage weather flight. Release the spent booster and recover the sensor capsule."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "pod_mk1"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "parachute_mk16"
+parent_uid = 1
+attach_mode = "Top"
+local_offset = [0.0, 0.805, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "sci_thermometer"
+parent_uid = 1
+attach_mode = "Radial"
+local_offset = [0.6225, 0.0, 0.0]
+symmetry_count = 2
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "decoupler_125"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -0.815, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "tank_rp1_small"
+parent_uid = 4
+attach_mode = "Bottom"
+local_offset = [0.0, -1.265, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "eng_lark"
+parent_uid = 5
+attach_mode = "Bottom"
+local_offset = [0.0, -1.585, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "fin_delta"
+parent_uid = 5
+attach_mode = "Radial"
+local_offset = [0.625, -0.31, 0.0]
+symmetry_count = 3
+stage_index = 1
+fuel_fill_ratio = 1.0

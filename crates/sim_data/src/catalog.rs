@@ -517,6 +517,70 @@ mod tests {
     }
 
     #[test]
+    fn expedition_presets_have_command_powered_stages_and_launch_thrust() {
+        let catalog = GameCatalog::load_from_dir(workspace_data_dir()).unwrap();
+        assert!(catalog.parts.len() >= 75);
+        assert!(catalog.vessels.len() >= 12);
+        for id in [
+            "lark_survey",
+            "mica_relay",
+            "haven_station",
+            "selene_return",
+            "cirrus_observer",
+            "dawn_ferry",
+            "moraine_scout",
+        ] {
+            let vessel = &catalog.vessels[id];
+            let root = vessel
+                .parts
+                .iter()
+                .find(|p| p.parent_uid.is_none())
+                .unwrap();
+            assert!(
+                catalog.parts[&root.part_id].has_command(),
+                "{id}: missing command root"
+            );
+            let body = &catalog.bodies[&vessel.target_body_id];
+            let launch_stage = vessel.parts.iter().map(|p| p.stage_index).max().unwrap();
+            let mut wet_mass = 0.0;
+            let mut thrust = 0.0;
+            for part in &vessel.parts {
+                let def = &catalog.parts[&part.part_id];
+                let mult = f64::from(part.symmetry_count);
+                wet_mass += mult
+                    * (def.dry_mass_kg
+                        + catalog.part_propellant_mass_kg(def, part.fuel_fill_ratio));
+                for module in &def.modules {
+                    if let PartModule::Engine {
+                        mixture,
+                        thrust_sl_n,
+                        ..
+                    } = module
+                    {
+                        if part.stage_index == launch_stage {
+                            thrust += thrust_sl_n * mult;
+                        }
+                        for prop in mixture.keys() {
+                            assert!(vessel.parts.iter().any(|source| {
+                                source.stage_index == part.stage_index && source.fuel_fill_ratio > 0.0
+                                && catalog.parts[&source.part_id].modules.iter().any(|m| matches!(m,
+                                    PartModule::Tank {capacities} if capacities.get(prop).is_some_and(|x| *x > 0.0)))
+                            }), "{id}: no {prop} in stage {}", part.stage_index);
+                        }
+                    }
+                }
+            }
+            assert!(
+                thrust > wet_mass * body.surface_gravity_m_s2(),
+                "{id} cannot lift off"
+            );
+            if matches!(id, "haven_station" | "selene_return" | "dawn_ferry") {
+                assert!(vessel.parts.iter().any(|p| p.part_id == "dock_125"));
+            }
+        }
+    }
+
+    #[test]
     fn vessel_toml_roundtrip() {
         let catalog = GameCatalog::load_from_dir(workspace_data_dir()).unwrap();
         let starter = catalog.vessels.get("orbital_starter").unwrap();

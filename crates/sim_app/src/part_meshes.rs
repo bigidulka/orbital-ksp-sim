@@ -2430,7 +2430,262 @@ fn build_fairing_adapter(verts: &mut Vec<MeshVertex>, def: &PartDef, r: f32, h: 
 // 6. Utility Parts (Heat Shield, Parachute, Landing Leg, Reaction Wheel, Science)
 // ============================================================================
 
+/// Expedition hardware shares mounting dimensions with the part catalog. Separate
+/// assemblies keep capture faces, battery cells and thermal fins readable at VAB zoom.
+fn build_service_hardware(verts: &mut Vec<MeshVertex>, def: &PartDef) -> bool {
+    let r = def.dimensions.max_radius() as f32;
+    let h = def.dimensions.height as f32;
+    let hh = h * 0.5;
+    let shell = mt(def.color_rgb, resolve_body_material(def));
+    let alu = mt(ALU, MAT_ALUMINUM);
+    let dark = mt(FRAME_BLACK, MAT_ALUMINUM);
+    let steel = mt(STEEL, MAT_STAINLESS);
+    let accent = mt(def.accent_rgb, MAT_WHITE_PAINT);
+    let foil = mt(KAPTON, MAT_GOLD_FOIL);
+    let cell = rgba_mat([0.06, 0.12, 0.33], MAT_SOLAR_GLASS, SOLAR_CELL_EM);
+    let led = rgba_mat([0.23, 0.86, 0.73], MAT_EMISSIVE_LAMP, 0.35);
+    let id = def.id.as_str();
+
+    if id.starts_with("dock_") {
+        // A pressure tunnel, its ring of latches and a roll registration mark.
+        Lathe::start(0.0, -hh)
+            .to(r * 0.86, -hh, dark)
+            .flange(r, -h * 0.26, r * 0.86, steel)
+            .to(r * 0.86, -h * 0.10, foil)
+            .to(r * 0.93, -h * 0.08, alu)
+            .turn(verts, Mat4::IDENTITY, 28);
+        push_docking_port(verts, r, hh, h * 0.62, 32);
+        for k in 0..8 {
+            let collar = Spot::cyl(TAU * k as f32 / 8.0, -h * 0.36, 0.98 * r).frame(0.0);
+            let mark = if k == 0 { led } else { accent };
+            push_block(
+                verts,
+                collar,
+                Vec3::new(r * 0.17, h * 0.10, r * 0.025),
+                0.003,
+                mark,
+            );
+        }
+    } else if id.starts_with("wheel_") {
+        // Local +X is radial outward. A hub on the inner face connects to the hull.
+        let axle = Mat4::from_rotation_z(-FRAC_PI_2);
+        let rubber = mt([0.11, 0.115, 0.13], MAT_THERMAL_BLANKET);
+        Lathe::start(0.0, -r)
+            .to(0.26 * r, -r, steel)
+            .to(0.22 * r, -0.51 * r, dark)
+            .to(0.48 * r, -0.32 * r, alu)
+            .to(0.68 * r, -0.32 * r, steel)
+            .to(0.84 * r, -0.28 * r, rubber)
+            .to(0.95 * r, -0.22 * r, rubber)
+            .to(0.95 * r, 0.22 * r, rubber)
+            .to(0.84 * r, 0.28 * r, rubber)
+            .to(0.66 * r, 0.32 * r, rubber)
+            .to(0.59 * r, 0.32 * r, steel)
+            .to(0.53 * r, 0.19 * r, accent)
+            .to(0.34 * r, 0.16 * r, dark)
+            .to(0.29 * r, 0.33 * r, steel)
+            .to(0.0, 0.33 * r, alu)
+            .turn(verts, axle, 32);
+        for k in 0..24 {
+            let rim = axle * Spot::cyl(TAU * k as f32 / 24.0, 0.0, 0.935 * r).frame(0.0);
+            let twist = if k % 2 == 0 { 0.22 } else { -0.22 };
+            push_block(
+                verts,
+                rim * Mat4::from_rotation_z(twist),
+                Vec3::new(0.13 * r, 0.40 * r, 0.055 * r),
+                0.008,
+                dark,
+            );
+            if k % 3 == 0 {
+                let p = axle.transform_point3(radial(TAU * k as f32 / 24.0) * (r * 0.43));
+                let x = at(p + Vec3::X * (r * 0.17)) * Mat4::from_rotation_y(FRAC_PI_2);
+                push_bolt(verts, x, r * 0.058, steel);
+            }
+        }
+    } else if id == "antenna_whip" || id == "antenna_dish" {
+        // Gold instrument bus with an optical status strip and two antenna profiles.
+        let dish = id == "antenna_dish";
+        let a = if dish { r * 0.44 } else { r };
+        let y = if dish { -0.18 * h } else { -0.20 * h };
+        Lathe::start(0.0, -hh)
+            .to(a * 0.92, -hh, dark)
+            .flange(a, -0.41 * h, a * 0.88, alu)
+            .to(a * 0.88, y - 0.05 * h, foil)
+            .to(a, y - 0.04 * h, dark)
+            .to(a, y, alu)
+            .to(0.0, y, alu)
+            .turn(verts, Mat4::IDENTITY, 20);
+        for k in 0..3 {
+            let xf = Spot::cyl(k as f32 * TAU / 3.0, -h * 0.31, a * 0.87).frame(0.0);
+            push_block(
+                verts,
+                xf,
+                Vec3::new(0.69 * a, h * 0.08, a * 0.05),
+                0.002,
+                cell,
+            );
+        }
+        if dish {
+            push_dish(verts, at(Vec3::Y * (y + 0.07 * r)), r, 32, shell);
+        } else {
+            push_tube(
+                verts,
+                &[
+                    (Vec3::Y * y, r * 0.4),
+                    (Vec3::Y * (-0.13 * h), r * 0.34),
+                    (Vec3::Y * 0.01, r * 0.13),
+                    (Vec3::Y * hh, r * 0.052),
+                ],
+                12,
+                |k| if k == 1 { dark } else { steel },
+            );
+            push_sphere(verts, Vec3::Y * (hh - r * 0.09), r * 0.09, 8, 4, led);
+        }
+    } else if id == "rcs_block" {
+        let outward = Mat4::from_rotation_y(FRAC_PI_2);
+        push_beveled_box(
+            verts,
+            at(Vec3::X * (-r * 0.6)) * outward,
+            Vec3::new(r * 1.35, h * 0.72, r * 0.80),
+            0.015,
+            foil,
+        );
+        push_rcs_quad(verts, at(Vec3::X * (-r * 0.20)) * outward, h * 3.4, alu);
+        for sign in [-1.0_f32, 1.0] {
+            push_tube(
+                verts,
+                &[
+                    (Vec3::new(-r, 0.0, sign * r * 0.8), r * 0.082),
+                    (Vec3::new(-r * 0.56, 0.0, sign * r * 0.8), r * 0.082),
+                    (Vec3::new(-r * 0.40, 0.0, sign * r * 0.56), r * 0.082),
+                ],
+                18,
+                |_| steel,
+            );
+        }
+    } else if id == "adapter_service" {
+        let rt = def.dimensions.radius_top as f32;
+        Lathe::start(0.0, -hh)
+            .to(r * 0.97, -hh, dark)
+            .flange(r, -h * 0.38, r * 0.94, steel)
+            .to(rt * 1.05, 0.37 * h, shell)
+            .flange(rt * 1.06, hh, rt, alu)
+            .to(0.0, hh, dark)
+            .turn(verts, Mat4::IDENTITY, 32);
+        for k in 0..12 {
+            let v = radial(TAU * k as f32 / 12.0);
+            push_strut(
+                verts,
+                v * (0.94 * r) - Vec3::Y * (0.38 * h),
+                v * (1.05 * rt) + Vec3::Y * (0.37 * h),
+                r * 0.014,
+                if k % 3 == 0 { accent } else { alu },
+            );
+        }
+    } else if id.starts_with("solar_")
+        || id.starts_with("battery_")
+        || id.starts_with("radiator_")
+        || id.starts_with("rtg_")
+    {
+        let thermal = id.starts_with("rtg_") || id.starts_with("radiator_");
+        let solar = id.starts_with("solar_");
+        let core = if thermal { 0.48 * r } else { 0.76 * r };
+        let outer = if thermal { 0.63 * r } else { 0.98 * r };
+        Lathe::start(0.0, -hh)
+            .to(outer * 0.92, -hh, dark)
+            .flange(outer, -h * 0.38, core, alu)
+            .to(core, h * 0.38, if thermal { foil } else { dark })
+            .flange(outer, hh, outer * 0.92, steel)
+            .to(0.0, hh, dark)
+            .turn(verts, Mat4::IDENTITY, 24);
+        let count = if solar {
+            8
+        } else if thermal {
+            16
+        } else {
+            12
+        };
+        for k in 0..count {
+            let a = TAU * (k as f32 + 0.5) / count as f32;
+            let f = Spot::cyl(a, 0.0, core).frame(-0.02 * r);
+            if thermal {
+                // Heat vanes with a bright edge and a folded root strip.
+                let vane = if id.starts_with("rtg_") { dark } else { shell };
+                push_beveled_box(
+                    verts,
+                    f * at(Vec3::Z * (r * 0.26)),
+                    Vec3::new(r * 0.065, h * 0.76, r * 0.53),
+                    0.004,
+                    vane,
+                );
+                push_block(
+                    verts,
+                    f * at(Vec3::Z * (r * 0.505)),
+                    Vec3::new(r * 0.068, h * 0.73, r * 0.03),
+                    0.002,
+                    steel,
+                );
+                if def.is_science() && k % 4 == 0 {
+                    // Glass-covered thermal readout on every fourth vane edge.
+                    let sensor = f * at(Vec3::new(0.0, h * 0.20, r * 0.53));
+                    push_block(verts, sensor, Vec3::new(r * 0.16, h * 0.13, r * 0.04), 0.002, dark);
+                    push_block(
+                        verts,
+                        sensor * at(Vec3::Z * (r * 0.036)),
+                        Vec3::new(r * 0.115, h * 0.10, r * 0.019),
+                        0.001,
+                        rgba_mat(WINDOW_GLASS, MAT_SOLAR_GLASS, WINDOW_PANE_EM),
+                    );
+                }
+            } else {
+                let w = if solar { 0.635 * r } else { 0.411 * r };
+                push_block(
+                    verts,
+                    f,
+                    Vec3::new(w, 0.74 * h, 0.15 * r),
+                    0.008,
+                    if solar { foil } else { shell },
+                );
+                let plate = f * at(Vec3::Z * (r * 0.147));
+                if solar {
+                    for j in -1..=1 {
+                        push_block(
+                            verts,
+                            plate * at(Vec3::Y * (j as f32 * 0.22 * h)),
+                            Vec3::new(0.88 * w, 0.184 * h, 0.026 * r),
+                            0.002,
+                            cell,
+                        );
+                    }
+                } else {
+                    push_block(
+                        verts,
+                        plate,
+                        Vec3::new(w * 0.73, h * 0.50, r * 0.028),
+                        0.002,
+                        dark,
+                    );
+                    let status = if k % 3 == 0 { led } else { accent };
+                    push_block(
+                        verts,
+                        plate * at(Vec3::Z * (r * 0.026)),
+                        Vec3::new(w * 0.51, h * 0.09, r * 0.021),
+                        0.001,
+                        status,
+                    );
+                }
+            }
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
 fn build_utility_part(verts: &mut Vec<MeshVertex>, def: &PartDef) {
+    if build_service_hardware(verts, def) {
+        return;
+    }
     let rt = def.dimensions.radius_top as f32;
     let rb = def.dimensions.radius_bottom as f32;
     let h = def.dimensions.height as f32;

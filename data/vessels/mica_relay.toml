@@ -1,0 +1,112 @@
+name = "Mica Relay"
+description = "Release a miniature plasma survey satellite in orbit. Deploy the small solar wings and collect a radio report."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "probe_micro"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "antenna_whip"
+parent_uid = 1
+attach_mode = "Top"
+local_offset = [0.0, 0.465, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "solar_compact"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -0.25, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "battery_250"
+parent_uid = 3
+attach_mode = "Bottom"
+local_offset = [0.0, -0.205, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "decoupler_micro"
+parent_uid = 4
+attach_mode = "Bottom"
+local_offset = [0.0, -0.19, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "tank_methalox_med"
+parent_uid = 5
+attach_mode = "Bottom"
+local_offset = [0.0, -1.795, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "eng_raptor_vac"
+parent_uid = 6
+attach_mode = "Bottom"
+local_offset = [0.0, -2.3, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 8
+part_id = "decoupler_125"
+parent_uid = 7
+attach_mode = "Bottom"
+local_offset = [0.0, -0.84, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 9
+part_id = "tank_rp1_large"
+parent_uid = 8
+attach_mode = "Bottom"
+local_offset = [0.0, -3.34, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 10
+part_id = "eng_kestrel_sl"
+parent_uid = 9
+attach_mode = "Bottom"
+local_offset = [0.0, -3.775, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 11
+part_id = "fin_delta"
+parent_uid = 9
+attach_mode = "Radial"
+local_offset = [0.9, -2.3, 0.0]
+symmetry_count = 4
+stage_index = 2
+fuel_fill_ratio = 1.0

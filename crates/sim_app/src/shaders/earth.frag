@@ -3,6 +3,8 @@ in vec3 v_local_dir;
 in vec3 v_world_normal;
 in vec3 v_world_pos;
 
+uniform sampler2D u_atlas;
+uniform int u_atlas_ready;
 uniform sampler2D u_albedo_tex;
 uniform sampler2D u_aux_tex;
 uniform vec3 u_camera_pos;
@@ -12,6 +14,7 @@ uniform mat3 u_body_basis;
 uniform float u_atmo_strength;
 uniform float u_radius;
 uniform int u_body_style;
+uniform int u_planet_seed;
 uniform vec3 u_primary_col;
 uniform vec3 u_secondary_col;
 uniform vec3 u_atmo_tint;
@@ -27,6 +30,15 @@ vec2 dir_to_equirect(vec3 d) {
     float u = atan(d.z, d.x) * INV_TAU + 0.5;
     float v = asin(clamp(d.y, -1.0, 1.0)) * INV_PI + 0.5;
     return vec2(u, v);
+}
+
+// Shared, mipmapped physical elevation. Longitude wraps, latitude clamps at both poles.
+vec4 sample_pqs(vec3 n) {
+    vec2 uv = dir_to_equirect(n);
+    vec2 dx = dFdx(uv), dy = dFdy(uv);
+    dx.x -= round(dx.x);
+    dy.x -= round(dy.x);
+    return textureGrad(u_atlas, uv, dx, dy);
 }
 
 // Fast branchless 3D value noise for LEO proximity detail (land ridges + wispy cumulus cloud tops)
@@ -95,7 +107,7 @@ float fbm4_3d(vec3 p) {
 // -------------------------------------------------------------------------------------------------
 // Exact integer lattice-cell hash (bit-exact for any body-fixed cell index) + 3x10-bit unpacking.
 uint crater_hash(ivec3 c) {
-    uint n = (uint(c.x) * 1597334673u) ^ (uint(c.y) * 3812015801u) ^ (uint(c.z) * 2798796415u);
+    uint n = uint(u_planet_seed) ^ (uint(c.x) * 1597334673u) ^ (uint(c.y) * 3812015801u) ^ (uint(c.z) * 2798796415u);
     n = (n ^ (n >> 15u)) * 2246822519u;
     return n ^ (n >> 13u);
 }
@@ -188,7 +200,7 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
     vec3 jit = rnd - 0.5;
     jit -= c.nrm * dot(c.nrm, jit);
     // The jitter keeps bowl + rim apron (1.7 radii with the widest wobble) inside the disc
-    vec3 x = xc - jit * ((r_max - 1.70 * rad) * 1.15);
+    vec3 x = xc - jit * max(r_max - 1.50 * rad, 0.0) * 1.24;
     float d2 = dot(x, x);
     // Erosion age: most craters are old, shallow and soft; a few are deep, fresh and razor-sharp
     uint age = (m >> 10u) & 1023u;
@@ -302,8 +314,10 @@ void crater_cascade(vec3 p, ivec3 base, CraterCtx c, float fp, float cplx_ok, fl
     vec3 fl = floor(p);
     crater_splat(p - fl - 0.5, fl, base, 0u, c, fp, cplx_ok, dens, w, grad, vis, tone);
     if (dense > 0.5) {
-        fl = floor(p + 0.5);
-        crater_splat(p - fl, fl, base, 2654435769u, c, fp, cplx_ok, dens, w, grad, vis, tone);
+        // The second layer must not put every crater halfway between the first ones.
+        vec3 shifted = p + vec3(0.271, 0.673, 0.439);
+        fl = floor(shifted);
+        crater_splat(shifted - fl - 0.5, fl, base, 2654435769u, c, fp, cplx_ok, dens, w, grad, vis, tone);
     }
     lit *= mix(1.0, vis, w);
 }
@@ -318,14 +332,23 @@ void crater_field(vec3 n_obj, vec3 sun_dir, float dir_fw, vec4 freqs, int cascad
     grad = vec3(0.0);
     lit = 1.0;
     tone = vec2(0.0);
-    CraterCtx cc = crater_ctx(n_obj, sun_dir * u_body_basis);
+    // A different, oblique projection for each octave. This breaks up the repeated
+    // tangent-plane rows. Rotate light into the same frame and slopes back out of it.
+    const mat3 turn = mat3(0.36, 0.48, -0.80, -0.80, 0.60, 0.0, 0.48, 0.64, 0.60);
+    mat3 frame = turn;
+    vec3 warp = vec3(vnoise3(n_obj * 8.0), vnoise3(n_obj.zxy * 6.3), vnoise3(n_obj.yzx * 7.1)) - 0.5;
     for (int k = 0; k < cascades; ++k) {
         float f = freqs[k];
         float fp = dir_fw * f;
         float w = clamp((0.046 - fp) * 40.0, 0.0, 1.0) * amp;
         if (w > 0.01) {
-            crater_cascade(n_obj * f + vec3(0.7, -1.3, 2.1) * float(k + 1), ivec3(0), cc, fp,
-                           (k < 1) ? cplx_ok : 0.0, (k < dense_from) ? 0.0 : 1.0, dens, w, grad, lit, tone);
+            CraterCtx cc = crater_ctx(frame * n_obj, frame * (sun_dir * u_body_basis));
+            vec3 octave = vec3(0.0);
+            crater_cascade(frame * (n_obj * f + warp * min(0.35, f * 0.022)) + vec3(0.7, -1.3, 2.1) * float(k + 1),
+                           ivec3(0), cc, fp, (k < 1) ? cplx_ok : 0.0, (k < dense_from) ? 0.0 : 1.0,
+                           dens, w, octave, lit, tone);
+            grad += octave * frame;
+            frame = turn * frame;
         }
     }
     grad -= n_obj * dot(grad, n_obj);
@@ -349,7 +372,7 @@ vec3 aurora_glow(vec3 n_obj, vec3 sun_dir, float ndotl, float violet) {
     vec3 pole = normalize(MAG_AXIS * hemi - (sun_dir * u_body_basis) * 0.07);
     float s = dot(n_obj, pole);
     float band = smoothstep(0.885, 0.925, s) * (1.0 - smoothstep(0.955, 0.985, s));
-    float amt = band * smoothstep(0.22, -0.12, ndotl);
+    float amt = band * (1.0 - smoothstep(-0.12, 0.22, ndotl));
     if (amt < 0.004) {
         return vec3(0.0);
     }
@@ -445,6 +468,11 @@ vec3 shade_procedural_world(
         albedo *= clamp(1.0 + 0.22 * c_tone.x - 0.16 * c_tone.y, 0.76, 1.35);
 
         float height_sig = macro * 0.55 + detail * 0.35 - canyon * 0.65 + fine * 0.12;
+        if (u_atlas_ready != 0) {
+            vec4 pqs = sample_pqs(n_obj);
+            albedo = mix(albedo, pqs.rgb, 0.82);
+            height_sig = pqs.a * 2.2 + fine * 0.08;
+        }
         vec3 bumped_n = world_bump_from_height(height_sig, world_n, world_pos, 0.48 * (1.0 - polar_cap * 0.6));
         bumped_n = normalize(bumped_n - u_body_basis * c_grad);
 
@@ -606,6 +634,10 @@ vec3 shade_procedural_world(
         float cont = fbm4_3d(n_obj * 3.8 + vec3(-2.3, 1.1, 4.5));
         float fine = fbm4_3d(n_obj * 12.5 + vec3(5.2, -3.7, 1.9));
         float isl_h = cont * 0.68 + fine * 0.32;
+        if (u_atlas_ready != 0) {
+            float elevation = sample_pqs(n_obj).a;
+            isl_h = 0.635 + (elevation - 63.5 / 255.0) * 1.2;
+        }
         float island_mask = smoothstep(0.615, 0.655, isl_h);
         float reef_mask = smoothstep(0.555, 0.620, isl_h) * (1.0 - island_mask);
 
@@ -686,9 +718,12 @@ vec3 shade_procedural_world(
     // Dark basaltic maria (younger lava plains: shallower, sparser relief) vs rugged bright highlands
     float highland_t = smoothstep(0.32, 0.72, maria + (regolith - 0.5) * 0.22);
     // Saturated ancient highlands vs sparsely cratered young maria
-    crater_field(n_obj, sun_dir, dir_fw, vec4(4.2, 14.0, 48.0, 160.0), 4, 0, 1.0, 0.30 + 0.70 * highland_t,
+    vec4 pqs = u_atlas_ready != 0 ? sample_pqs(n_obj) : vec4(0.0);
+    // Only add unresolved impacts once the genuine bowls and raised rims are available.
+    vec4 freq = u_atlas_ready != 0 ? vec4(78.0, 172.0, 409.0, 913.0) : vec4(5.2, 16.7, 51.3, 163.1);
+    crater_field(n_obj, sun_dir, dir_fw, freq, 4, 0, 1.0, 0.30 + 0.70 * highland_t,
                  0.60 + 0.40 * highland_t, c_grad, c_lit, c_tone);
-    vec3 albedo = mix(u_secondary_col * 0.64, u_primary_col, highland_t);
+    vec3 albedo = u_atlas_ready != 0 ? pqs.rgb : mix(u_secondary_col * 0.64, u_primary_col, highland_t);
     float grain = vnoise3(n_obj * 47.0 + vec3(-6.1, 2.3, 8.7));
     albedo *= (0.78 + 0.34 * regolith + 0.14 * (grain - 0.5) * aa_detail);
     albedo *= clamp(1.0 + 0.34 * c_tone.x - 0.22 * c_tone.y, 0.66, 1.55);
@@ -696,6 +731,7 @@ vec3 shade_procedural_world(
     albedo = pow(max(albedo, vec3(0.01)), vec3(1.22)) * 0.74;
 
     float h_macro = (regolith - 0.5) * 0.30 + (maria - 0.5) * 0.18 + (grain - 0.5) * 0.20 * aa_detail;
+    if (u_atlas_ready != 0) h_macro = 2.85 * pqs.a + h_macro * 0.4;
     vec3 bumped_n = world_bump_from_height(h_macro, world_n, world_pos, 0.85);
     bumped_n = normalize(bumped_n - u_body_basis * c_grad);
 
@@ -768,6 +804,13 @@ void main() {
     float city_density = aux_s.g;
     float elev_01 = aux_s.b;
     float wave_rough = max(aux_s.a, 0.10);
+    if (u_atlas_ready != 0) {
+        vec4 pqs = textureGrad(u_atlas, uv, duv_dx, duv_dy);
+        land_mask = smoothstep(62.5 / 255.0, 64.5 / 255.0, pqs.a);
+        elev_01 = max((pqs.a * 255.0 - 64.0) / 191.0, 0.0);
+        surface_albedo = mix(pqs.rgb * vec3(0.48, 0.62, 0.85), pqs.rgb * vec3(0.82, 0.75, 0.78), land_mask);
+        city_density *= land_mask;
+    }
 
     // Local tangent basis for elevation & close-orbit micro-relief normals
     vec3 t_up = abs(local_n.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -817,6 +860,11 @@ void main() {
         vec2 texel = vec2(1.0 / 4096.0, 1.0 / 2048.0);
         float e_r = textureGrad(u_aux_tex, vec2(uv.x + texel.x, uv.y), duv_dx, duv_dy).b;
         float e_u = textureGrad(u_aux_tex, vec2(uv.x, clamp(uv.y + texel.y, 0.001, 0.999)), duv_dx, duv_dy).b;
+        if (u_atlas_ready != 0) {
+            vec2 step_uv = 1.0 / vec2(textureSize(u_atlas, 0));
+            e_r = max((textureGrad(u_atlas, uv + vec2(step_uv.x, 0.0), duv_dx, duv_dy).a * 255.0 - 64.0) / 191.0, 0.0);
+            e_u = max((textureGrad(u_atlas, uv + vec2(0.0, step_uv.y), duv_dx, duv_dy).a * 255.0 - 64.0) / 191.0, 0.0);
+        }
         float bump_scale = land_mask * (1.1 + 2.4 * smoothstep(0.48, 0.78, elev_01));
         vec3 local_bumped = normalize(
             local_n

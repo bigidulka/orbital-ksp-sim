@@ -1,0 +1,132 @@
+name = "Cirrus Observatory"
+description = "Hydrogen transfer stage with a radio telescope and a deep-space science bus. Release the bus after the final correction."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "probe_octo"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "antenna_dish"
+parent_uid = 1
+attach_mode = "Top"
+local_offset = [0.0, 0.485, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "battery_1200"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -0.35, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "sci_dust"
+parent_uid = 1
+attach_mode = "Radial"
+local_offset = [0.68, 0.0, 0.0]
+symmetry_count = 2
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "sci_magnetometer"
+parent_uid = 1
+attach_mode = "Radial"
+local_offset = [0.0, 0.0, 0.62]
+symmetry_count = 2
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "rtg_compact"
+parent_uid = 3
+attach_mode = "Bottom"
+local_offset = [0.0, -0.43, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "decoupler_micro"
+parent_uid = 6
+attach_mode = "Bottom"
+local_offset = [0.0, -0.385, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 8
+part_id = "tank_hydrolox_large"
+parent_uid = 7
+attach_mode = "Bottom"
+local_offset = [0.0, -3.195, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 9
+part_id = "eng_cirrus"
+parent_uid = 8
+attach_mode = "Bottom"
+local_offset = [0.0, -3.7, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 10
+part_id = "decoupler_250"
+parent_uid = 9
+attach_mode = "Bottom"
+local_offset = [0.0, -0.875, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 11
+part_id = "tank_methalox_heavy"
+parent_uid = 10
+attach_mode = "Bottom"
+local_offset = [0.0, -4.025, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 12
+part_id = "eng_titan_heavy"
+parent_uid = 11
+attach_mode = "Bottom"
+local_offset = [0.0, -4.625, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 13
+part_id = "fin_delta"
+parent_uid = 11
+attach_mode = "Radial"
+local_offset = [1.25, -2.89, 0.0]
+symmetry_count = 4
+stage_index = 2
+fuel_fill_ratio = 1.0

@@ -172,6 +172,16 @@ pub(super) fn draw_maneuver_planner_drawer(
                                 .size(11.0)
                                 .color(KSP_CYAN),
                         );
+                        let queue=&world.universe.active_vessel().unwrap().runtime.queue;
+                        let next_time=queue.last().unwrap_or(&node).burn_time_s+120.;
+                        let n=queue.len();
+                        ui.horizontal(|ui|{
+                            if ui.small_button(format!("Queue +120 s ({n})")).clicked(){
+                                if let Err(e)=world.enqueue_burn(next_time,10.,0.,0.){*new_toast=Some(e);}
+                            }
+                            if n>0 && ui.small_button("Next burn").clicked(){world.advance_burn();}
+                            if n>0 && ui.small_button("Clear queue").clicked(){world.universe.active_vessel_mut().unwrap().runtime.queue.clear();}
+                        });
                         if let Some(pred) = &world.maneuver_prediction {
                             if let Some(enc) = &pred.encounter {
                                 ui.label(egui::RichText::new(format!("★ {} ENCOUNTER! Pe {:.1} km", enc.target_body_name, enc.periapsis_alt_m / 1000.0)).monospace().strong().size(10.5).color(Color32::from_rgb(230, 130, 255)));
@@ -350,6 +360,7 @@ pub(super) fn draw_fleet_docking_drawer(
     show_fleet_docking: &mut bool,
     plant_flag_req: &mut bool,
     run_science_req: &mut bool,
+    analyze_req: &mut bool,
     ui_clicked: &mut bool,
     new_toast: &mut Option<String>,
 ) {
@@ -427,23 +438,26 @@ pub(super) fn draw_fleet_docking_drawer(
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new("AG [Alt+1..6]:")
+                            egui::RichText::new("AG [Alt+1..0]:")
                                 .monospace()
                                 .size(9.0)
                                 .color(TEXT_MUTED),
                         );
-                        for (slot, lbl) in [
-                            (0, "1:SOL"),
-                            (1, "2:LEG"),
-                            (2, "3:RCS"),
-                            (3, "4:ENG"),
-                            (4, "5:CHT"),
-                            (5, "6:XFD"),
-                        ] {
-                            if ui.small_button(lbl).clicked() {
+                        for slot in 0..10 {
+                            let name=world.action_groups.groups[slot].iter().map(|a|a.label()).collect::<Vec<_>>().join(", ");
+                            if ui.small_button(format!("{}",(slot+1)%10)).on_hover_text(name).clicked() {
                                 world.trigger_action_group(slot);
                                 *ui_clicked = true;
                             }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        if world.universe.active_vessel().is_some_and(|v|v.runtime.eva_parent.is_some()) && ui.small_button("Sample").clicked(){*new_toast=Some(world.collect_surface_sample().unwrap_or_else(|e|e));}
+                        if world.surface_sample_count()>0 && ui.small_button("Analyze").clicked(){*analyze_req=true;}
+                        if ui.small_button("Board").clicked(){*new_toast=Some(world.board().map(|id|format!("Boarded #{id}")).unwrap_or_else(|e|e));}
+                        if ui.small_button("Undock").clicked(){*new_toast=Some(world.undock().map(|id|format!("Released #{id}")).unwrap_or_else(|e|e));}
+                        for (text,out) in [("Crew →",true),("Crew ←",false)] {
+                            if ui.small_button(text).clicked(){*new_toast=Some(world.transfer_crew(out).unwrap_or_else(|e|e));}
                         }
                     });
                     ui.separator();
@@ -544,7 +558,7 @@ pub(super) fn draw_fleet_docking_drawer(
                             .size(10.0),
                         );
                         if ui.add_enabled(rdv.docking_ready, dock_btn).clicked() {
-                            let _ = world.try_dock_with_target();
+                            *new_toast=Some(world.try_dock_with_target().unwrap_or_else(|e|e));
                             *ui_clicked = true;
                         }
                     }

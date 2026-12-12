@@ -19,7 +19,7 @@ use sim_core::{terrain_height_at, terrain_sample_at, TerrainSample};
 use sim_data::{BodyDef, TerrainMod};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::{mpsc, Arc};
 
 pub const FACE_POS_X: u8 = 0;
@@ -31,6 +31,28 @@ pub const FACE_NEG_Z: u8 = 5;
 
 /// Default LOD split threshold: split a patch when `camera_dist < patch_arc_size * DEFAULT_SPLIT_FACTOR`.
 pub const DEFAULT_SPLIT_FACTOR: f64 = 2.4;
+
+thread_local! {
+    static SURFACE_QUALITY: Cell<u8> = const { Cell::new(1) };
+    static SURFACE_REVISION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Set by the application before scene construction. No GL context or cross-thread state required.
+pub fn set_surface_quality(level: u8) {
+    SURFACE_QUALITY.with(|q| q.set(level.min(3)));
+}
+
+/// Each grid includes four skirt strips. At the top tier the total is bounded by
+/// 108 * (32 * 32 * 2 + 32 * 8) = 248,832 triangles including all skirt faces.
+pub fn flight_surface_budget(revision: u64) -> (u8, usize, usize) {
+    SURFACE_REVISION.with(|r| r.set(revision));
+    match SURFACE_QUALITY.with(Cell::get) {
+        0 => (10, 10, 40),
+        1 => (12, 14, 70),
+        2 => (13, 26, 120),
+        _ => (14, 32, 108),
+    }
+}
 
 /// Maximum deterministic close-range surface scatter instances emitted per frame.
 pub const MAX_SCATTER_INSTANCES: usize = 1200;
@@ -57,7 +79,7 @@ pub struct PlanetSurfaceVertex {
     pub pos: [f32; 3],
     /// Smooth render-space unit surface normal (true tangent central-difference).
     pub normal: [f32; 3],
-    /// Biome RGB albedo + `color[3]` = ocean depth proxy (`0.0` land, `(0..1]` ocean depth norm).
+    /// Biome RGB albedo + `color[3]` = signed water depth / 900 (negative on dry land).
     pub color: [f32; 4],
     /// Packed surface feature hints: `x = slope (0..1)`, `y = polar_ice (0..1)`.
     pub meta: [f32; 2],
@@ -269,20 +291,9 @@ fn balance_quadtree_leaves(
     h_max_m: f64,
     max_leaves: usize,
 ) -> Vec<QuadNode> {
-    // Allow up to 2 relaxation passes within a modest headroom over `max_leaves`
-    let hard_cap = max_leaves.saturating_add(16);
+    // Reserve room for two local balance passes while respecting the caller’s cap.
+    let hard_cap = max_leaves;
     for _pass in 0..2 {
-        let mut finest_by_face: HashMap<(u8, i32, i32), u8> = HashMap::new();
-        for n in &leaves {
-            let cells = 1_i32 << n.level.min(14);
-            let gx = (((n.u0 + 0.5 * n.size + 1.0) * 0.5) * cells as f64).floor() as i32;
-            let gy = (((n.v0 + 0.5 * n.size + 1.0) * 0.5) * cells as f64).floor() as i32;
-            finest_by_face
-                .entry((n.face, gx.clamp(0, cells - 1), gy.clamp(0, cells - 1)))
-                .and_modify(|lv| *lv = (*lv).max(n.level))
-                .or_insert(n.level);
-        }
-
         let mut split_indices = Vec::new();
         for (i, n) in leaves.iter().enumerate() {
             if n.level >= 13 {
@@ -391,7 +402,10 @@ fn select_lod_leaves_for_body(
 
     while let Some(cand) = heap.pop() {
         let current_total = leaves.len() + heap.len();
-        if current_total + 4 > budget {
+        // Preserve one balancing split (3 net leaves). A larger blanket
+        // reserve starves all four nearest quadrants when the camera is
+        // exactly over a quadtree corner, especially on small moons.
+        if current_total + 4 > budget.saturating_sub(3) {
             leaves.push(cand.node);
             break;
         }
@@ -489,6 +503,7 @@ struct BuildSignature {
     body_id: String,
     radius_m: f64,
     terrain_seed: Option<u64>,
+    revision: u64,
     pad_dir_bits: [u64; 3],
     max_depth: u8,
     grid_res: usize,
@@ -521,7 +536,11 @@ impl CachedQuadtreeEntry {
     /// signature, the current horizon still inside the culling margin the mesh was built with, and
     /// the camera has neither drifted out of nor dived below the densely tessellated zone.
     fn can_stand_in_for(&self, signature: &BuildSignature, cam_bf: DVec3, cam_agl_m: f64) -> bool {
-        if self.spec.signature != *signature {
+        // Quality changes are safe to build asynchronously. A different physical world is not.
+        let old = &self.spec.signature;
+        if old.body_id != signature.body_id || old.radius_m != signature.radius_m
+            || old.terrain_seed != signature.terrain_seed || old.revision != signature.revision
+            || old.pad_dir_bits != signature.pad_dir_bits {
             return false;
         }
         let radius = signature.radius_m.max(1.0);
@@ -871,6 +890,7 @@ fn build_quadtree_internal(
             body_id: body.id.clone(),
             radius_m: body.radius_m,
             terrain_seed: body.terrain.as_ref().map(|t| t.seed),
+            revision: SURFACE_REVISION.with(Cell::get),
             pad_dir_bits: pad_dir.to_array().map(f64::to_bits),
             max_depth,
             grid_res: res,
@@ -915,7 +935,16 @@ fn build_quadtree_internal(
                 // First frame of a body / teleport / settings change: build once, right now.
                 state.generation += 1;
                 state.stats.sync_builds += 1;
-                state.entry = Some(build_cached_entry(body, spec));
+                // First display a bounded mesh at the new location, then upgrade it on the worker.
+                // Keep the requested signature so concurrent quality changes can still reproject it.
+                if spec.key.grid_res > 10 && state.dispatch(body, &spec) {
+                    let mut preview = spec.clone();
+                    preview.key.grid_res = 10;
+                    preview.key.max_leaves = preview.key.max_leaves.min(60);
+                    state.entry = Some(build_cached_entry(body, preview));
+                } else {
+                    state.entry = Some(build_cached_entry(body, spec));
+                }
             }
         }
         let entry = state.entry.as_ref().expect("quadtree cache entry was just ensured");
@@ -981,7 +1010,7 @@ fn build_cached_entry(body: &BodyDef, spec: BuildSpec) -> CachedQuadtreeEntry {
 
     for leaf in &leaves {
         let step = leaf.size / (res as f64);
-        let step_m = leaf.arc_size_m(body.radius_m) / (res as f64);
+
 
         // 1. Sample unified PQS elevation + biome masks in f64
         for iy in 0..side {
@@ -1007,11 +1036,21 @@ fn build_cached_entry(body: &BodyDef, spec: BuildSpec) -> CachedQuadtreeEntry {
                 let sample = grid_samples[idx];
                 let n_bf = if sample.ocean_depth_m > 0.0 {
                     dir_bf.as_vec3()
+                } else if ix > 0 && ix < res && iy > 0 && iy < res {
+                    // Central differences on the displaced grid avoid four additional PQS queries
+                    // per interior vertex. Orient outward on all six faces.
+                    let du = grid_pos_bf_rel[idx + 1] - grid_pos_bf_rel[idx - 1];
+                    let dv = grid_pos_bf_rel[idx + side] - grid_pos_bf_rel[idx - side];
+                    let n = du.cross(dv).normalize_or(dir_bf.as_vec3());
+                    if n.dot(dir_bf.as_vec3()) < 0.0 { -n } else { n }
                 } else {
-                    compute_seamless_terrain_normal(body, dir_bf, pad_dir, step_m).as_vec3()
+                    // Same angular sample width across shared edges regardless of the owning LOD.
+                    compute_seamless_terrain_normal(body, dir_bf, pad_dir, 16.0).as_vec3()
                 };
                 let up_bf = dir_bf.as_vec3().normalize_or(Vec3::Y);
-                let slope = (1.0 - n_bf.dot(up_bf).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                // Biome and sediment thresholds represent a grade; 1 - cos
+                // suppresses almost all rock exposure on ordinary hills.
+                let slope = n_bf.cross(up_bf).length().clamp(0.0, 1.0);
                 grid_normals_bf[idx] = n_bf;
                 grid_colors[idx] = shade_pqs_vertex(body, dir_bf, pad_dir, sample, slope);
                 grid_meta[idx] = [slope, sample.polar_ice];
@@ -1526,7 +1565,7 @@ fn generate_leaf_scatters(
 }
 
 /// Real PQS + TOML `BiomePalette` shading returning `[r, g, b, ocean_depth_norm]`.
-fn shade_pqs_vertex(
+pub(crate) fn shade_pqs_vertex(
     body: &BodyDef,
     dir_bf: DVec3,
     pad_dir: DVec3,
@@ -1550,7 +1589,7 @@ fn shade_pqs_vertex(
 
     // Ocean surface coloring + encoded depth in color[3] (`(0..1]`) for planet_surface.frag
     if sample.ocean_depth_m > 0.0 {
-        let depth_norm = (sample.ocean_depth_m / 900.0).clamp(0.02, 1.0) as f32;
+        let depth_norm = (sample.ocean_depth_m / 900.0).clamp(0.0, 1.0) as f32;
         let deep = Vec3::from_array(body.surface_color) * 0.62;
         let shallow = (Vec3::from_array(body.surface_color) * 1.28 + Vec3::new(0.02, 0.09, 0.08))
             .clamp(Vec3::ZERO, Vec3::ONE);
@@ -1605,7 +1644,12 @@ fn shade_pqs_vertex(
     }
 
     let rgb = rgb.clamp(Vec3::splat(0.03), Vec3::splat(0.96));
-    [rgb.x, rgb.y, rgb.z, 0.0]
+    // Signed depth, interpolated across coast triangles before testing
+    // for water. A binary water mask would follow the quadtree cell edges.
+    let depth = if has_ocean {
+        ((profile.sea_level_m - sample.height_m) / 900.0).clamp(-1.0, 0.0) as f32
+    } else { -1.0 };
+    [rgb.x, rgb.y, rgb.z, depth]
 }
 
 #[cfg(test)]
@@ -1682,6 +1726,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adaptive_surface_budget_is_bounded_and_revision_aware() {
+        let mut previous = 0;
+        for level in 0..=3 {
+            set_surface_quality(level);
+            let (_, res, leaves) = flight_surface_budget(11);
+            let bound = leaves.max(56) * (res * res * 2 + res * 8);
+            assert!(bound > previous && bound <= 250_000);
+            previous = bound;
+        }
+        let catalog = load_catalog();
+        let body = catalog.body("terran").unwrap();
+        let build = || build_quadtree_surface_mesh_and_scatters(
+            body, DVec3::X, DMat3::IDENTITY, DVec3::X * (body.radius_m + 80.0),
+            DMat3::IDENTITY, Vec3::ZERO, 10, 8, 40,
+        );
+        build();
+        let stats = quadtree_build_stats();
+        flight_surface_budget(12);
+        build();
+        assert_eq!(quadtree_build_stats().sync_builds, stats.sync_builds + 1);
     }
 
     #[test]

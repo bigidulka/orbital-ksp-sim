@@ -2,6 +2,41 @@ use crate::app::{AppScene, OrbitalSimApp, StartupScene};
 use crate::scene::{OrbitCamera, SceneGeometry};
 use sim_core::{AscentPhase, SimWorld};
 
+pub(super) fn integrate_to_scene(world: &mut SimWorld, orbit: bool) {
+    let dt = 1. / 60.;
+    if orbit {
+        world.autopilot.enabled = true;
+        let mut ticks = 0usize;
+        while ticks < 54_000 {
+            world.step_physics_tick(dt);
+            ticks += 1;
+            if world.autopilot.phase == AscentPhase::OrbitAchieved {
+                break;
+            }
+        }
+        world.step_frame(dt);
+        // Top up all EC batteries to 100% and deploy solar panels in Orbit/Map/SolarMap
+        // so starting in orbit has ~100% battery and SAS/WASD never brown out!
+        for part in &mut world.vessel.parts {
+            if let Some(&cap) = part.capacities_m3.get("ec") {
+                if cap > 0.0 {
+                    part.resources_m3.insert("ec".to_string(), cap);
+                }
+            }
+        }
+        world.solar_deployed = true;
+        world.step_frame(0.001);
+    } else {
+        world.autopilot.enabled = true;
+        let mut ticks = 0usize;
+        while ticks < 6_000 && world.mission_time_s < 55.0 {
+            world.step_physics_tick(dt);
+            ticks += 1;
+        }
+        world.step_frame(dt);
+    }
+}
+
 impl OrbitalSimApp {
     /// Apply CLI `--start-scene` preset cleanly (Hangar, Pad, Liftoff, Ascent, Orbit, Reentry, Map, SolarMap).
     pub(super) fn apply_startup_scene(&mut self, startup: StartupScene) -> Result<(), String> {
@@ -56,13 +91,7 @@ impl OrbitalSimApp {
                     "Liftoff — engines at full thrust! [Paused for inspection]".into();
             }
             StartupScene::Ascent => {
-                world.autopilot.enabled = true;
-                let mut ticks = 0usize;
-                while ticks < 6_000 && world.mission_time_s < 55.0 {
-                    world.step_physics_tick(dt);
-                    ticks += 1;
-                }
-                world.step_frame(dt);
+                self.prepare_burn_scene(&mut world, false);
                 world.autopilot.enabled = false;
                 let ascent_nose = (world.vessel.rot * glam::DVec3::Y).normalize();
                 world.sas.set_mode(sim_core::SasMode::Hold, ascent_nose);
@@ -77,27 +106,7 @@ impl OrbitalSimApp {
                 );
             }
             StartupScene::Orbit | StartupScene::Map | StartupScene::SolarMap => {
-                world.autopilot.enabled = true;
-                let mut ticks = 0usize;
-                while ticks < 54_000 {
-                    world.step_physics_tick(dt);
-                    ticks += 1;
-                    if world.autopilot.phase == AscentPhase::OrbitAchieved {
-                        break;
-                    }
-                }
-                world.step_frame(dt);
-                // Top up all EC batteries to 100% and deploy solar panels in Orbit/Map/SolarMap
-                // so starting in orbit has ~100% battery and SAS/WASD never brown out!
-                for part in &mut world.vessel.parts {
-                    if let Some(&cap) = part.capacities_m3.get("ec") {
-                        if cap > 0.0 {
-                            part.resources_m3.insert("ec".to_string(), cap);
-                        }
-                    }
-                }
-                world.solar_deployed = true;
-                world.step_frame(0.001);
+                self.prepare_burn_scene(&mut world, true);
                 // Hand control back to SAS HOLD once the startup scene reaches stable orbit
                 // so the player can immediately steer with WASD or click any SAS mode!
                 world.autopilot.enabled = false;

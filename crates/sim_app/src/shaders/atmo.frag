@@ -118,7 +118,11 @@ void main() {
         float shadow_cyl = smoothstep(0.978, 1.006, perp_sun);
         float shadow = mix(shadow_cyl, 1.0, smoothstep(-0.08, 0.06, sun_dot));
 
-        float sun_airmass = 1.0 / max(sun_dot + 0.16, 0.045);
+        // Smooth curved-path air mass around twilight. A flat secant can abruptly
+        // saturate at the horizon, especially on the smaller atmospheric moons.
+        float scale_r = h_top / 5.6;
+        float grazing = sqrt(max(0.0, sun_dot * sun_dot + 2.0 * scale_r / rp));
+        float sun_airmass = 2.0 / max(grazing + sun_dot, 0.085);
         vec3 sun_trans = exp(-ext_coeff * clamp(sun_airmass * 0.20 * exp(-h_frac * 3.2), 0.0, 5.2));
 
         rayleigh_acc += dens_r * sun_trans * shadow * step_w;
@@ -135,7 +139,7 @@ void main() {
             float hemi = (dot(n_bf, MAG_AXIS) >= 0.0) ? 1.0 : -1.0;
             float s_lat = dot(n_bf, normalize(MAG_AXIS * hemi - sun_bf * 0.07));
             float band = smoothstep(0.885, 0.925, s_lat) * (1.0 - smoothstep(0.955, 0.985, s_lat));
-            float amt = band * smoothstep(0.22, -0.12, sun_dot);
+            float amt = band * (1.0 - smoothstep(-0.12, 0.22, sun_dot));
             if (amt > 0.004) {
                 float sheet = vnoise3(vec3(n_bf.x * 7.0, n_bf.z * 7.0, u_time_s * 0.09 + hemi * 3.7));
                 float rays = vnoise3(vec3(n_bf.z * 23.0 + sheet * 1.7, n_bf.x * 23.0, u_time_s * 0.21));

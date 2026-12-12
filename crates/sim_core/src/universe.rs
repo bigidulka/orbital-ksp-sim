@@ -20,9 +20,65 @@ pub const DOCKING_READY_REL_SPEED_M_S: f64 = 1.5;
 /// Gentle linear separation impulse (m/s) applied between vessels on undocking.
 pub const UNDOCK_SEPARATION_DV_M_S: f64 = 0.45;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrewMember {
+    #[serde(default)] pub samples: Vec<crate::world::expedition::SurfaceSample>,
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VesselRuntimeState {
+    pub paid_launch_cost:f64,
+    pub node: Option<crate::ManeuverNode>,
+    pub queue: Vec<crate::ManeuverNode>,
+    pub sas: crate::SasPid,
+    pub autopilot: crate::GravityTurnAutopilot,
+    pub groups: crate::ActionGroupBank,
+    pub crossfeed_off: bool,
+    pub auto_burn: bool,
+    pub landing_assist: bool,
+    pub stats: crate::MissionStats,
+    pub crew: Vec<CrewMember>,
+    pub eva_parent: Option<u64>,
+    pub docked: Vec<DockedModule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockedModule {
+    #[serde(default)] pub capacity: usize,
+    pub root: u64,
+    pub id: u64,
+    pub name: String,
+    pub runtime: VesselRuntimeState,
+}
+
+pub fn seats(v: &Vessel) -> usize {
+    v.parts.iter().map(|p| match p.part_id.as_str() {
+        "pod_mk1" | "pod_return" => 1,
+        "pod_lander_can" => 2,
+        "pod_heavy_orbital" => 3,
+        "pod_habitat" | "pod_starship_nose" => 4,
+        _ => 0,
+    }).sum()
+}
+
+impl VesselRuntimeState {
+    fn new(v: &Vessel, id: u64) -> Self {
+        let mut state = Self::default();
+        if seats(v) > 0 {
+            state.crew.push(CrewMember { samples:Vec::new(),id, name: format!("Pilot {id}") });
+        }
+        state
+    }
+}
+
 /// One persistent spacecraft, orbital station, or reusable booster tracked in the universe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackedVessel {
+    #[serde(default)]
+    pub runtime: VesselRuntimeState,
     pub id: u64,
     pub body_id: String,
     pub vessel: Vessel,
@@ -56,6 +112,7 @@ impl UniverseState {
     /// Initialize a persistent universe with a single active vessel (assigned `id = 1`).
     pub fn new_with_active(body_id: String, vessel: Vessel) -> Self {
         let tracked = TrackedVessel {
+            runtime: VesselRuntimeState::new(&vessel,1),
             id: 1,
             body_id,
             vessel,
@@ -104,6 +161,7 @@ impl UniverseState {
         let id = self.next_vessel_id;
         self.next_vessel_id = self.next_vessel_id.saturating_add(1);
         self.vessels.push(TrackedVessel {
+            runtime: VesselRuntimeState::new(&vessel,id),
             id,
             body_id,
             vessel,
@@ -671,6 +729,7 @@ impl UniverseState {
         let new_id = self.next_vessel_id;
         self.next_vessel_id = self.next_vessel_id.saturating_add(1);
         self.vessels.push(TrackedVessel {
+            runtime: VesselRuntimeState::default(),
             id: new_id,
             body_id,
             vessel: detached_vessel,

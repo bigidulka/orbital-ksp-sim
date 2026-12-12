@@ -1395,6 +1395,7 @@ impl PostFxPipeline {
         gl: &glow::Context,
         viewport_override: Option<([i32; 4], [i32; 4], bool)>,
         requested_msaa_samples: i32,
+        scale:f32,
     ) -> SavedFrameState {
         let prev_fbo = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
         let (prev_viewport, prev_scissor, scissor_was_enabled) =
@@ -1409,8 +1410,8 @@ impl PostFxPipeline {
                 (vp, sc, sc_en)
             };
 
-        let vp_w = prev_viewport[2];
-        let vp_h = prev_viewport[3];
+        let vp_w = (prev_viewport[2] as f32 * scale).ceil() as i32;
+        let vp_h = (prev_viewport[3] as f32 * scale).ceil() as i32;
 
         if self.disabled_on_error.get() || vp_w <= 0 || vp_h <= 0 {
             return SavedFrameState {

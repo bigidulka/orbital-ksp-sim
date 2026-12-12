@@ -1,0 +1,208 @@
+[[tech_tree]]
+id = "tier0_starter"
+title = "Starter Rocketry"
+tier = 0
+cost_science = 0.0
+requires = []
+part_ids = ["pod_mk1", "srb_hammer_radial", "eng_kestrel_sl", "tank_rp1_large", "tank_methalox_small", "decoupler_125", "fin_delta", "nosecone_aero", "parachute_mk16", "sci_thermometer", "eng_lark", "tank_rp1_small", "battery_250", "antenna_whip"]
+unlocked = true
+
+[[tech_tree]]
+id = "tier1_survivability"
+title = "Survivability & Science"
+tier = 1
+cost_science = 25.0
+requires = ["tier0_starter"]
+part_ids = ["heat_shield_125", "landing_leg_lt1", "sci_spectrometer"]
+
+[[tech_tree]]
+id = "orbital_propulsion"
+title = "Upper Stages"
+tier = 1
+cost_science = 20.0
+requires = ["tier0_starter"]
+part_ids = ["tank_methalox_med", "eng_raptor_vac"]
+
+[[tech_tree]]
+id = "small_probes"
+title = "Small Satellites"
+tier = 1
+cost_science = 15.0
+requires = ["tier0_starter"]
+part_ids = ["probe_micro", "decoupler_micro", "sci_camera"]
+
+[[tech_tree]]
+id = "recovery"
+title = "Canopy Systems"
+tier = 1
+cost_science = 12.0
+requires = ["tier0_starter"]
+part_ids = ["parachute_drogue", "parachute_radial", "wheel_rover"]
+
+[[tech_tree]]
+id = "power"
+title = "Power and Control"
+tier = 1
+cost_science = 18.0
+requires = ["tier0_starter"]
+part_ids = ["solar_compact", "reaction_wheel_small", "reaction_wheel_med"]
+
+[[tech_tree]]
+id = "tier2_heavy_rocketry"
+title = "Heavy Rocketry"
+tier = 2
+cost_science = 60.0
+requires = ["tier1_survivability"]
+part_ids = ["eng_titan_heavy", "tank_methalox_heavy", "decoupler_250"]
+
+[[tech_tree]]
+id = "cargo"
+title = "Cargo Integration"
+tier = 2
+cost_science = 28.0
+requires = ["orbital_propulsion"]
+part_ids = ["fairing_125", "adapter_service"]
+
+[[tech_tree]]
+id = "booster"
+title = "Side Boosters"
+tier = 2
+cost_science = 24.0
+requires = ["orbital_propulsion"]
+part_ids = ["tank_rp1_radial", "decoupler_radial"]
+
+[[tech_tree]]
+id = "reentry"
+title = "Return Vehicles"
+tier = 2
+cost_science = 38.0
+requires = ["tier1_survivability", "recovery"]
+part_ids = ["pod_return", "heat_shield_250", "landing_leg_heavy"]
+
+[[tech_tree]]
+id = "instrument_bus"
+title = "Instrument Bus"
+tier = 2
+cost_science = 32.0
+requires = ["small_probes", "power"]
+part_ids = ["battery_1200", "radiator_compact", "sci_magnetometer"]
+
+[[tech_tree]]
+id = "tier3_orbital_docking"
+title = "Orbital & Docking"
+tier = 3
+cost_science = 65.0
+requires = ["cargo", "instrument_bus"]
+part_ids = ["dock_0625", "dock_125", "rcs_block"]
+
+[[tech_tree]]
+id = "heavy_ports"
+title = "Heavy Docking"
+tier = 3
+cost_science = 48.0
+requires = ["tier2_heavy_rocketry"]
+part_ids = ["dock_250", "pod_heavy_orbital"]
+
+[[tech_tree]]
+id = "lunar"
+title = "Lunar Lander"
+tier = 3
+cost_science = 68.0
+requires = ["reentry"]
+part_ids = ["pod_lander_can", "eng_terrier_micro"]
+
+[[tech_tree]]
+id = "micromotors"
+title = "Orbital Maneuvers"
+tier = 3
+cost_science = 42.0
+requires = ["instrument_bus"]
+part_ids = ["tank_mono_micro", "eng_orbit_mono"]
+
+[[tech_tree]]
+id = "telemetry"
+title = "Deep Space Telemetry"
+tier = 3
+cost_science = 40.0
+requires = ["instrument_bus"]
+part_ids = ["probe_octo", "antenna_dish", "solar_large"]
+
+[[tech_tree]]
+id = "aeroshell"
+title = "Wide Fairings"
+tier = 3
+cost_science = 32.0
+requires = ["cargo"]
+part_ids = ["fairing_250", "fairing_nose_250"]
+
+[[tech_tree]]
+id = "tier4_deep_space_methalox"
+title = "Deep Space & Methalox"
+tier = 4
+cost_science = 110.0
+requires = ["aeroshell", "tier2_heavy_rocketry"]
+part_ids = ["eng_raptor_sl_heavy", "tank_methalox_superheavy", "decoupler_375"]
+
+[[tech_tree]]
+id = "transfer"
+title = "Heavy Transfer"
+tier = 4
+cost_science = 85.0
+requires = ["lunar", "tier2_heavy_rocketry"]
+part_ids = ["eng_raptor_vac_heavy", "tank_methalox_superheavy_short"]
+
+[[tech_tree]]
+id = "aero"
+title = "Controlled Descent"
+tier = 4
+cost_science = 65.0
+requires = ["aeroshell"]
+part_ids = ["fin_grid_heavy", "wing_delta_heavy"]
+
+[[tech_tree]]
+id = "station"
+title = "Orbital Laboratory"
+tier = 4
+cost_science = 95.0
+requires = ["tier3_orbital_docking", "heavy_ports"]
+part_ids = ["pod_habitat", "reaction_wheel_large"]
+
+[[tech_tree]]
+id = "surface"
+title = "Surface Geology"
+tier = 4
+cost_science = 60.0
+requires = ["lunar"]
+part_ids = ["wheel_heavy", "sci_gravimeter"]
+
+[[tech_tree]]
+id = "deep_cabin"
+title = "Extended Missions"
+tier = 4
+cost_science = 90.0
+requires = ["heavy_ports", "telemetry"]
+part_ids = ["pod_starship_nose", "radiator_large"]
+
+[[tech_tree]]
+id = "tier5_interplanetary_ion"
+title = "Interplanetary & Ion"
+tier = 5
+cost_science = 125.0
+requires = ["micromotors", "telemetry"]
+part_ids = ["eng_ion_hall", "tank_monoprop_ion"]
+
+[[tech_tree]]
+id = "cryo"
+title = "Cryogenic Transfer"
+tier = 5
+cost_science = 140.0
+requires = ["transfer"]
+part_ids = ["tank_hydrolox_small", "tank_hydrolox_large", "eng_cirrus"]
+
+[[tech_tree]]
+id = "outer_science"
+title = "Long Range Science"
+tier = 5
+cost_science = 110.0
+requires = ["surface", "telemetry"]
+part_ids = ["sci_dust", "rtg_compact"]

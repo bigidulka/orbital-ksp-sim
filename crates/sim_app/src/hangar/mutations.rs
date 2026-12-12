@@ -54,9 +54,9 @@ impl HangarState {
 
         let offset = compute_snap_offset(parent_def, new_def, mode);
         let sym = if mode == AttachMode::Radial {
-            sanitize_symmetry(self.symmetry_count)
+            if self.workshop.mirror {1} else {sanitize_symmetry(self.symmetry_count)}
         } else {
-            1
+            parent_inst.symmetry_count.max(1)
         };
 
         // Assign smart default stage index (decouplers bump stage below them!)
@@ -74,7 +74,7 @@ impl HangarState {
 
         self.push_undo();
         let uid = self.blueprint.next_uid();
-        self.blueprint.parts.push(PartInstance {
+        self.append_placement(vec![PartInstance {
             uid,
             part_id: part_id.to_string(),
             parent_uid: Some(parent_uid),
@@ -92,7 +92,7 @@ impl HangarState {
             fuel_fill_ratio: 1.0,
             radius_scale: 1.0,
             height_scale: 1.0,
-        });
+        }]);
         if mode != AttachMode::Radial {
             self.selected_uid = Some(uid);
         }
@@ -120,9 +120,9 @@ impl HangarState {
         };
 
         let sym = if snap.attach_mode == AttachMode::Radial {
-            sanitize_symmetry(snap.symmetry_count)
+            if self.workshop.mirror {1} else {sanitize_symmetry(snap.symmetry_count)}
         } else {
-            1
+            parent_inst.symmetry_count.max(1)
         };
 
         // Smart default stage index matching KSP staging conventions
@@ -138,7 +138,7 @@ impl HangarState {
 
         self.push_undo();
         let uid = self.blueprint.next_uid();
-        self.blueprint.parts.push(PartInstance {
+        self.append_placement(vec![PartInstance {
             uid,
             part_id: part_id.to_string(),
             parent_uid: Some(snap.parent_uid),
@@ -150,7 +150,7 @@ impl HangarState {
             fuel_fill_ratio: 1.0,
             radius_scale: 1.0,
             height_scale: 1.0,
-        });
+        }]);
         self.selected_uid = Some(uid);
         self.status_message = format!(
             "Snapped {} ({:?}, {}x) to #{}",
@@ -472,11 +472,34 @@ impl HangarState {
         );
 
         Some(DetachedSubtree {
+            origin_park: None,
             root_uid: uid,
             root_part_id: root_inst.part_id,
             parts,
             original_blueprint,
         })
+    }
+
+    /// Re-seat a rotated or resized root using exactly the same correction in the ghost and on commit.
+    pub fn subtree_snap_offset(&self,subtree:&DetachedSubtree,snap:&SnapTarget,catalog:&GameCatalog)->[f64;3]{
+        let Some(child)=subtree.parts.first() else { return snap.local_offset; };
+        let Some(cd)=catalog.part(&child.part_id) else { return snap.local_offset; };
+        let cs=child.scale_for(cd);
+        let Some(parent)=self.blueprint.parts.iter().find(|p|p.uid==snap.parent_uid) else{return snap.local_offset;};
+        let Some(pd)=catalog.part(&parent.part_id) else{return snap.local_offset;};
+        let ps=parent.scale_for(pd);
+        if snap.is_stack_node {
+            let kind=if snap.attach_mode==AttachMode::Top {AttachNodeKind::Bottom} else {AttachNodeKind::Top};
+            if let Some(node)=cd.node(kind) {
+                let v=glam::DVec3::from_array(node.offset);
+                let prior=Self::euler_deg_to_quat(child.local_rotation_deg).as_dquat();
+                let extra=Self::euler_deg_to_quat(self.held_rotation_deg).as_dquat();
+                let correction=extra*(v-prior*(v*glam::DVec3::new(cs.radius,cs.height,cs.radius)));
+                return (glam::DVec3::from_array(snap.local_offset)+correction).to_array();
+            }
+        }
+        rescale_attach_offset(snap.local_offset,snap.attach_mode,parent.local_rotation_deg,
+            (pd,ps,ps),(cd,PartScale::UNIT,cs))
     }
 
     /// Re-attach a previously detached `DetachedSubtree` onto a resolved 3D `SnapTarget`.
@@ -517,9 +540,9 @@ impl HangarState {
         }
 
         let sym = if snap.attach_mode == AttachMode::Radial {
-            sanitize_symmetry(snap.symmetry_count.max(1))
+            if self.workshop.mirror {1} else {sanitize_symmetry(snap.symmetry_count.max(1))}
         } else {
-            1
+            self.blueprint.parts.iter().find(|p|p.uid==snap.parent_uid).map_or(1,|p|p.symmetry_count)
         };
 
         let mut placed_parts = subtree.parts.clone();
@@ -537,20 +560,10 @@ impl HangarState {
         placed_parts[0].parent_uid = Some(snap.parent_uid);
         placed_parts[0].attach_mode = snap.attach_mode;
         placed_parts[0].local_offset = snap.local_offset;
+        let old_sym = placed_parts[0].symmetry_count;
+        Self::propagate_count(&mut placed_parts,old_sym,sym);
         placed_parts[0].symmetry_count = sym;
-        // `snap` was computed for a catalog-size root part; re-seat it if the held tank is scaled.
-        let parent = self.blueprint.parts.iter().find(|p| p.uid == snap.parent_uid);
-        let parent = parent.and_then(|p| Some((catalog.part(&p.part_id)?, p)));
-        if let (Some((pd, p)), Some(cd)) = (parent, catalog.part(&placed_parts[0].part_id)) {
-            let (ps, cs) = (p.scale_for(pd), placed_parts[0].scale_for(cd));
-            placed_parts[0].local_offset = rescale_attach_offset(
-                snap.local_offset,
-                snap.attach_mode,
-                [0.0; 3],
-                (pd, ps, ps),
-                (cd, PartScale::UNIT, cs),
-            );
-        }
+        placed_parts[0].local_offset=self.subtree_snap_offset(subtree,snap,catalog);
         if self.held_rotation_deg != [0.0, 0.0, 0.0] {
             let extra_quat = Self::euler_deg_to_quat(self.held_rotation_deg);
             for (idx, p) in placed_parts.iter_mut().enumerate() {
@@ -575,8 +588,8 @@ impl HangarState {
             }
         }
 
-        self.push_undo_snapshot(subtree.original_blueprint.clone());
-        self.blueprint.parts.extend(placed_parts);
+        self.record_drop(subtree);
+        self.append_placement(placed_parts);
         self.selected_uid = Some(placed_root_uid);
         self.held_rotation_deg = [0.0, 0.0, 0.0];
 
@@ -599,8 +612,13 @@ impl HangarState {
     /// undo history.
     pub fn cancel_subtree_grab(&mut self, subtree: DetachedSubtree) {
         let root_uid = subtree.root_uid;
+        if let Some(parked) = Self::original_park(&subtree) {
+            self.parked_subtrees.push(parked);
+        }
         self.blueprint = subtree.original_blueprint;
         self.selected_uid = Some(root_uid);
+        self.ensure_valid_selection();
+        self.revision = self.revision.wrapping_add(1);
         self.last_nudge_uid = None;
         self.status_message = format!("Canceled move of part #{root_uid}.");
     }
@@ -609,7 +627,7 @@ impl HangarState {
     /// `subtree.original_blueprint` onto `undo_stack` so deletion is cleanly undoable.
     pub fn discard_subtree(&mut self, subtree: DetachedSubtree) {
         let count = subtree.parts.len();
-        self.push_undo_snapshot(subtree.original_blueprint);
+        self.record_drop(&subtree);
         self.ensure_valid_selection();
         self.status_message = format!("Discarded {count} part(s).");
     }

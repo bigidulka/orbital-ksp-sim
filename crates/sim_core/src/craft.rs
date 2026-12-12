@@ -1402,7 +1402,14 @@ impl Vessel {
                 (prev_thr - max_delta).max(target_thr)
             };
 
+            // Reserve available EC before consuming propellant. Draw only the fraction actually burnt.
+            let electric = self.parts[idx].part_id == "eng_ion_hall";
+            let spooled_thr = if electric && dt>0.0 {
+                let ec: f64=self.parts.iter().filter_map(|p|p.resources_m3.get("ec")).sum();
+                spooled_thr.min(ec.max(0.)/(32.0*sym*dt))
+            } else {spooled_thr};
             if spooled_thr <= 1e-6 {
+                if electric && target_thr>1e-6 {self.parts[idx].engine_flameout=true;}
                 self.parts[idx].current_throttle = 0.0;
                 continue;
             }
@@ -1425,6 +1432,15 @@ impl Vessel {
             self.parts[idx].engine_flameout = false;
             let actual_thr = spooled_thr * burn_frac;
             self.parts[idx].current_throttle = actual_thr;
+            if electric {
+                let mut need=32.*sym*actual_thr*dt;
+                for storage in &mut self.parts {
+                    if let Some(ec)=storage.resources_m3.get_mut("ec") {
+                        let amount=need.min((*ec).max(0.)); *ec-=amount;need-=amount;
+                        if need<1e-12 {break;}
+                    }
+                }
+            }
 
             let f_engine = (thrust_vac - (thrust_vac - thrust_sl) * p_ratio).max(0.0)
                 * sym
@@ -1439,24 +1455,19 @@ impl Vessel {
             // r = (0, -L, 0), F = (fx, fy, fz) -> r × F = (-L*fz, 0, L*fx)
             let gx = (gimbal_cmd_body.z.clamp(-1.0, 1.0)) * max_gimbal_rad;
             let gz = (-gimbal_cmd_body.x.clamp(-1.0, 1.0)) * max_gimbal_rad;
-            let thrust_dir_body =
-                DVec3::new(gx.sin(), (gx.cos() * gz.cos()).max(0.5), gz.sin()).normalize();
-            let f_vec_body = thrust_dir_body * f_engine;
-
-            total_thrust_body += f_vec_body;
-
-            // Real lever-arm thrust torque `r_nozzle_rel_com × F_engine`:
-            // - Symmetric radial groups (`sym_u8 >= 2`) are evenly distributed around the centerline so
-            //   their lateral X/Z lever offsets cancel identically to zero, keeping only the axial Y lever!
-            // - Unbalanced / off-center single engines (`sym_u8 == 1`) preserve full (x, y, z) offset
-            //   relative to CoM, physically generating pitch/yaw torque that gimbal/SAS must fight!
-            let nozzle_y = eng_pos.y - 0.5 * part_height;
-            let lever = if sym_u8 >= 2 {
-                DVec3::new(0.0, nozzle_y - com.y, 0.0)
-            } else {
-                DVec3::new(eng_pos.x - com.x, nozzle_y - com.y, eng_pos.z - com.z)
-            };
-            total_torque_body += lever.cross(f_vec_body);
+            let [x,y,z] = self.parts[idx].local_rotation_deg.map(|a| (a as f64).to_radians());
+            let mount = DQuat::from_euler(glam::EulerRot::YXZ,y,x,z);
+            let local_dir = DVec3::new(gx.sin(), (gx.cos() * gz.cos()).max(0.5), gz.sin()).normalize();
+            // The gimbal command is shared in vehicle coordinates. Rotate each mount,
+            // including the application point, around the symmetry axis.
+            for copy in 0..sym_u8 {
+                let ring = DQuat::from_rotation_y(std::f64::consts::TAU * copy as f64 / sym);
+                let frame = ring * mount * ring.conjugate();
+                let force = (frame * local_dir) * (f_engine / sym);
+                let lever = ring * eng_pos - frame * DVec3::Y * (0.5 * part_height) - com;
+                total_thrust_body += force;
+                total_torque_body += lever.cross(force);
+            }
         }
 
         if burned_any {

@@ -14,6 +14,7 @@ pub(super) fn draw_flight_alerts_and_modals(
     mission_summary_open: &mut bool,
     mission_summary_dismissed: &mut bool,
     revert_to_pad: &mut bool,
+    revert_to_vab: &mut bool,
     go_to_vab: &mut bool,
     ui_clicked: &mut bool,
 ) {
@@ -148,7 +149,7 @@ pub(super) fn draw_flight_alerts_and_modals(
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-                    if !world.vessel.destroyed {
+                    if !world.vessel.destroyed && (world.vessel.landed || world.vessel.splashed) {
                         let rec_btn = egui::Button::new(
                             egui::RichText::new("Recover to VAB")
                                 .strong()
@@ -166,7 +167,7 @@ pub(super) fn draw_flight_alerts_and_modals(
                     }
                     if ui.button("Revert to VAB").clicked() {
                         *mission_summary_open = false;
-                        *go_to_vab = true;
+                        *revert_to_vab = true;
                     }
                     if ui.button("Continue").clicked() {
                         *mission_summary_open = false;

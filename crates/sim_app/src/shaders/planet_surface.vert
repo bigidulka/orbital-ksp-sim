@@ -1,7 +1,7 @@
 #version 330 core
 layout (location = 0) in vec3 a_pos;
 layout (location = 1) in vec3 a_normal;
-layout (location = 2) in vec4 a_color; // rgb = PQS biome albedo, a = ocean depth norm (0 = land)
+layout (location = 2) in vec4 a_color; // rgb = PQS biome albedo, a = signed water depth / 900 (negative = land)
 layout (location = 3) in vec2 a_meta;  // x = geometric slope (0..1), y = polar ice mask (0..1)
 
 uniform mat4 u_view_proj;

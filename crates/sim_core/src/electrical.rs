@@ -133,6 +133,7 @@ pub fn step_electrical_system(
             .part(&p.part_id)
             .map(|d| d.has_command())
             .unwrap_or(false);
+        if p.part_id=="rtg_compact" { ec_generation_w+=5.0*sym; }
         let is_dedicated_solar = contains_ascii_icase(&p.part_id, "solar");
 
         if is_command {
@@ -142,7 +143,7 @@ pub fn step_electrical_system(
         if !in_eclipse {
             if is_dedicated_solar {
                 if solar_deployed {
-                    ec_generation_w += 24.0 * sym * incidence_factor;
+                    ec_generation_w += (if p.part_id=="solar_large" {60.0} else {24.0}) * sym * incidence_factor;
                 }
             } else if is_command {
                 if solar_deployed {

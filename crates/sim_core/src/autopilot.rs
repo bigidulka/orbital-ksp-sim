@@ -2,7 +2,7 @@ use crate::orbit::KeplerianElements;
 use glam::{DQuat, DVec3};
 
 /// Stability Augmentation System modes (matches KSP 1-6 hotkeys + T toggle).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SasMode {
     Off,
     Hold,
@@ -58,7 +58,7 @@ pub enum AutopilotMode {
     GravityTurnOrbit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AscentPhase {
     Standby,
     VerticalClimb,
@@ -92,7 +92,7 @@ pub struct ControlCommand {
 
 /// PID attitude controller aligning the vessel's nose (+Y body) to a target inertial direction
 /// and damping angular velocity smoothly.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SasPid {
     pub mode: SasMode,
     pub hold_dir_world: Option<DVec3>,
@@ -288,7 +288,7 @@ impl SasPid {
 
 /// One-click Gravity-Turn Ascent Autopilot for reproducible launchpad-to-orbit insertion.
 /// Uses closed-loop pitch schedule + automatic staging + apoapsis coast + circularization burn!
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GravityTurnAutopilot {
     pub enabled: bool,
     pub target_orbit_alt_m: f64,

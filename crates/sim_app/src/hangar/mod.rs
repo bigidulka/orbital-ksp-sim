@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
 mod checks;
+mod draft;
+mod workshop;
+pub use workshop::{BuildTool, Shelf, Workshop, Fit};
 mod mutations;
 mod raycast;
 #[cfg(test)]
@@ -26,7 +29,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_UNDO_HISTORY: usize = 40;
-pub(super) const ALLOWED_SYMMETRY: [u8; 6] = [1, 2, 3, 4, 6, 8];
+pub(super) const ALLOWED_SYMMETRY: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 pub(super) const STACK_SNAP_CAPTURE_RADIUS_M: f32 = 1.35;
 pub(super) const MAX_OFFSET_NUDGE_M: f64 = 3.5;
 pub(super) const ROOT_Y_MIN_M: f64 = -4.0;
@@ -51,6 +54,7 @@ pub struct SnapTarget {
 pub struct DetachedSubtree {
     pub root_uid: u64,
     pub root_part_id: String,
+    pub origin_park: Option<(u64, Vec3)>,
     /// All parts belonging to this detached subtree (root first, followed by descendants).
     /// `parts[0].parent_uid` is `None`; children keep their internal `parent_uid` links intact!
     pub parts: Vec<PartInstance>,
@@ -128,6 +132,8 @@ struct HangarAnalysisCache {
 /// per-part tweakables, engineering checks, ray picking, and TOML save/load.
 pub struct HangarState {
     pub blueprint: VesselBlueprint,
+    pub workshop: Workshop,
+    autosave: Option<draft::Autosave>,
     pub selected_category: PartCategory,
     pub selected_uid: Option<u64>,
     pub attach_mode: AttachMode,
@@ -162,6 +168,8 @@ impl HangarState {
             save_slug: "custom_launcher".into(),
             blueprint,
             selected_category: PartCategory::Tank,
+            workshop: Workshop::load(&catalog.data_root),
+            autosave: None,
             selected_uid,
             attach_mode: AttachMode::Bottom,
             symmetry_count: 1,
@@ -520,6 +528,7 @@ impl HangarState {
         }
         let root_part_id = parts[0].part_id.clone();
         let subtree = DetachedSubtree {
+            origin_park: None,
             root_uid,
             root_part_id,
             parts,
@@ -607,6 +616,7 @@ impl HangarState {
         };
 
         Ok(DetachedSubtree {
+            origin_park: None,
             root_uid,
             root_part_id,
             parts,
@@ -733,7 +743,6 @@ fn sanitize_slug(name: &str) -> String {
 }
 
 pub(super) fn sanitize_symmetry(count: u8) -> u8 {
-    // Snap to nearest supported KSP symmetry count (1, 2, 3, 4, 6, 8)
     ALLOWED_SYMMETRY
         .iter()
         .copied()

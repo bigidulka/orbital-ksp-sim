@@ -172,6 +172,13 @@ pub fn sample_voronoi_craters(
         return (0.0, 0.0);
     }
 
+    // Rotate each impact population into its own frame before enumerating neighbours.
+    // The irrational-looking, orthonormal transform changes with the TOML seed. Tangent
+    // jitter is free to cross cell boundaries because all 27 neighbours contribute.
+    let axis = DVec3::new(hash_to_unit(seed) - 0.5,
+        hash_to_unit(splitmix64(seed)) - 0.5,
+        hash_to_unit(splitmix64(seed ^ 0x75b1_ead7)) - 0.5).normalize_or(DVec3::Y);
+    let dir = 2.0 * axis.dot(dir) * axis - dir;
     let p = dir * cell_frequency;
     let (bx, by, bz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
     let rim_w = rim_width.max(0.05);
@@ -201,9 +208,9 @@ pub fn sample_voronoi_craters(
                 let h3 = splitmix64(h2);
 
                 let cell_vec = DVec3::new(
-                    (cx as f64) + 0.22 + 0.56 * hash_to_unit(h0),
-                    (cy as f64) + 0.22 + 0.56 * hash_to_unit(h1),
-                    (cz as f64) + 0.22 + 0.56 * hash_to_unit(h2),
+                    (cx as f64) + 0.06 + 0.88 * hash_to_unit(h0),
+                    (cy as f64) + 0.06 + 0.88 * hash_to_unit(h1),
+                    (cz as f64) + 0.06 + 0.88 * hash_to_unit(h2),
                 );
                 let len_sq = cell_vec.length_squared();
                 if len_sq < 1e-12 {
@@ -239,7 +246,12 @@ pub fn sample_voronoi_craters(
                 // Scale crater depth linearly with crater diameter (physical depth-to-diameter ratio ~0.18-0.25)
                 // so small craters stay realistic bowls rather than vertical 50 deg shafts!
                 let depth_scale = (r_frac / r_max.max(0.1)).clamp(0.28, 1.0);
-                let x = chord_sq.sqrt() / radius_unit;
+                // Aged oblique impacts: mild elliptical compression, softened cavity
+                // and a central uplift on large, complex impacts. All terms taper inside
+                // the existing finite support, so overlapping rims cross cells smoothly.
+                let ellipse = (dir - center_dir).dot(axis) / radius_unit;
+                let age = hash_to_unit(splitmix64(h3));
+                let x = (chord_sq / (radius_unit * radius_unit) + 0.26 * age * ellipse * ellipse).sqrt();
                 let cavity = x * x - 1.0;
                 let rim_x = (x - 1.0 - rim_w).min(0.0);
                 let rim_shape = ((rim_x * rim_x) / (rim_w * rim_w)) * rim_ratio;
@@ -249,7 +261,10 @@ pub fn sample_voronoi_craters(
                 let win_fade = 1.0 - smoothstep(1.10, 1.46, box_inf);
                 let w = edge_fade * shell_fade * win_fade;
 
-                total_delta_m += crater_shape * (eff_depth_m * depth_scale) * w;
+                let uplift = 0.15 * smoothstep(0.66, 0.92, depth_scale)
+                    * (1.0 - smoothstep(0.0, 0.32, x));
+                total_delta_m += (crater_shape + uplift) * (eff_depth_m * depth_scale)
+                    * w * (1.0 - 0.31 * age);
                 max_rim_factor = max_rim_factor.max(smoothstep(0.70, 0.98, x) * w);
             }
         }
@@ -390,13 +405,19 @@ fn evaluate_profile(body: &BodyDef, profile: &TerrainProfile, dir: DVec3, pad: D
                 if ksc_region > 1e-4 {
                     let coast_e = coast_east_m
                         + 850.0 * (n_m * 0.00024).sin()
-                        + 420.0 * (n_m * 0.00068 + 1.1).cos();
+                        + 420.0 * (n_m * 0.00068 + 1.1).cos()
+                        + 125.0 * (n_m * 0.00225 + 0.3).sin()
+                        + 48.0 * (n_m * 0.00454 - 0.8).cos()
+                        + 14.0 * (n_m * 0.01752).sin();
                     let inland_m = coast_e - e_m;
 
-                    let local_h = if inland_m <= -60.0 {
-                        profile.sea_level_m - 12.0 - (-60.0 - inland_m).min(8000.0) * 0.04
+                    // Continuous beach and shelf. The previous 12 m seabed step
+                    // turned the interpolated coastline into a row of grid cells.
+                    let local_h = if inland_m <= 0.0 {
+                        profile.sea_level_m + inland_m.max(-8000.0) * 0.04
                     } else {
-                        let plain_h = smoothstep(-60.0, 1200.0, inland_m) * site_alt;
+                        let plain_h = profile.sea_level_m + (site_alt-profile.sea_level_m)
+                            * (1.0 - (-inland_m / 250.0).exp());
                         let hills_env = smoothstep(radius_flat_m, 6500.0, arc_dist_m)
                             * smoothstep(200.0, 3200.0, inland_m);
                         let hill_wave = 0.5
@@ -583,6 +604,10 @@ mod tests {
         assert!((s_apron.height_m - 10.0).abs() < 1e-6, "apron height={}", s_apron.height_m);
         assert!((s_edge.height_m - 10.0).abs() < 1e-6, "edge height={}", s_edge.height_m);
 
+        let dry = terrain_sample_at(terran, (pad + east * (3000.0 / terran.radius_m)).normalize(), pad);
+        let wet = terrain_sample_at(terran, (pad + east * (5000.0 / terran.radius_m)).normalize(), pad);
+        assert!(dry.height_m > 0.1 && dry.ocean_depth_m == 0.0);
+        assert!(wet.height_m == 0.0 && wet.ocean_depth_m > 0.0);
         let s_ocean = terrain_sample_at(terran, (pad + east * (8000.0 / terran.radius_m)).normalize(), pad);
         assert!(s_ocean.height_m.abs() < 1e-6, "east ocean height={}", s_ocean.height_m);
         assert!(s_ocean.ocean_depth_m > 1.0, "east ocean depth={}", s_ocean.ocean_depth_m);

@@ -1,8 +1,11 @@
 //! Career progression engine: Science experiments, progressive Contracts,
-//! 6-tier Tech Tree part gating, Surface Flags, and atomic TOML persistence.
+//! TOML-defined Tech Tree part gating, Surface Flags, and atomic TOML persistence.
 //!
 //! Defaults to [`CareerMode::Sandbox`] so players can build freely, while allowing
 //! seamless toggling to [`CareerMode::Career`] in Settings/VAB.
+
+mod definitions;
+mod missions;
 
 use serde::{Deserialize, Serialize};
 use sim_data::BodyDef;
@@ -68,7 +71,11 @@ pub fn classify_situation(
         return ScienceSituation::Landed;
     }
 
-    let alt = if alt_m.is_finite() { alt_m.max(0.0) } else { 0.0 };
+    let alt = if alt_m.is_finite() {
+        alt_m.max(0.0)
+    } else {
+        0.0
+    };
     let atmo_top = body
         .atmosphere
         .as_ref()
@@ -132,6 +139,35 @@ pub struct ScienceReport {
     pub science_earned: f64,
 }
 
+/// The default variant is only for reading pre-expedition save files. A catalog
+/// must supply a real objective for every mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Goal {
+    #[default]
+    Legacy,
+    Altitude,
+    Orbit,
+    Visit,
+    Land,
+    Mach,
+    Parachute,
+    StageClimb,
+    ReturnSpace,
+    SplashSpace,
+    Circular,
+    Solar,
+    Eclipse,
+    Probe,
+    PartOrbit,
+    Rendezvous,
+    Docked,
+    EvaOrbit,
+    EvaLand,
+    Flag,
+    Report,
+}
+
 /// Milestone contract awarding Funds and Science on first completion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Contract {
@@ -140,7 +176,22 @@ pub struct Contract {
     pub description: String,
     pub reward_funds: f64,
     pub reward_science: f64,
+    #[serde(default)]
     pub completed: bool,
+    #[serde(default)]
+    pub program: String,
+    #[serde(default)]
+    pub kind: Goal,
+    #[serde(default)]
+    pub bodies: Vec<String>,
+    #[serde(default)]
+    pub threshold: f64,
+    #[serde(default)]
+    pub part: String,
+    #[serde(default)]
+    pub experiment: String,
+    #[serde(default)]
+    pub situation: Option<ScienceSituation>,
 }
 
 /// Tech tree node unlocking a curated set of parts in [`CareerMode::Career`].
@@ -150,7 +201,10 @@ pub struct TechNode {
     pub title: String,
     pub tier: u8,
     pub cost_science: f64,
+    #[serde(default)]
     pub unlocked: bool,
+    #[serde(default)]
+    pub requires: Vec<String>,
     pub part_ids: Vec<String>,
 }
 
@@ -197,7 +251,7 @@ impl Default for CareerState {
 }
 
 impl CareerState {
-    /// Construct a fresh progression state in [`CareerMode::Sandbox`] with 8 progressive
+    /// Construct a fresh progression state in [`CareerMode::Sandbox`] with progressive
     /// contracts, a 6-tier tech tree (Tier 0 Starter unlocked), and starting funds.
     pub fn new_default() -> Self {
         Self {
@@ -205,8 +259,8 @@ impl CareerState {
             science_points: 0.0,
             funds: 50_000.0,
             completed_reports: Vec::new(),
-            contracts: default_contracts(),
-            tech_tree: default_tech_tree(),
+            contracts: definitions::built_in().contracts.clone(),
+            tech_tree: definitions::built_in().tech_tree.clone(),
             flags: Vec::new(),
             next_flag_id: 1,
         }
@@ -230,8 +284,13 @@ impl CareerState {
         !found_in_tree
     }
 
-    /// Spend accumulated science points to unlock tech node `node_id`.
-    /// Requires the previous tier (`tier - 1`) to be unlocked when `tier > 0`.
+    pub fn prerequisites_met(&self, node: &TechNode) -> bool {
+        node.requires
+            .iter()
+            .all(|id| self.tech_tree.iter().any(|t| t.id == *id && t.unlocked))
+    }
+
+    /// Spend science after checking every incoming prerequisite edge.
     pub fn unlock_tech(&mut self, node_id: &str) -> Result<String, String> {
         let idx = self
             .tech_tree
@@ -239,15 +298,15 @@ impl CareerState {
             .position(|n| n.id == node_id)
             .ok_or_else(|| format!("Unknown tech node '{node_id}'"))?;
         if self.tech_tree[idx].unlocked {
-            return Err(format!("Tech node '{}' is already unlocked", self.tech_tree[idx].title));
+            return Err(format!(
+                "Tech node '{}' is already unlocked",
+                self.tech_tree[idx].title
+            ));
         }
 
-        let target_tier = self.tech_tree[idx].tier;
-        if target_tier > 0 && !self.tech_tree.iter().any(|n| n.tier == target_tier - 1 && n.unlocked)
-        {
+        if !self.prerequisites_met(&self.tech_tree[idx]) {
             return Err(format!(
-                "Unlock Tier {} before researching '{}'",
-                target_tier - 1,
+                "Missing prerequisites for '{}'",
                 self.tech_tree[idx].title
             ));
         }
@@ -300,53 +359,6 @@ impl CareerState {
         Some(report)
     }
 
-    /// Evaluate all incomplete contracts against live telemetry and pay out newly completed ones.
-    #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_contracts(
-        &mut self,
-        body_id: &str,
-        alt_m: f64,
-        periapsis_alt_m: f64,
-        orbit_valid: bool,
-        is_hyperbolic: bool,
-        landed: bool,
-        destroyed: bool,
-    ) -> Vec<String> {
-        if destroyed || !alt_m.is_finite() {
-            return Vec::new();
-        }
-        let mut newly_completed = Vec::new();
-        for c in &mut self.contracts {
-            if c.completed {
-                continue;
-            }
-            let met = match c.id.as_str() {
-                "first_launch" => alt_m > 500.0,
-                "escape_atmo" => body_id == "terran" && alt_m > 70_000.0,
-                "stable_orbit" => {
-                    body_id == "terran"
-                        && orbit_valid
-                        && !is_hyperbolic
-                        && periapsis_alt_m.is_finite()
-                        && periapsis_alt_m > 70_000.0
-                }
-                "selene_soi" => body_id == "selene",
-                "selene_land" => body_id == "selene" && landed,
-                "glacies_visit" => body_id == "glacies",
-                "ares_transfer" => body_id == "ares",
-                "jovian_expedition" => matches!(body_id, "jovian" | "thalassa" | "cryon"),
-                _ => false,
-            };
-            if met {
-                c.completed = true;
-                self.funds += c.reward_funds;
-                self.science_points += c.reward_science;
-                newly_completed.push(c.title.clone());
-            }
-        }
-        newly_completed
-    }
-
     /// Plant a persistent surface flag on `body_id` at normalized `body_fixed_dir`.
     pub fn plant_flag(
         &mut self,
@@ -356,10 +368,15 @@ impl CareerState {
         title: &str,
         mission_time_s: f64,
     ) -> SurfaceFlag {
-        let len_sq = body_fixed_dir[0].powi(2) + body_fixed_dir[1].powi(2) + body_fixed_dir[2].powi(2);
+        let len_sq =
+            body_fixed_dir[0].powi(2) + body_fixed_dir[1].powi(2) + body_fixed_dir[2].powi(2);
         let dir = if len_sq.is_finite() && len_sq > 1e-12 {
             let inv = 1.0 / len_sq.sqrt();
-            [body_fixed_dir[0] * inv, body_fixed_dir[1] * inv, body_fixed_dir[2] * inv]
+            [
+                body_fixed_dir[0] * inv,
+                body_fixed_dir[1] * inv,
+                body_fixed_dir[2] * inv,
+            ]
         } else {
             [1.0, 0.0, 0.0]
         };
@@ -370,9 +387,21 @@ impl CareerState {
             id,
             body_id: body_id.to_string(),
             body_fixed_dir: dir,
-            altitude_m: if altitude_m.is_finite() { altitude_m } else { 0.0 },
-            title: if title.trim().is_empty() { format!("Flag #{id}") } else { title.trim().to_string() },
-            mission_time_s: if mission_time_s.is_finite() { mission_time_s.max(0.0) } else { 0.0 },
+            altitude_m: if altitude_m.is_finite() {
+                altitude_m
+            } else {
+                0.0
+            },
+            title: if title.trim().is_empty() {
+                format!("Flag #{id}")
+            } else {
+                title.trim().to_string()
+            },
+            mission_time_s: if mission_time_s.is_finite() {
+                mission_time_s.max(0.0)
+            } else {
+                0.0
+            },
         };
         self.flags.push(flag.clone());
         flag
@@ -383,17 +412,28 @@ impl CareerState {
         let encoded = toml::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize CareerState to TOML: {e}"))?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create career directory '{}': {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create career directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
         }
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("career.toml");
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("career.toml");
         let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
         let tmp_path = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
             _ => PathBuf::from(tmp_name),
         };
-        fs::write(&tmp_path, encoded.as_bytes())
-            .map_err(|e| format!("Failed to write temp career file '{}': {e}", tmp_path.display()))?;
+        fs::write(&tmp_path, encoded.as_bytes()).map_err(|e| {
+            format!(
+                "Failed to write temp career file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
@@ -419,123 +459,20 @@ impl CareerState {
         if !state.funds.is_finite() || state.funds < 0.0 {
             state.funds = 50_000.0;
         }
-        if state.contracts.is_empty() {
-            state.contracts = default_contracts();
-        }
-        if state.tech_tree.is_empty() {
-            state.tech_tree = default_tech_tree();
-        }
+        // Preserve mod-specific IDs when loading through application slots. The
+        // standalone APIs also work with saves outside the data directory.
+        let definitions = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|root| definitions::Definitions::read(&root.join("career")).ok())
+            .unwrap_or_else(|| definitions::built_in().clone());
+        state.reconcile(definitions);
         let max_flag_id = state.flags.iter().map(|f| f.id).max().unwrap_or(0);
         if state.next_flag_id <= max_flag_id {
             state.next_flag_id = max_flag_id.saturating_add(1);
         }
         state
     }
-}
-
-fn contract(id: &str, title: &str, desc: &str, funds: f64, sci: f64) -> Contract {
-    Contract {
-        id: id.into(),
-        title: title.into(),
-        description: desc.into(),
-        reward_funds: funds,
-        reward_science: sci,
-        completed: false,
-    }
-}
-
-fn default_contracts() -> Vec<Contract> {
-    vec![
-        contract("first_launch", "First Liftoff", "Launch a rocket past 500 m altitude.", 15_000.0, 15.0),
-        contract("escape_atmo", "Cross the Karman Line", "Climb above Terran's 70 km atmosphere into space.", 30_000.0, 30.0),
-        contract("stable_orbit", "Achieve Stable Terran Orbit", "Establish a closed orbit around Terran with periapsis > 70 km.", 75_000.0, 60.0),
-        contract("selene_soi", "Enter Selene Sphere of Influence", "Execute a translunar injection and enter Selene's SOI.", 120_000.0, 100.0),
-        contract("selene_land", "Land Safely on Selene", "Touch down intact on the surface of Selene.", 250_000.0, 180.0),
-        contract("glacies_visit", "Explore Icy Moon Glacies", "Navigate to Terran's outer icy moon Glacies.", 180_000.0, 140.0),
-        contract("ares_transfer", "Reach Red Planet Ares", "Fly an interplanetary transfer and enter Ares's SOI.", 400_000.0, 280.0),
-        contract("jovian_expedition", "Jovian System Expedition", "Enter the SOI of Jovian, Thalassa, or Cryon.", 700_000.0, 450.0),
-    ]
-}
-
-fn tech_node(id: &str, title: &str, tier: u8, cost: f64, unlocked: bool, parts: &[&str]) -> TechNode {
-    TechNode {
-        id: id.into(),
-        title: title.into(),
-        tier,
-        cost_science: cost,
-        unlocked,
-        part_ids: parts.iter().map(|s| (*s).to_string()).collect(),
-    }
-}
-
-fn default_tech_tree() -> Vec<TechNode> {
-    vec![
-        tech_node(
-            "tier0_starter",
-            "Starter Rocketry",
-            0,
-            0.0,
-            true,
-            &[
-                "pod_mk1", "srb_hammer_radial", "eng_kestrel_sl", "tank_rp1_large",
-                "tank_methalox_small", "decoupler_125", "fin_delta", "nosecone_aero",
-                "parachute_mk16", "sci_thermometer",
-            ],
-        ),
-        tech_node(
-            "tier1_survivability",
-            "Survivability & Science",
-            1,
-            25.0,
-            false,
-            &[
-                "heat_shield_125", "landing_leg_lt1", "reaction_wheel_med",
-                "tank_methalox_med", "eng_raptor_vac", "sci_spectrometer",
-            ],
-        ),
-        tech_node(
-            "tier2_heavy_rocketry",
-            "Heavy Rocketry",
-            2,
-            60.0,
-            false,
-            &[
-                "eng_titan_heavy", "tank_methalox_heavy", "tank_rp1_radial",
-                "decoupler_250", "decoupler_radial", "fairing_125",
-            ],
-        ),
-        tech_node(
-            "tier3_orbital_docking",
-            "Orbital & Docking",
-            3,
-            110.0,
-            false,
-            &[
-                "pod_heavy_orbital", "pod_lander_can", "probe_octo",
-                "eng_terrier_micro", "fairing_250", "fairing_nose_250",
-            ],
-        ),
-        tech_node(
-            "tier4_deep_space_methalox",
-            "Deep Space & Methalox",
-            4,
-            200.0,
-            false,
-            &[
-                "pod_starship_nose", "eng_raptor_sl_heavy", "eng_raptor_vac_heavy",
-                "tank_methalox_superheavy", "tank_methalox_superheavy_short",
-                "decoupler_375", "fin_grid_heavy", "wing_delta_heavy",
-            ],
-        ),
-        tech_node(
-            "tier5_interplanetary_ion",
-            "Interplanetary & Ion",
-            5,
-            350.0,
-            false,
-            &["eng_ion_hall", "tank_monoprop_ion"],
-        ),
-    ]
 }
 
 #[cfg(test)]
@@ -559,14 +496,38 @@ mod tests {
         let terran = catalog.body("terran").expect("terran");
         let selene = catalog.body("selene").expect("selene");
 
-        assert_eq!(classify_situation(terran, 0.0, true, false), ScienceSituation::Landed);
-        assert_eq!(classify_situation(terran, 0.0, false, true), ScienceSituation::Splashed);
-        assert_eq!(classify_situation(terran, 5_000.0, false, false), ScienceSituation::FlyingLow);
-        assert_eq!(classify_situation(terran, 40_000.0, false, false), ScienceSituation::FlyingHigh);
-        assert_eq!(classify_situation(terran, 120_000.0, false, false), ScienceSituation::SpaceLow);
-        assert_eq!(classify_situation(terran, 500_000.0, false, false), ScienceSituation::SpaceHigh);
-        assert_eq!(classify_situation(selene, 15_000.0, false, false), ScienceSituation::SpaceLow);
-        assert_eq!(classify_situation(selene, 250_000.0, false, false), ScienceSituation::SpaceHigh);
+        assert_eq!(
+            classify_situation(terran, 0.0, true, false),
+            ScienceSituation::Landed
+        );
+        assert_eq!(
+            classify_situation(terran, 0.0, false, true),
+            ScienceSituation::Splashed
+        );
+        assert_eq!(
+            classify_situation(terran, 5_000.0, false, false),
+            ScienceSituation::FlyingLow
+        );
+        assert_eq!(
+            classify_situation(terran, 40_000.0, false, false),
+            ScienceSituation::FlyingHigh
+        );
+        assert_eq!(
+            classify_situation(terran, 120_000.0, false, false),
+            ScienceSituation::SpaceLow
+        );
+        assert_eq!(
+            classify_situation(terran, 500_000.0, false, false),
+            ScienceSituation::SpaceHigh
+        );
+        assert_eq!(
+            classify_situation(selene, 15_000.0, false, false),
+            ScienceSituation::SpaceLow
+        );
+        assert_eq!(
+            classify_situation(selene, 250_000.0, false, false),
+            ScienceSituation::SpaceHigh
+        );
 
         assert!((situation_multiplier(ScienceSituation::Landed) - 1.5).abs() < 1e-9);
         assert!((situation_multiplier(ScienceSituation::Splashed) - 1.3).abs() < 1e-9);
@@ -576,9 +537,17 @@ mod tests {
         assert!((situation_multiplier(ScienceSituation::SpaceHigh) - 1.8).abs() < 1e-9);
 
         for (id, expected) in [
-            ("terran", 1.0), ("selene", 3.5), ("glacies", 4.5), ("ares", 6.5),
-            ("deimos", 7.0), ("cythera", 8.0), ("pyros", 9.0), ("jovian", 10.0),
-            ("thalassa", 12.0), ("cryon", 11.0), ("sol", 14.0),
+            ("terran", 1.0),
+            ("selene", 3.5),
+            ("glacies", 4.5),
+            ("ares", 6.5),
+            ("deimos", 7.0),
+            ("cythera", 8.0),
+            ("pyros", 9.0),
+            ("jovian", 10.0),
+            ("thalassa", 12.0),
+            ("cryon", 11.0),
+            ("sol", 14.0),
         ] {
             assert!((body_science_multiplier(id) - expected).abs() < 1e-9);
         }
@@ -592,18 +561,42 @@ mod tests {
 
         // Base 12 * Landed (1.5) * Selene (3.5) = 63.0 Sci.
         let r1 = career
-            .run_experiment(selene, 0.0, true, false, "thermo_baro", "Thermal & Baro", 12.0)
+            .run_experiment(
+                selene,
+                0.0,
+                true,
+                false,
+                "thermo_baro",
+                "Thermal & Baro",
+                12.0,
+            )
             .expect("first experiment should succeed");
         assert_eq!(r1.body_id, "selene");
         assert_eq!(r1.situation, ScienceSituation::Landed);
         assert!((r1.science_earned - 63.0).abs() < 1e-6);
         assert!(career
-            .run_experiment(selene, 0.0, true, false, "thermo_baro", "Thermal & Baro", 12.0)
+            .run_experiment(
+                selene,
+                0.0,
+                true,
+                false,
+                "thermo_baro",
+                "Thermal & Baro",
+                12.0
+            )
             .is_none());
 
         // Different situation on same body succeeds (SpaceLow: 12 * 1.4 * 3.5 = 58.8).
         let r2 = career
-            .run_experiment(selene, 20_000.0, false, false, "thermo_baro", "Thermal & Baro", 12.0)
+            .run_experiment(
+                selene,
+                20_000.0,
+                false,
+                false,
+                "thermo_baro",
+                "Thermal & Baro",
+                12.0,
+            )
             .expect("different situation should succeed");
         assert!((r2.science_earned - 58.8).abs() < 1e-6);
         assert!((career.science_points - 121.8).abs() < 1e-6);
@@ -612,14 +605,15 @@ mod tests {
     #[test]
     fn contracts_evaluate_progressively_and_never_double_pay() {
         let mut career = CareerState::new_default();
-        assert_eq!(career.contracts.len(), 8);
+        assert_eq!(career.contracts.len(), 44);
         let init_funds = career.funds;
 
         assert!(career
             .evaluate_contracts("terran", 80_000.0, 75_000.0, true, false, false, true)
             .is_empty());
 
-        let done = career.evaluate_contracts("terran", 120_000.0, 95_000.0, true, false, false, false);
+        let done =
+            career.evaluate_contracts("terran", 120_000.0, 95_000.0, true, false, false, false);
         assert_eq!(done.len(), 3);
         assert!((career.science_points - 105.0).abs() < 1e-6);
         assert!((career.funds - (init_funds + 120_000.0)).abs() < 1e-6);
@@ -627,18 +621,58 @@ mod tests {
             .evaluate_contracts("terran", 120_000.0, 95_000.0, true, false, false, false)
             .is_empty());
 
-        assert_eq!(career.evaluate_contracts("selene", 0.0, -200_000.0, false, false, true, false).len(), 2);
-        assert_eq!(career.evaluate_contracts("glacies", 15_000.0, 10_000.0, true, false, false, false).len(), 1);
-        assert_eq!(career.evaluate_contracts("ares", 80_000.0, 60_000.0, true, false, false, false).len(), 1);
-        assert_eq!(career.evaluate_contracts("thalassa", 90_000.0, 70_000.0, true, false, false, false).len(), 1);
-        assert!(career.contracts.iter().all(|c| c.completed));
+        assert_eq!(
+            career
+                .evaluate_contracts("selene", 0.0, -200_000.0, false, false, true, false)
+                .len(),
+            2
+        );
+        assert_eq!(
+            career
+                .evaluate_contracts("glacies", 15_000.0, 10_000.0, true, false, false, false)
+                .len(),
+            1
+        );
+        assert_eq!(
+            career
+                .evaluate_contracts("ares", 80_000.0, 60_000.0, true, false, false, false)
+                .len(),
+            1
+        );
+        assert_eq!(
+            career
+                .evaluate_contracts("thalassa", 90_000.0, 70_000.0, true, false, false, false)
+                .len(),
+            1
+        );
+        let excursions = [
+            ("selene", false),
+            ("glacies", true),
+            ("ares", true),
+            ("deimos", false),
+            ("cythera", false),
+            ("pyros", false),
+            ("cryon", true),
+            ("thalassa", true),
+        ];
+        for (body, landed) in excursions {
+            let altitude = if landed { 0.0 } else { 205_000.0 };
+            for count in [1, 0] {
+                let completed = career
+                    .evaluate_contracts(body, altitude, altitude, !landed, false, landed, false);
+                assert_eq!(completed.len(), count, "{body}");
+            }
+        }
+        assert_eq!(career.contracts.iter().filter(|c| c.completed).count(), 16);
+        assert!(career.contracts.iter().take(16).all(|c| c.completed));
+        assert!(career.contracts[16..].iter().all(|c| !c.completed));
     }
 
     #[test]
     fn tech_tree_gating_and_sandbox_override() {
         let mut career = CareerState::new_default();
         assert_eq!(career.mode, CareerMode::Sandbox);
-        assert_eq!(career.tech_tree.len(), 6);
+        assert_eq!(career.tech_tree.len(), 26);
         assert!(career.is_part_unlocked("eng_ion_hall"));
 
         career.mode = CareerMode::Career;
@@ -649,10 +683,113 @@ mod tests {
 
         career.science_points = 500.0;
         assert!(career.unlock_tech("tier2_heavy_rocketry").is_err());
-        let title = career.unlock_tech("tier1_survivability").expect("unlock tier1");
+        let title = career
+            .unlock_tech("tier1_survivability")
+            .expect("unlock tier1");
         assert_eq!(title, "Survivability & Science");
         assert!((career.science_points - 475.0).abs() < 1e-6);
         assert!(career.is_part_unlocked("heat_shield_125"));
+    }
+
+    #[test]
+    fn expedition_catalog_and_legacy_save_keep_research_and_contracts() {
+        let catalog = load_test_catalog();
+        let mut old = CareerState::new_default();
+        let mut known = std::collections::BTreeSet::new();
+        for tech in &old.tech_tree {
+            for id in &tech.part_ids {
+                assert!(known.insert(id.clone()), "duplicate gate: {id}");
+                assert!(catalog.part(id).is_some(), "missing part: {id}");
+            }
+        }
+        assert!(known.len() >= 75);
+        old.mode = CareerMode::Career;
+        old.contracts.truncate(8);
+        old.contracts[0].completed = true;
+        old.tech_tree.retain(|n| n.id.starts_with("tier"));
+        for node in &mut old.tech_tree {
+            node.requires.clear();
+            node.unlocked = node.tier <= 1;
+        }
+        // Model the original six-node data layout, before branch splitting.
+        assert_eq!(old.tech_tree.len(), 6);
+        let dir = PathBuf::from(std::env::var("HOME").unwrap())
+            .join("Projects/_tmp")
+            .join(format!("orbital-career-upgrade-{}", std::process::id()));
+        let path = dir.join("legacy.toml");
+        old.save_atomic(&path).unwrap();
+        let restored = CareerState::load_or_default(&path);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!(restored.contracts.len(), 44);
+        assert!(restored.contracts[0].completed);
+        assert!(restored.is_part_unlocked("solar_compact"));
+        assert!(!restored.is_part_unlocked("rtg_compact"));
+    }
+
+    #[test]
+    fn catalog_rejects_bad_edges_thresholds_and_references() {
+        let catalog = load_test_catalog();
+        let data = definitions::built_in();
+        data.validate_references(&catalog).unwrap();
+        let tech = include_str!("../../../data/career/tech_tree.toml");
+        let jobs = include_str!("../../../data/career/contracts.toml");
+        let cycle = tech.replacen(
+            "requires = [\"tier0_starter\"]",
+            "requires = [\"tier1_survivability\"]",
+            1,
+        );
+        assert!(definitions::Definitions::parse(&cycle, jobs).is_err());
+        let invalid = jobs.replacen("threshold = 500.0", "threshold = nan", 1);
+        assert!(definitions::Definitions::parse(tech, &invalid).is_err());
+        let mut bad = data.clone();
+        bad.contracts[0].bodies = vec!["nonexistent".into()];
+        assert!(bad.validate_references(&catalog).is_err());
+        let mut bad = data.clone();
+        bad.tech_tree[0].part_ids.push("nonexistent".into());
+        assert!(bad.validate_references(&catalog).is_err());
+    }
+
+    #[test]
+    fn branching_tech_and_extended_world_observations_survive_reload() {
+        let catalog = load_test_catalog();
+        let mut state = CareerState::new_default();
+        state.mode = CareerMode::Career;
+        state.science_points = 100.0;
+        state.unlock_tech("small_probes").unwrap();
+        assert!(state.unlock_tech("instrument_bus").is_err());
+        state.sync_catalog(&catalog).unwrap();
+        assert!(!state.is_part_unlocked("solar_compact"));
+        state.unlock_tech("power").unwrap();
+        state.unlock_tech("instrument_bus").unwrap();
+        assert!(state.is_part_unlocked("sci_magnetometer"));
+        let bp = catalog.vessels.get("orbital_starter").unwrap();
+        let mut w = crate::SimWorld::new_on_launchpad(catalog.clone(), bp).unwrap();
+        assert!(state.evaluate_flight(&w).is_empty());
+        w.vessel.landed = false;
+        w.vessel.pos = glam::DVec3::X * (w.body().radius_m + 4000.0);
+        w.aero_state.mach = 1.2;
+        state
+            .run_experiment(
+                w.body(),
+                4000.0,
+                false,
+                false,
+                "thermo_baro",
+                "Temperature",
+                3.,
+            )
+            .unwrap();
+        let awards = state.evaluate_flight(&w);
+        for id in ["first_launch", "sound_barrier", "survey_barometer"] {
+            let item = state.contracts.iter().find(|c| c.id == id).unwrap();
+            assert!(item.completed && awards.contains(&item.title));
+        }
+        let balance = (state.funds, state.science_points);
+        let mut reloaded: CareerState = toml::from_str(&toml::to_string(&state).unwrap()).unwrap();
+        reloaded.sync_catalog(&catalog).unwrap();
+        assert!(reloaded.evaluate_flight(&w).is_empty());
+        assert_eq!(balance, (reloaded.funds, reloaded.science_points));
     }
 
     #[test]
@@ -683,7 +820,7 @@ mod tests {
 
         let missing = CareerState::load_or_default(&dir.join("does_not_exist.toml"));
         assert_eq!(missing.mode, CareerMode::Sandbox);
-        assert_eq!(missing.contracts.len(), 8);
+        assert_eq!(missing.contracts.len(), 44);
 
         let _ = fs::remove_dir_all(&dir);
     }

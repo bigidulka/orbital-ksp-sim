@@ -133,12 +133,13 @@ impl OrbitalSimApp {
             }
         }
 
-        if toggle_helper {
+        let translating = self.scene != AppScene::Hangar && self.world.as_ref().is_some_and(|w|w.vessel.rcs_enabled);
+        if toggle_helper && !translating {
             self.show_ascent_helper = !self.show_ascent_helper;
             self.ascent_helper_user_toggled = true;
             self.audio.trigger(SoundEvent::UiClick);
         }
-        if toggle_telem {
+        if toggle_telem && !translating {
             self.show_telemetry_card = !self.show_telemetry_card;
             self.audio.trigger(SoundEvent::UiClick);
         }

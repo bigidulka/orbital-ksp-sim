@@ -1,0 +1,1352 @@
+# Flight systems, surface equipment and expedition payloads
+
+[[parts]]
+id = "solar_compact"
+name = "Daybreak S Solar Array"
+category = "Utility"
+description = "Small photovoltaic wing cassette with a 40 EC buffer. Deploy with SOL."
+dry_mass_kg = 24.0
+drag_cd = 0.17
+cross_section_m2 = 0.30191
+max_temp_k = 1350.0
+color_rgb = [0.12, 0.24, 0.47]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "solar_glass"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.31
+radius_bottom = 0.31
+height = 0.22
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.11, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.11, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.31, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 40.0 }
+
+[[parts]]
+id = "solar_large"
+name = "Daybreak L Solar Array"
+category = "Utility"
+description = "Station photovoltaic wing cassette with a 160 EC buffer. Deploy with SOL."
+dry_mass_kg = 84.0
+drag_cd = 0.17
+cross_section_m2 = 1.22718
+max_temp_k = 1300.0
+color_rgb = [0.12, 0.24, 0.47]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "solar_glass"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 0.38
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.19, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.19, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 160.0 }
+
+[[parts]]
+id = "rtg_compact"
+name = "Nightwatch RTG"
+category = "Utility"
+description = "Compact deep-space power source with a 90 EC reserve."
+dry_mass_kg = 76.0
+drag_cd = 0.17
+cross_section_m2 = 0.18096
+max_temp_k = 2250.0
+color_rgb = [0.2, 0.23, 0.27]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.24
+radius_bottom = 0.24
+height = 0.58
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.29, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.29, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.24, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 90.0 }
+
+[[parts]]
+id = "battery_250"
+name = "Cell Pack 250"
+category = "Utility"
+description = "Compact 250 EC instrument battery."
+dry_mass_kg = 22.0
+drag_cd = 0.17
+cross_section_m2 = 0.3068
+max_temp_k = 1900.0
+color_rgb = [0.2, 0.23, 0.27]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.3125
+radius_bottom = 0.3125
+height = 0.19
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.095, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.095, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.3125, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 250.0 }
+
+[[parts]]
+id = "battery_1200"
+name = "Cell Ring 1200"
+category = "Utility"
+description = "Rechargeable 1200 EC reserve for extended eclipses."
+dry_mass_kg = 92.0
+drag_cd = 0.17
+cross_section_m2 = 1.22718
+max_temp_k = 1900.0
+color_rgb = [0.73, 0.76, 0.8]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 0.28
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.14, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.14, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 1200.0 }
+
+[[parts]]
+id = "radiator_compact"
+name = "Brine S Radiator"
+category = "Utility"
+description = "Finned heat exchanger with an integrated coolant temperature sensor."
+dry_mass_kg = 29.0
+drag_cd = 0.17
+cross_section_m2 = 0.11341
+max_temp_k = 2350.0
+color_rgb = [0.66, 0.68, 0.71]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "thermal_blanket"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.19
+radius_bottom = 0.19
+height = 0.64
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.19, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "coolant_temp"
+base_value = 3.0
+
+[[parts]]
+id = "radiator_large"
+name = "Brine L Radiator"
+category = "Utility"
+description = "Large heat exchanger with a thermal flux monitor."
+dry_mass_kg = 81.0
+drag_cd = 0.17
+cross_section_m2 = 0.34212
+max_temp_k = 2550.0
+color_rgb = [0.66, 0.68, 0.71]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "thermal_blanket"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.33
+radius_bottom = 0.33
+height = 1.32
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.66, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.66, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.33, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "thermal_flux"
+base_value = 6.0
+
+[[parts]]
+id = "wheel_rover"
+name = "Pathfinder Wheel"
+category = "Utility"
+description = "Light terrain wheel with a wheel motor battery."
+dry_mass_kg = 38.0
+drag_cd = 0.17
+cross_section_m2 = 0.09
+max_temp_k = 1900.0
+color_rgb = [0.2, 0.23, 0.27]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.29
+radius_bottom = 0.29
+height = 0.58
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.29, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 25.0 }
+
+[[parts]]
+id = "wheel_heavy"
+name = "Moraine Wheel"
+category = "Utility"
+description = "Wide rugged wheel with a high-capacity wheel motor battery."
+dry_mass_kg = 88.0
+drag_cd = 0.17
+cross_section_m2 = 0.21
+max_temp_k = 1900.0
+color_rgb = [0.2, 0.23, 0.27]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.46
+radius_bottom = 0.46
+height = 0.92
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.46, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 65.0 }
+
+[[parts]]
+id = "dock_0625"
+name = "Docking Port XS"
+category = "Utility"
+description = "0.625 m capture ring with independent latch power."
+dry_mass_kg = 32.0
+drag_cd = 0.17
+cross_section_m2 = 0.3068
+max_temp_k = 2250.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.88, 0.49, 0.09]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.3125
+radius_bottom = 0.3125
+height = 0.18
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.09, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.09, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 12.0 }
+
+[[parts]]
+id = "dock_125"
+name = "Docking Port S"
+category = "Utility"
+description = "1.25 m capture ring with independent latch power."
+dry_mass_kg = 85.0
+drag_cd = 0.17
+cross_section_m2 = 1.22718
+max_temp_k = 2250.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.88, 0.49, 0.09]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 0.29
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.145, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.145, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 32.0 }
+
+[[parts]]
+id = "dock_250"
+name = "Docking Port L"
+category = "Utility"
+description = "2.5 m capture ring with independent latch power."
+dry_mass_kg = 242.0
+drag_cd = 0.17
+cross_section_m2 = 4.90874
+max_temp_k = 2250.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.88, 0.49, 0.09]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 0.47
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.235, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.235, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 80.0 }
+
+[[parts]]
+id = "rcs_block"
+name = "Thruster Quad"
+category = "Utility"
+description = "Radial translation cluster with a local monopropellant cartridge."
+dry_mass_kg = 22.0
+drag_cd = 0.17
+cross_section_m2 = 0.06605
+max_temp_k = 1900.0
+color_rgb = [0.73, 0.76, 0.8]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.145
+radius_bottom = 0.145
+height = 0.32
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.145, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { monoprop = 0.012 }
+
+[[parts]]
+id = "antenna_dish"
+name = "Farfield Dish"
+category = "Utility"
+description = "Directional radio observatory for mapping the microwave background."
+dry_mass_kg = 47.0
+drag_cd = 0.17
+cross_section_m2 = 0.45365
+max_temp_k = 1900.0
+color_rgb = [0.87, 0.88, 0.9]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "white_paint"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.38
+radius_bottom = 0.38
+height = 0.55
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.275, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.275, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.38, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "microwave_map"
+base_value = 12.0
+
+[[parts]]
+id = "antenna_whip"
+name = "Whistler Antenna"
+category = "Utility"
+description = "Thin plasma-wave receiver for low-frequency surveys."
+dry_mass_kg = 10.0
+drag_cd = 0.17
+cross_section_m2 = 0.0227
+max_temp_k = 1900.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.085
+radius_bottom = 0.085
+height = 0.65
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.325, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.325, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.085, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "plasma_waves"
+base_value = 5.0
+
+[[parts]]
+id = "reaction_wheel_small"
+name = "Gyro S"
+category = "Utility"
+description = "Compact attitude wheel for small satellites."
+dry_mass_kg = 38.0
+drag_cd = 0.17
+cross_section_m2 = 0.3068
+max_temp_k = 1900.0
+color_rgb = [0.2, 0.23, 0.27]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.3125
+radius_bottom = 0.3125
+height = 0.24
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.12, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.12, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.3125, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 3500.0
+sas_capable = true
+
+[[parts]]
+id = "reaction_wheel_large"
+name = "Gyro L"
+category = "Utility"
+description = "Large stabilizer ring for stations and cargo vehicles."
+dry_mass_kg = 285.0
+drag_cd = 0.17
+cross_section_m2 = 4.90874
+max_temp_k = 1900.0
+color_rgb = [0.2, 0.23, 0.27]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 0.44
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.22, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.22, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [1.25, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 28500.0
+sas_capable = true
+
+[[parts]]
+id = "landing_leg_heavy"
+name = "Mesa Landing Strut"
+category = "Utility"
+description = "Long radial support for wide landers."
+dry_mass_kg = 118.0
+drag_cd = 0.17
+cross_section_m2 = 0.34
+max_temp_k = 2200.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Fin"
+radius_top = 0.15
+radius_bottom = 0.46
+height = 1.78
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.0, 0.0, 0.0]
+
+[[parts]]
+id = "parachute_drogue"
+name = "Stream Drogue"
+category = "Utility"
+description = "Small precursor canopy for initial braking in thin air."
+dry_mass_kg = 36.0
+drag_cd = 0.17
+cross_section_m2 = 0.16619
+max_temp_k = 1900.0
+color_rgb = [0.66, 0.68, 0.71]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "thermal_blanket"
+
+[parts.dimensions]
+kind = "Cone"
+radius_top = 0.05
+radius_bottom = 0.23
+height = 0.36
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.18, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.23, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Parachute"
+deployed_cd = 1.72
+deploy_area_m2 = 14.0
+min_pressure_pa = 1800.0
+
+[[parts]]
+id = "parachute_radial"
+name = "Tern Radial Canopy"
+category = "Utility"
+description = "High-area recovery pack for mounting in symmetrical pairs."
+dry_mass_kg = 82.0
+drag_cd = 0.17
+cross_section_m2 = 0.21237
+max_temp_k = 1900.0
+color_rgb = [0.87, 0.88, 0.9]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "white_paint"
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.17
+radius_bottom = 0.26
+height = 0.56
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.26, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Parachute"
+deployed_cd = 1.72
+deploy_area_m2 = 68.0
+min_pressure_pa = 5500.0
+
+[[parts]]
+id = "heat_shield_250"
+name = "Basin Return Shield"
+category = "Utility"
+description = "Broad ablative base for a 2.5 m return vehicle."
+dry_mass_kg = 460.0
+drag_cd = 0.17
+cross_section_m2 = 5.06707
+max_temp_k = 3650.0
+color_rgb = [0.24, 0.19, 0.16]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "heatshield"
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 1.25
+radius_bottom = 1.27
+height = 0.34
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.17, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.17, 0.0]
+
+[[parts.modules]]
+type = "HeatShield"
+ablator_kg = 410.0
+emissivity = 0.94
+
+[[parts]]
+id = "probe_micro"
+name = "Mica Probe"
+category = "Pod"
+description = "Autonomous nanosatellite with a 95 EC buffer."
+dry_mass_kg = 69.0
+drag_cd = 0.17
+cross_section_m2 = 0.3068
+max_temp_k = 1900.0
+color_rgb = [0.89, 0.59, 0.22]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "gold_foil"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.3125
+radius_bottom = 0.3125
+height = 0.28
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.14, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.14, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.3125, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 1650.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 95.0 }
+
+[[parts]]
+id = "pod_return"
+name = "Dawn Return Capsule"
+category = "Pod"
+description = "Compact return cabin with integrated propellant reserve."
+dry_mass_kg = 835.0
+drag_cd = 0.17
+cross_section_m2 = 1.22718
+max_temp_k = 2410.0
+color_rgb = [0.87, 0.88, 0.9]
+accent_rgb = [0.82, 0.33, 0.13]
+material = "white_paint"
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.34
+radius_bottom = 0.625
+height = 1.32
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.66, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.66, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 7800.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 195.0, monoprop = 0.02 }
+
+[[parts]]
+id = "pod_habitat"
+name = "Haven Orbital Lab"
+category = "Pod"
+description = "Pressurised science cabin with a microgravity laboratory."
+dry_mass_kg = 2910.0
+drag_cd = 0.17
+cross_section_m2 = 4.90874
+max_temp_k = 1900.0
+color_rgb = [0.87, 0.88, 0.9]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "white_paint"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 2.1
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 1.05, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -1.05, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [1.25, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Command"
+reaction_torque_nm = 14800.0
+sas_capable = true
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 650.0, monoprop = 0.032 }
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "habitat_lab"
+base_value = 15.0
+
+[[parts]]
+id = "sci_magnetometer"
+name = "Compass Magnetometer"
+category = "Utility"
+description = "Measure the local magnetic environment."
+dry_mass_kg = 16.0
+drag_cd = 0.17
+cross_section_m2 = 0.04524
+max_temp_k = 1900.0
+color_rgb = [0.89, 0.59, 0.22]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "gold_foil"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.12
+radius_bottom = 0.12
+height = 0.34
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.17, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.17, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.12, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "magnetometer"
+base_value = 7.0
+
+[[parts]]
+id = "sci_camera"
+name = "Survey Camera"
+category = "Utility"
+description = "Collect optical imagery of a new region."
+dry_mass_kg = 24.0
+drag_cd = 0.17
+cross_section_m2 = 0.09079
+max_temp_k = 1900.0
+color_rgb = [0.89, 0.59, 0.22]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "gold_foil"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.17
+radius_bottom = 0.17
+height = 0.27
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.135, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.135, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.17, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "camera"
+base_value = 9.0
+
+[[parts]]
+id = "sci_gravimeter"
+name = "Gradient Gravimeter"
+category = "Utility"
+description = "Map variations in local gravity."
+dry_mass_kg = 43.0
+drag_cd = 0.17
+cross_section_m2 = 0.19635
+max_temp_k = 1900.0
+color_rgb = [0.89, 0.59, 0.22]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "gold_foil"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.25
+radius_bottom = 0.25
+height = 0.43
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.215, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.215, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.25, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "gravimeter"
+base_value = 13.0
+
+[[parts]]
+id = "sci_dust"
+name = "Dust Collector"
+category = "Utility"
+description = "Sample fine particles along the flight path."
+dry_mass_kg = 21.0
+drag_cd = 0.17
+cross_section_m2 = 0.10179
+max_temp_k = 1900.0
+color_rgb = [0.89, 0.59, 0.22]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "gold_foil"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.18
+radius_bottom = 0.18
+height = 0.35
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.175, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.175, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.18, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Science"
+experiment_id = "dust"
+base_value = 8.0
+
+[[parts]]
+id = "tank_mono_micro"
+name = "P-90 Service Tank"
+category = "Tank"
+description = "Propellant storage for translation and docking."
+dry_mass_kg = 20.0
+drag_cd = 0.17
+cross_section_m2 = 0.3068
+max_temp_k = 2120.0
+color_rgb = [0.73, 0.76, 0.8]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.3125
+radius_bottom = 0.3125
+height = 0.45
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.225, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.225, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.3125, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { monoprop = 0.09 }
+
+[[parts]]
+id = "tank_hydrolox_small"
+name = "Cirrus Transfer Tank"
+category = "Tank"
+description = "Compact cryogenic supply for the Cirrus transfer engine."
+dry_mass_kg = 260.0
+drag_cd = 0.17
+cross_section_m2 = 1.22718
+max_temp_k = 2120.0
+color_rgb = [0.84, 0.45, 0.21]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "sofi_foam"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 3.4
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 1.7, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -1.7, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { lox = 1.02, lh2 = 2.74 }
+
+[[parts]]
+id = "tank_hydrolox_large"
+name = "Cirrus Long Tank"
+category = "Tank"
+description = "Extended cryogenic supply for deep space expeditions."
+dry_mass_kg = 1380.0
+drag_cd = 0.17
+cross_section_m2 = 4.90874
+max_temp_k = 2120.0
+color_rgb = [0.84, 0.45, 0.21]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "sofi_foam"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 1.25
+radius_bottom = 1.25
+height = 6.2
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 3.1, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -3.1, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [1.25, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { lox = 7.65, lh2 = 20.53 }
+
+[[parts]]
+id = "tank_rp1_small"
+name = "Lark Short Tank"
+category = "Tank"
+description = "Short first stage reservoir for instrument flights."
+dry_mass_kg = 220.0
+drag_cd = 0.17
+cross_section_m2 = 1.22718
+max_temp_k = 2120.0
+color_rgb = [0.87, 0.88, 0.9]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "white_paint"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.625
+radius_bottom = 0.625
+height = 2.05
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 1.025, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -1.025, 0.0]
+
+[[parts.attach_nodes]]
+id = "radial"
+kind = "Radial"
+offset = [0.625, 0.0, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { lox = 1.48, rp1 = 0.803 }
+
+[[parts]]
+id = "eng_cirrus"
+name = "Cirrus Transfer Engine"
+category = "Engine"
+description = "High-efficiency vacuum stage for hydrolox vehicles."
+dry_mass_kg = 392.0
+drag_cd = 0.17
+cross_section_m2 = 1.13097
+max_temp_k = 2780.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.625
+radius_bottom = 0.6
+height = 1.2
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.6, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.6, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 115000.0
+thrust_sl_n = 34000.0
+isp_vac_s = 442.0
+isp_sl_s = 186.0
+gimbal_deg = 4.0
+mixture = { lox = 0.85714, lh2 = 0.14286 }
+plume_color_rgb = [0.25, 0.72, 1.0]
+soot_density = 0.015
+steam_ratio = 0.72
+
+[[parts]]
+id = "eng_lark"
+name = "Lark Lifter"
+category = "Engine"
+description = "Compact kerosene engine for small instrument carriers."
+dry_mass_kg = 242.0
+drag_cd = 0.17
+cross_section_m2 = 0.58088
+max_temp_k = 2780.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.625
+radius_bottom = 0.43
+height = 1.12
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.56, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.56, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 78000.0
+thrust_sl_n = 70500.0
+isp_vac_s = 317.0
+isp_sl_s = 279.0
+gimbal_deg = 4.0
+mixture = { lox = 0.722, rp1 = 0.278 }
+plume_color_rgb = [1.0, 0.51, 0.22]
+soot_density = 0.31
+steam_ratio = 0.28
+
+[[parts]]
+id = "eng_orbit_mono"
+name = "Pebble Orbital Motor"
+category = "Engine"
+description = "Fine monopropellant propulsion for orbital adjustments."
+dry_mass_kg = 65.0
+drag_cd = 0.17
+cross_section_m2 = 0.40715
+max_temp_k = 2780.0
+color_rgb = [0.67, 0.7, 0.72]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "stainless"
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.38
+radius_bottom = 0.36
+height = 0.78
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.39, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.39, 0.0]
+
+[[parts.modules]]
+type = "Engine"
+thrust_vac_n = 14800.0
+thrust_sl_n = 6500.0
+isp_vac_s = 268.0
+isp_sl_s = 190.0
+gimbal_deg = 4.0
+mixture = { monoprop = 1.0 }
+plume_color_rgb = [0.36, 0.91, 0.72]
+soot_density = 0.015
+steam_ratio = 0.28
+
+[[parts]]
+id = "decoupler_micro"
+name = "Pinch Separator"
+category = "Decoupler"
+description = "Narrow satellite deployment ring."
+dry_mass_kg = 26.0
+drag_cd = 0.17
+cross_section_m2 = 0.3068
+max_temp_k = 1900.0
+color_rgb = [0.2, 0.23, 0.27]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "aluminum"
+
+[parts.dimensions]
+kind = "Cylinder"
+radius_top = 0.3125
+radius_bottom = 0.3125
+height = 0.19
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.095, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.095, 0.0]
+
+[[parts.modules]]
+type = "Decoupler"
+ejection_impulse_ns = 145.0
+
+[[parts]]
+id = "adapter_service"
+name = "Coupler Service Bay"
+category = "Utility"
+description = "Tapered 1.25 m to 2.5 m load adapter with an integrated service reserve."
+dry_mass_kg = 178.0
+drag_cd = 0.17
+cross_section_m2 = 4.90874
+max_temp_k = 2330.0
+color_rgb = [0.87, 0.88, 0.9]
+accent_rgb = [0.11, 0.53, 0.74]
+material = "white_paint"
+
+[parts.dimensions]
+kind = "Frustum"
+radius_top = 0.625
+radius_bottom = 1.25
+height = 0.84
+
+[[parts.attach_nodes]]
+id = "top"
+kind = "Top"
+offset = [0.0, 0.42, 0.0]
+
+[[parts.attach_nodes]]
+id = "bottom"
+kind = "Bottom"
+offset = [0.0, -0.42, 0.0]
+
+[[parts.modules]]
+type = "Tank"
+capacities = { ec = 250.0, monoprop = 0.08 }

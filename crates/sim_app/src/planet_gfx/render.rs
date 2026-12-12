@@ -35,6 +35,7 @@ pub struct PlanetGfx {
     earth_uniforms: EarthUniforms,
     earth_albedo_tex: glow::Texture,
     earth_aux_tex: glow::Texture,
+    atlases: std::cell::RefCell<super::bake::SurfaceAtlases>,
 
     terrain_program: glow::Program,
     terrain_uniforms: TerrainUniforms,
@@ -231,6 +232,7 @@ impl PlanetGfx {
                 earth_uniforms,
                 earth_albedo_tex,
                 earth_aux_tex,
+                atlases: Default::default(),
                 terrain_program,
                 terrain_uniforms,
                 clipmap_vao,
@@ -426,6 +428,12 @@ impl PlanetGfx {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.earth_aux_tex));
 
             let eu = &self.earth_uniforms;
+            gl.active_texture(glow::TEXTURE2);
+            let atlas = self.atlases.borrow_mut().poll(gl, planet.terrain_key);
+            gl.bind_texture(glow::TEXTURE_2D, Some(atlas.unwrap_or(self.earth_albedo_tex)));
+            u_i32(gl, &eu.atlas, 2);
+            u_i32(gl, &eu.atlas_ready, atlas.is_some() as i32);
+            u_i32(gl, &eu.planet_seed, planet.terrain_key as i32);
             let basis = planet.body_basis.to_cols_array();
             u_i32(gl, &eu.albedo_tex, 0);
             u_i32(gl, &eu.aux_tex, 1);
@@ -447,6 +455,8 @@ impl PlanetGfx {
             gl.bind_vertex_array(Some(self.sphere_vao));
             gl.draw_elements(glow::TRIANGLES, self.sphere_index_count, glow::UNSIGNED_INT, 0);
             if opaque_clipmap_first { gl.disable(glow::POLYGON_OFFSET_FILL); }
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
@@ -641,6 +651,13 @@ impl PlanetGfx {
 
             gl.use_program(Some(self.surface_program));
             let u = &self.surface_uniforms;
+            u_i32(gl, &u.planet_seed, planet.terrain_key as i32);
+            u_vec3(gl, &u.pad_dir, planet.pad_dir);
+            // Warm the atlas for the orbit transition while the local mesh is in view.
+            if alt_m > 0.20 * planet.radius {
+                gl.active_texture(glow::TEXTURE2);
+                self.atlases.borrow_mut().poll(gl, planet.terrain_key);
+            }
             u_mat4(gl, &u.view_proj, &vp);
             u_mat4(gl, &u.light_vp, &lvp);
             u_vec3(gl, &u.planet_center, planet.center);
@@ -730,6 +747,7 @@ impl PlanetGfx {
             gl.delete_program(self.ring_program);
             gl.delete_texture(self.earth_albedo_tex);
             gl.delete_texture(self.earth_aux_tex);
+            self.atlases.borrow_mut().clear(gl);
             gl.delete_vertex_array(self.sky_vao);
             gl.delete_vertex_array(self.star_vao);
             gl.delete_buffer(self.star_vbo);

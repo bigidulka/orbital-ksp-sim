@@ -64,7 +64,13 @@ impl HangarState {
         }
         if self.blueprint.parts[idx].symmetry_count != sym {
             self.push_undo();
-            self.blueprint.parts[idx].symmetry_count = sym;
+            let old = self.blueprint.parts[idx].symmetry_count;
+            let ids = super::collect_subtree_preorder(&self.blueprint, uid);
+            for part in &mut self.blueprint.parts {
+                if ids.contains(&part.uid) && (part.symmetry_count==old || part.attach_mode!=AttachMode::Radial) {
+                    part.symmetry_count = sym;
+                }
+            }
             self.status_message = format!("Set part #{uid} symmetry to {sym}×.");
         }
     }

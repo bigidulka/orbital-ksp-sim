@@ -239,6 +239,31 @@ impl OrbitalSimApp {
         if tokens.is_empty() { return (err_msg("Empty command"), false); }
         let (cmd, args, mut quit) = (tokens[0].to_ascii_lowercase(), &tokens[1..], false);
         let res = match cmd.as_str() {
+            "demo" => (|| {
+                match args.first().map(String::as_str).unwrap_or("start"){
+                    "start"=>self.begin_demo(),"stop"=>self.end_demo(false),"take"=>self.end_demo(true),
+                    "seek"=>{let t=parse_f64(args,1,"seconds")?;self.begin_demo();self.seek_demo(t as f32);}
+                    _=>return Err("Use demo start|stop|take|seek <seconds>".into())
+                }
+                Ok(ok_msg(if self.demo.is_some(){"Tour active"}else{"Tour stopped"}))
+            })(),
+            "screenshot" => (|| {
+                let ctx=ctx.ok_or("Requires a GUI session")?;
+                let path=PathBuf::from(args.first().ok_or("Usage: screenshot <path.png>")?);
+                if path.extension().and_then(|v|v.to_str())!=Some("png") || path.exists() || self.perf.capture.is_some() {return Err("Choose a new .png file and wait for pending captures".into());}
+                self.perf.capture=Some(path);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                Ok(ok_msg("Capture queued"))
+            })(),
+            "quality" => self.perf.quality(args.first().map(String::as_str).unwrap_or("auto")).map(|()| {self.update_quality();self.perf.report()}),
+            "benchmark" => {
+                match args.first().map(String::as_str).unwrap_or("report"){
+                    "start"=>{self.perf.frames.clear();self.perf.recording=true;Ok(self.perf.report())},
+                    "stop"=>{self.perf.recording=false;Ok(self.perf.report())},
+                    "report"=>Ok(self.perf.report()),
+                    _=>Err("Use benchmark start|stop|report".into())
+                }
+            },
             "state" => Ok(self.build_state_json()),
             "quit" => { quit = true; if let Some(c) = ctx { c.send_viewport_cmd(egui::ViewportCommand::Close); } Ok(ok_msg("Closing sim_app")) }
             "scene" | "start_scene" | "pause" | "pause_menu" | "settings" | "cam" | "map_focus" | "graphics" => self.dispatch_ui_cmd(&cmd, args),
@@ -497,28 +522,40 @@ impl OrbitalSimApp {
                 self.hangar.reset_held_rotation(); self.vab_pick_cache = None;
                 Ok(format!("{{\"ok\":true,\"parts\":{},\"message\":{}}}", count, j_str(&format!("Loaded subassembly '{slug}'"))))
             }
-            "launch" => { self.launch_current_vessel(); if self.world.is_none() { return Err(self.hangar.status_message.clone()); } Ok(ok_msg(&self.toast_message)) }
+            "launch" => { let previous=self.world.as_ref().map(|w|w.universe.active_vessel_id);self.launch_current_vessel(); if self.world.is_none() || previous==self.world.as_ref().map(|w|w.universe.active_vessel_id) { return Err(self.hangar.status_message.clone()); } Ok(ok_msg(&self.toast_message)) }
             _ => Err(format!("Unknown VAB command '{cmd}'")),
         }
     }
 
     fn dispatch_flight_cmd(&mut self, cmd: &str, args: &[String]) -> Result<String, String> {
         match cmd {
+            "recover" => return self.recover_vehicle().map(|message|ok_msg(&message)),
+            "revert" => { if self.checkpoint.is_none(){return Err("No launch checkpoint".into());}
+                self.revert(match args.first().map(String::as_str){Some("pad")=>true,Some("vab")=>false,_=>return Err("Use revert pad|vab".into())});
+                return Ok(ok_msg("Reverted"));
+            }
             "career_mode" => {
                 let m = args.first().ok_or("Usage: career_mode <sandbox|career>")?;
-                self.career.mode = match m.to_ascii_lowercase().as_str() {
+                let mode = match m.to_ascii_lowercase().as_str() {
                     "sandbox" => CareerMode::Sandbox, "career" => CareerMode::Career,
                     other => return Err(format!("Unknown career_mode '{other}' (expected sandbox|career)")),
                 };
-                self.ui_settings.career_mode = self.career.mode == CareerMode::Career; self.save_career_pub();
+                self.set_mode(mode);
                 return Ok(ok_msg(&format!("Career mode set to {:?}", self.career.mode)));
             }
             "unlock_tech" => {
                 let title = self.career.unlock_tech(args.first().ok_or("Usage: unlock_tech <node_id>")?)?;
                 self.save_career_pub(); return Ok(ok_msg(&format!("Unlocked tech '{title}'")));
             }
-            "quicksave" => { if self.world.is_none() { return Err("No active flight world to quicksave".into()); } self.trigger_quicksave(); return Ok(ok_msg(&self.toast_message)); }
-            "quickload" => { if !self.quicksave_path.exists() { return Err(format!("Quicksave '{}' missing", self.quicksave_path.display())); } self.trigger_quickload(); return Ok(ok_msg(&self.toast_message)); }
+            "save_slot" | "load_slot" | "quicksave" | "quickload" => {
+                let path=if cmd.ends_with("_slot") {
+                    let slot=args.first().ok_or("Give slot name")?;
+                    if slot.is_empty() || slot.len()>48 || !slot.chars().all(|c|c.is_ascii_alphanumeric()|| c=='-'||c=='_') {return Err("Invalid slot name".into());}
+                    self.data_dir.join("saves").join(format!("flight_{slot}.toml"))
+                }else{self.quicksave_path.clone()};
+                if cmd=="quicksave" || cmd=="save_slot" {self.save_slot(&path)?;return Ok(ok_msg("Saved"))}
+                self.load_slot(&path)?;return Ok(ok_msg("Loaded"))
+            }
             "run_science" => {
                 if self.world.is_none() { return Err("No active flight world for science".into()); }
                 let (count, earned) = self.run_all_onboard_science_pub();
@@ -581,7 +618,7 @@ impl OrbitalSimApp {
                 if idx > max_idx { return Err(format!("Warp index {idx} out of range 0..={max_idx}")); }
                 world.warp_target_met_s = None;
                 let req_wf = world.warp_levels[idx];
-                if req_wf > 4.5 && !world.can_on_rails_warp() { return Err(format!("Cannot set warp {idx} ({req_wf}x): {}", world.on_rails_block_reason().unwrap_or("blocked"))); }
+                if req_wf > 4.5 && !world.can_on_rails_warp() && !(world.physics.burn_warp && !world.vessel.landed && req_wf<=10.) { return Err(format!("Cannot set warp {idx} ({req_wf}x): {}", world.on_rails_block_reason().unwrap_or("blocked"))); }
                 world.warp_index = idx;
                 Ok(format!("{{\"ok\":true,\"warp_index\":{},\"warp_factor\":{}}}", idx, j_f64(world.effective_warp_factor())))
             }
@@ -618,9 +655,8 @@ impl OrbitalSimApp {
                 }
                 world.orbit_points = world.orbit.sample_trajectory(192);
                 world.refresh_maneuver_prediction();
-                let alt_m = world.vessel.pos.length() - world.body().radius_m;
                 let final_met = world.mission_time_s;
-                let done = self.career.evaluate_contracts(&world.body_id, alt_m, world.orbit.periapsis_alt_m, world.orbit.valid, world.orbit.is_hyperbolic, world.vessel.landed, world.vessel.destroyed);
+                let done = if self.career.mode==CareerMode::Career && self.demo.is_none(){self.career.evaluate_flight(world)}else{Vec::new()};
                 if !done.is_empty() { self.toast_message = format!("Contract Completed: {}", done.join(", ")); self.save_career_pub(); }
                 Ok(format!("{{\"ok\":true,\"advanced_s\":{},\"met_s\":{},\"steps\":{}}}", j_f64(final_met - start_met), j_f64(final_met), steps))
             }
@@ -673,13 +709,36 @@ impl OrbitalSimApp {
                 self.map_focus_body_id = None; self.map_bg_orbit_cache = MapBgOrbitCache::default();
                 Ok(format!("{{\"ok\":true,\"vessel_id\":{},\"name\":{}}}", id, j_str(&name)))
             }
+            "target" => {world.select_target(parse_u64(args,0,"vessel_id")?)?; Ok(ok_msg("Target selected"))}
+            "queue_burn" => {let id=world.enqueue_burn(world.mission_time_s+parse_f64(args,0,"seconds")?,parse_f64(args,1,"prograde")?,parse_f64(args,2,"normal")?,parse_f64(args,3,"radial")?)?; Ok(ok_msg(&format!("Burn #{id}")))}
+            "next_burn" => {world.advance_burn();Ok(ok_msg("Next burn"))}
+            "transfer" => {
+                let resource=args.get(2).ok_or("Usage: transfer from_uid to_uid resource amount")?;
+                let moved=sim_core::electrical::transfer_propellant(&mut world.vessel, parse_u64(args,0,"from_uid")?,parse_u64(args,1,"to_uid")?,resource,parse_f64(args,3,"amount")?);
+                if moved<=0. {return Err("No transferable resource or capacity".into());}
+                world.vessel.recompute_mass_properties(&world.catalog);
+                Ok(ok_msg(&format!("Moved {moved:.6} {resource}")))
+            }
+            "sample" => Ok(ok_msg(&world.collect_surface_sample()?)),
+            "analyze_samples" => {let text=world.analyze_surface_samples(&mut self.career)?; self.save_career_pub();Ok(ok_msg(&text))}
+            "eva_flag" => {world.plant_eva_flag(&mut self.career, &args.join(" "))?;self.save_career_pub();Ok(ok_msg("Flag planted"))}
+            "board" => Ok(ok_msg(&format!("Boarded #{}",world.board()?))),
+            "undock" => Ok(ok_msg(&format!("Released #{}",world.undock()?))),
+            "transfer_crew" => Ok(ok_msg(&world.transfer_crew(match args.first().map(String::as_str){Some("out")=>true,Some("in")=>false,_=>return Err("Use transfer_crew in|out".into())})?)),
+            "fleet" => {
+                let rows=world.universe.vessels.iter().map(|v|{
+                    let craft=if v.id==world.universe.active_vessel_id {&world.vessel} else {&v.vessel};
+                    format!(r#"{{"id":{},"name":{},"body":{},"crew":{},"eva":{},"booster":{},"position":[{},{},{}]}}"#,v.id,j_str(&craft.name),j_str(&v.body_id),v.runtime.crew.len(),v.runtime.eva_parent.is_some(),v.is_booster,craft.pos.x,craft.pos.y,craft.pos.z)
+                }).collect::<Vec<_>>().join(",");
+                Ok(format!(r#"{{"ok":true,"active":{},"target":{},"vessels":[{}]}}"#,world.universe.active_vessel_id,j_opt_u64(world.universe.target_vessel_id),rows))
+            }
             "dock" => Ok(ok_msg(&world.try_dock_with_target()?)),
             "eva" => Ok(format!("{{\"ok\":true,\"eva_vessel_id\":{}}}", world.spawn_eva_astronaut()?)),
             _ => Err(format!("Unknown command '{cmd}'")),
         }
     }
 
-    fn apply_teleport_state(&mut self, body: BodyDef, pos: DVec3, vel: DVec3, nose: DVec3) -> Result<(), String> {
+    pub(crate) fn apply_teleport_state(&mut self, body: BodyDef, pos: DVec3, vel: DVec3, nose: DVec3) -> Result<(), String> {
         if self.world.is_none() { self.launch_current_vessel(); if self.world.is_none() { return Err(self.hangar.status_message.clone()); } }
         let world: &mut SimWorld = self.world.as_mut().expect("world initialized");
         let n = nose.normalize_or(DVec3::Y);

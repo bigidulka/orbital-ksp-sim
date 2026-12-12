@@ -15,6 +15,8 @@ uniform float u_atmo_strength;
 uniform vec3 u_atmo_tint;
 uniform vec3 u_primary_col;
 uniform int u_body_style;
+uniform int u_planet_seed;
+uniform vec3 u_pad_dir;
 uniform float u_alt_m;
 uniform vec3 u_engine_light_pos;
 uniform vec3 u_engine_light_col;
@@ -65,7 +67,7 @@ float body_noise(vec3 bp, float cell_m) {
 // -------------------------------------------------------------------------------------------------
 // Exact integer lattice-cell hash (bit-exact for any body-fixed cell index) + 3x10-bit unpacking.
 uint crater_hash(ivec3 c) {
-    uint n = (uint(c.x) * 1597334673u) ^ (uint(c.y) * 3812015801u) ^ (uint(c.z) * 2798796415u);
+    uint n = uint(u_planet_seed) ^ (uint(c.x) * 1597334673u) ^ (uint(c.y) * 3812015801u) ^ (uint(c.z) * 2798796415u);
     n = (n ^ (n >> 15u)) * 2246822519u;
     return n ^ (n >> 13u);
 }
@@ -158,7 +160,7 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
     vec3 jit = rnd - 0.5;
     jit -= c.nrm * dot(c.nrm, jit);
     // The jitter keeps bowl + rim apron (1.7 radii with the widest wobble) inside the disc
-    vec3 x = xc - jit * ((r_max - 1.70 * rad) * 1.15);
+    vec3 x = xc - jit * max(r_max - 1.50 * rad, 0.0) * 1.24;
     float d2 = dot(x, x);
     // Erosion age: most craters are old, shallow and soft; a few are deep, fresh and razor-sharp
     uint age = (m >> 10u) & 1023u;
@@ -192,7 +194,7 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
     edge *= min(rad / fp * 0.45 - 0.54, 1.0) * min(keep, 1.0);
     float we = w * edge;
     float cplx = cplx_ok * step(0.34, rad_u * rad_u);
-    float relief = 0.28 + 0.72 * youth;
+    float relief = 0.46 + 0.66 * youth;
     float u2 = fract(rnd.x * 13.7 + rnd.z * 5.3);
     float h0 = 0.0;
     if (r < 1.45) {
@@ -246,7 +248,7 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
                         hz = max(hz, (hj - h0) * rw / s[j]);
                     }
                 }
-                float pen = 0.018 + 1.2 * fp / rad;
+                float pen = 0.005 + 0.49 * fp / rad;
                 // Rim shadows thrown outside the bowl stay short tails (no hard strips at the
                 // terminator) and dissolve before they reach the edge of the crater's disc
                 float tail = (cq < 0.0) ? 1.0
@@ -272,10 +274,12 @@ void crater_cascade(vec3 p, ivec3 base, CraterCtx c, float fp, float cplx_ok, fl
     vec3 fl = floor(p);
     crater_splat(p - fl - 0.5, fl, base, 0u, c, fp, cplx_ok, dens, w, grad, vis, tone);
     if (dense > 0.5) {
-        fl = floor(p + 0.5);
-        crater_splat(p - fl, fl, base, 2654435769u, c, fp, cplx_ok, dens, w, grad, vis, tone);
+        // The second layer must not put every crater halfway between the first ones.
+        vec3 shifted = p + vec3(0.271, 0.673, 0.439);
+        fl = floor(shifted);
+        crater_splat(shifted - fl - 0.5, fl, base, 2654435769u, c, fp, cplx_ok, dens, w, grad, vis, tone);
     }
-    lit *= mix(1.0, vis, w);
+    lit *= mix(1.0, vis, smoothstep(0.0, 0.68, w));
 }
 
 // Screen-space height-gradient bump perturbation (analytically AA-clamped)
@@ -326,6 +330,46 @@ float sample_shadow_pcf(vec4 light_pos, vec3 n, vec3 l) {
     return mix(1.0, shadow, edge_fade);
 }
 
+// Integrate an exponential atmospheric column from the ground to the
+// viewer. At orbital altitude the vacuum segment adds no further haze.
+// The curvature term bounds the tangent path near the horizon.
+float aerial_haze(float dist_m, float mu) {
+    float altitude = max(0.0, u_alt_m);
+    float h = (u_body_style == 1) ? 5700.0 : 8500.0;
+    float column = h * (1.0 - exp(-altitude / h));
+    float path = min(dist_m, column / sqrt(max(mu, 0.0) * max(mu, 0.0) + 0.012));
+    path = mix(dist_m, path, smoothstep(0.25 * h, 2.5 * h, altitude));
+    float extinction = (u_body_style == 1) ? (1.0 / 52000.0) : (1.0 / 43000.0);
+    return min(0.87, (1.0 - exp(-path * extinction)) * smoothstep(350.0, 4500.0, dist_m));
+}
+
+// A 2.4 km cloud deck, sampled along the camera and sunlight rays respectively.
+// Global body-fixed coordinates prevent the projected pattern from sliding on camera cuts.
+float weather(vec3 q) {
+    q += vec3(3.2, 0.2, -1.7) * u_time_s;
+    vec3 field = q * vec3(0.000034,0.000052,0.000030);
+    float broad = lattice_noise(field,ivec3(0));
+    field.z += (broad-0.5)*1.3;
+    float front = lattice_noise(field*3.1,ivec3(0));
+    float cells = lattice_noise(field*12.7,ivec3(0));
+    float tufts = lattice_noise(field*39.0,ivec3(0));
+    return smoothstep(0.49,0.71,0.34*broad+0.29*front+0.24*cells+0.13*tufts);
+}
+
+vec3 cloud_deck(vec3 ground, vec3 point, vec3 up, vec3 view, vec3 sun) {
+    if (u_body_style != 0 || u_alt_m < 6500.0) return ground;
+    float day = smoothstep(-0.09,0.24,dot(up,sun));
+    float fade = smoothstep(6500.,16000.,u_alt_m) * smoothstep(0.01,0.19,dot(up,view));
+    vec3 along = point + 2400.0 * (u_bf_from_local*view) / max(dot(up,view),0.18);
+    vec3 offset = (u_bf_from_local*sun) / max(dot(up,sun),0.16);
+    float occ = weather(point + 2400.0*offset);
+    float cover = weather(along);
+    float edge = weather(along + 450.0*offset);
+    vec3 snow = mix(vec3(0.30,0.40,0.56),vec3(1.13,1.10,1.06),clamp(0.50+1.35*(cover-edge)+0.4*cover,0.,1.));
+    vec3 sky = snow*(0.012+day);
+    return mix(ground*(1.0-0.46*occ*fade*day), sky, 0.94*fade*cover);
+}
+
 void main() {
     vec3 geom_n = normalize(v_world_normal);
     vec3 up_dir = normalize(v_up_dir);
@@ -336,12 +380,13 @@ void main() {
     vec3 half_v = normalize(sun_dir + view_dir);
 
     vec3 albedo = v_color.rgb;
-    float ocean_depth = clamp(v_color.a, 0.0, 1.0);
+    float ocean_depth = v_color.a;
     float slope = clamp(v_meta.x, 0.0, 1.0);
     float polar_ice = clamp(v_meta.y, 0.0, 1.0);
 
     float ndotl_sphere = dot(up_dir, sun_dir);
-    float sun_vis = clamp(u_sun_vis, 0.0, 1.0);
+    // The local horizon can hide the sun at the vessel while the far terrain is already lit.
+    float sun_vis = mix(clamp(u_sun_vis, 0.0, 1.0), 1.0, smoothstep(8000.0, 45000.0, cam_dist));
     float shadow = sample_shadow_pcf(v_light_space_pos, geom_n, sun_dir);
 
     // Exact body-fixed metres relative to the 4096 m lattice origin (sub-millimetre near the camera)
@@ -356,9 +401,16 @@ void main() {
     float mega_aa = (1.0 - smoothstep(12.0, 48.0, foot_m)) * (1.0 - smoothstep(20000.0, 95000.0, cam_dist));
 
     // =========================================================================
-    // 1. Animated Ocean Water Branch (`ocean_depth > 0.005`)
+    // 1. Animated Ocean Water Branch. Negative depth is dry ground.
     // =========================================================================
-    if (ocean_depth > 0.005) {
+    float coast_width = max(fwidth(ocean_depth), 0.00004);
+    // Sub-grid inlet breakup at altitude, fading into the physical waterline
+    // on approach. Its amplitude is bounded by the local depth derivative.
+    if (abs(ocean_depth) < 0.075 && foot_m > 1.0) {
+        float inlet = body_noise(bp, 512.0) + 0.4 * body_noise(bp, 128.0) - 0.7;
+        ocean_depth += inlet * min(0.030, 4.5 * coast_width) * smoothstep(1.0, 32.0, foot_m);
+    }
+    if (ocean_depth > 0.0) {
         vec3 up_bf = u_bf_from_local * up_dir;
         float soft_day = smoothstep(-0.14, 0.18, ndotl_sphere) * sun_vis;
         float twilight = exp(-pow((ndotl_sphere + 0.015) / 0.14, 2.0)) * u_atmo_strength;
@@ -368,7 +420,7 @@ void main() {
         //     slicks, ruffled dark cat's-paws and breaking patches instead of one uniform texture;
         //     visible from the deck up to orbit-entry altitudes. ---
         float gust = body_noise(bp + vec3(1.7, 0.0, 1.1) * u_time_s, 512.0);
-        float sea = 0.22 + 1.28 * smoothstep(0.24, 0.76, gust);
+        float sea = 0.28 + 0.76 * smoothstep(0.24, 0.76, gust);
 
         // --- 4 directional Gerstner waves (integer wave vectors on the 4096 m lattice: seamless
         //     across lattice re-anchoring, wavelengths ~7..24 m, analytically faded per wave) ---
@@ -381,7 +433,7 @@ void main() {
             const vec3 WAVE_M[4] = vec3[4](
                 vec3(131.0, 59.0, -97.0), vec3(-89.0, 167.0, 113.0),
                 vec3(223.0, -181.0, 263.0), vec3(-397.0, 313.0, -271.0));
-            const vec4 WAVE_AMP = vec4(0.42, 0.30, 0.20, 0.13);
+            const vec4 WAVE_AMP = vec4(0.24, 0.17, 0.095, 0.052);
             // |k| (rad/m), wavelength (m) and deep-water omega = sqrt(g |k|) of the four waves
             const vec4 WAVE_K = vec4(0.26592, 0.33810, 0.59738, 0.87989);
             const vec4 WAVE_L = vec4(23.628, 18.584, 10.518, 7.1408);
@@ -413,7 +465,7 @@ void main() {
                 float r_b = body_noise(bp + vec3(-drift * 0.7, drift * 0.4, drift) * 0.5 + 37.0, 0.5);
                 ripple = r_a * 0.62 + r_b * 0.38;
                 const vec3 CHOP_M[2] = vec3[2](vec3(1531.0, -977.0, 1213.0), vec3(-1117.0, 1873.0, 1429.0));
-                float chop = fine_aa * close_w * sea * 0.042;
+                float chop = fine_aa * close_w * sea * 0.017;
                 for (int i = 0; i < 2; ++i) {
                     vec3 kv = CHOP_M[i] * (TAU / LATTICE_M);
                     float ph = dot(kv, bp) - (5.6 + 1.1 * float(i)) * u_time_s + 7.0 * r_a + 5.0 * grp.x;
@@ -423,7 +475,7 @@ void main() {
             slope_bf -= up_bf * dot(slope_bf, up_bf);
         }
         vec3 water_n = normalize(up_dir * max(1.0 - pinch, 0.2) - slope_bf * u_bf_from_local);
-        water_n = perturb_normal_from_height(ripple * fine_aa, water_n, v_world_pos, 0.20 * fine_aa * sea);
+        water_n = perturb_normal_from_height(ripple * fine_aa, water_n, v_world_pos, 0.085 * fine_aa * sea);
 
         float ndotl_w = max(dot(water_n, sun_dir), 0.0);
         float ndotv_w = max(dot(water_n, view_dir), 0.02);
@@ -433,7 +485,11 @@ void main() {
         // Fresnel sky reflection + roughness anti-aliased crisp GGX solar glint. Waves too small
         // for the pixel turn into roughness, scaled by the local sea state (glassy slicks stay
         // mirror-sharp, gusty water spreads the glitter path).
-        float omv = 1.0 - ndotv_w;
+        // Unresolved slopes average over many facets at grazing incidence.
+        // Limiting reflection to the mean horizon avoids bright stripes
+        // whenever an individual normal points away from the viewer.
+        float mean_v = max(dot(up_dir,view_dir),0.0);
+        float omv = 1.0 - mix(mean_v, ndotv_w, 0.34);
         float fresnel_sky = 0.025 + 0.975 * (omv * omv * omv * omv * omv);
         float rough_w = clamp(0.030 + 0.022 * sea + smoothstep(0.6, 12.0, foot_m) * 0.17 * sea, 0.034, 0.30);
         float a2 = rough_w * rough_w;
@@ -457,32 +513,34 @@ void main() {
         float refl_up = max(dot(reflect(-view_dir, water_n), up_dir), 0.0);
         float horizon_t = 1.0 - refl_up;
         horizon_t *= horizon_t * horizon_t;
-        vec3 sky_refl = mix(u_atmo_tint * 0.52, mix(u_atmo_tint, vec3(0.86, 0.93, 1.0), 0.62), horizon_t)
+        vec3 sky_refl = mix(u_atmo_tint * 0.36, mix(u_atmo_tint, vec3(0.42, 0.64, 0.84), 0.54), horizon_t)
                       * (0.04 + 0.96 * soft_day);
         vec3 water_body = body_col * (0.03 + (0.22 + 0.72 * ndotl_w) * soft_day * sun_tint * shadow);
-        vec3 lit_w = mix(water_body, sky_refl, fresnel_sky * (0.94 - 0.16 * sea));
-        lit_w += sun_tint * ggx_d * fres_sun * 0.42 * smoothstep(-0.02, 0.15, ndotl_sphere) * sun_vis * shadow;
+        vec3 lit_w = mix(water_body, sky_refl, fresnel_sky * (0.69 - 0.16 * sea));
+        float aerial = smoothstep(6500.0,42000.0,u_alt_m);
+        float glint = exp(-48.*max(0.,1.-dot(half_v,up_dir)));
+        lit_w *= mix(vec3(1.),vec3(0.58,0.71,0.85),aerial);
+        lit_w += vec3(1.16,1.04,0.82) * glint * aerial * soft_day * (0.74+0.38*gust);
+        lit_w += sun_tint * min(ggx_d * fres_sun * 0.32, 1.65) * smoothstep(-0.02, 0.15, ndotl_sphere) * sun_vis * shadow;
 
-        // Animated shoreline surf: the mesh encodes open water as depth >= 0.02, so everything
-        // below is the true land-water transition strip. Bands roll up its depth gradient, a
-        // solid swash line hugs the waterline, and only the tallest wave groups of the gustiest
-        // patches break offshore.
-        float shore_band = 1.0 - smoothstep(0.006, 0.0195, ocean_depth);
-        float surf = sin(ocean_depth * 1300.0 + u_time_s * 1.35 + ripple * 3.0);
-        float foam = shore_band * smoothstep(0.25, 0.90, surf * 0.5 + 0.5 + (ripple - 0.5) * 0.9);
-        foam = max(foam, (1.0 - smoothstep(0.004, 0.0075, ocean_depth)) * 0.85);
-        foam += smoothstep(0.66, 0.95, crest + (ripple - 0.5) * 0.30) * smoothstep(0.9, 1.3, sea) * 0.45 * close_w;
+        // A narrow, discontinuous strand instead of repeated contours.
+        // Suppress sub-pixel surf as the coast recedes.
+        float shore_band = 1.0 - smoothstep(0.08, 1.15, depth_m);
+        float lace = smoothstep(0.16, 0.83, ripple + 0.14 * sin(u_time_s * 1.55 + gust * 14.0));
+        float foam = shore_band * lace * (1.0 - smoothstep(1.5, 15.0, foot_m));
+        foam += smoothstep(0.34, 0.57, crest + (ripple - 0.5) * 0.30)
+            * smoothstep(0.81, 1.04, sea) * 0.29 * close_w;
         vec3 foam_col = vec3(0.86, 0.90, 0.94) * (0.06 + 0.94 * soft_day * sun_tint * (0.35 + 0.65 * shadow));
         lit_w = mix(lit_w, foam_col, clamp(foam, 0.0, 0.92) * (0.35 + 0.65 * (1.0 - smoothstep(1.5, 9.0, foot_m))));
 
         // Distance aerial haze
         if (u_atmo_strength > 0.05) {
-            float alt_den = exp(-max(u_alt_m, 0.0) / 8500.0);
-            float fog = clamp((1.0 - exp(-(cam_dist / 38000.0) * (0.16 + 0.84 * alt_den))) * smoothstep(400.0, 5000.0, cam_dist), 0.0, 0.88);
+            float fog = aerial_haze(cam_dist, dot(up_dir,view_dir));
             vec3 haze = mix(u_atmo_tint * 0.85 + vec3(0.10), vec3(0.84, 0.48, 0.24), twilight * 0.65) * (0.04 + 0.96 * soft_day);
             lit_w = mix(lit_w, haze, fog * u_atmo_strength);
         }
 
+        lit_w = cloud_deck(lit_w,bp+u_lattice_hi,up_dir,view_dir,sun_dir);
         frag_color = vec4(clamp(lit_w, vec3(0.0), vec3(3.6)), 1.0);
         return;
     }
@@ -548,7 +606,7 @@ void main() {
     // --- 4-cascade shadowed impact craters: 4096 / 1024 / 256 / 64 m cells (crater diameters
     //     ~3.3 km .. 17 m), fully below the smallest craters baked into the CDLOD geometry ---
     float crater_lit = 1.0;
-    float crater_amp = (u_body_style == 4) ? 0.0
+    float crater_amp = (u_body_style == 4 || u_body_style == 0) ? 0.0
                      : ((u_atmo_strength < 0.08) ? 1.0 : ((u_body_style == 1) ? 0.62 : 0.38));
     crater_amp *= 1.0 - 0.55 * polar_ice;
     if (crater_amp > 0.01) {
@@ -567,8 +625,10 @@ void main() {
             float fp = foot_m * inv_cell;
             float w = clamp((0.046 - fp) * 40.0, 0.0, 1.0) * CELL_W[k] * crater_amp;
             if (w > 0.01) {
-                crater_cascade(bp * inv_cell + vec3(0.37, 0.11, 0.73) * float(k), hi_cells << (2 * k), cc, fp,
-                               (k < 1) ? 1.0 : 0.0, 0.0, crater_dens, w, c_grad, crater_lit, c_tone);
+                vec3 bend = vec3(province - 0.5, body_noise(bp, 1024.0) - 0.5, body_noise(bp, 2048.0) - 0.5);
+                vec3 pos = bp * inv_cell + vec3(0.37, 0.11, 0.73) * float(k) + bend * min(0.34, inv_cell * 120.0);
+                crater_cascade(pos, hi_cells << (2 * k), cc, fp,
+                               (k < 1) ? 1.0 : 0.0, (k == 1 || k == 3) ? 1.0 : 0.0, crater_dens, w, c_grad, crater_lit, c_tone);
             }
         }
         vec3 g_local = c_grad * u_bf_from_local;
@@ -577,7 +637,55 @@ void main() {
         albedo *= clamp(1.0 + 0.34 * c_tone.x - 0.22 * c_tone.y, 0.66, 1.55);
         crater_lit = mix(1.0, crater_lit, (u_atmo_strength < 0.08) ? 1.0 : 0.82);
     }
-    float sun_shadow = shadow * crater_lit;
+    // Paint the facility onto the actual physics surface. No second procedural coastline.
+    float flood = 0.0;
+    if (u_body_style == 0) {
+        vec3 east = cross(vec3(0.0, 1.0, 0.0), u_pad_dir);
+        east = dot(east, east) < 1e-8 ? vec3(0.0, 0.0, -1.0) : normalize(east);
+        vec3 north = cross(u_pad_dir, east);
+        vec3 p = u_lattice_hi + bp;
+        // Long, irregular vegetation boundaries around drainage basins.
+        // Shift the broad noise by the local province to avoid a checkerboard.
+        float basin = body_noise(bp + (province-0.5)*vec3(1620.0,-1440.0,2250.0),4096.0);
+        float canopy = smoothstep(0.36,0.65,basin*0.68 + province*0.32 - slope*0.7);
+        float grass = mix(0.82,1.04,province);
+        vec3 biome = mix(vec3(1.07,0.84,0.69),vec3(0.48,0.57,0.66),canopy) * grass;
+        albedo *= mix(biome,vec3(1.0),max(polar_ice,smoothstep(0.24,0.60,slope)));
+        if (dot(normalize(p), u_pad_dir) > 0.99999) {
+            vec2 en = vec2(dot(p, east), dot(p, north));
+            float dist = length(en);
+            if (dist < 420.0) {
+                float e = en.x, n = en.y;
+                float octagon = max(max(abs(e), abs(n)), (abs(e) + abs(n)) * 0.7071);
+                float apron = 1.0 - smoothstep(39.0, 44.0, octagon);
+                float road = (1.0 - smoothstep(10.0, 13.0, abs(e))) * smoothstep(-8.0, 8.0, n) * (1.0 - smoothstep(184.0, 201.0, n));
+                float tread = (1.0 - smoothstep(1.8, 3.2, abs(abs(e) - 4.4))) * road;
+                float spur = smoothstep(-265.0, -245.0, e) * (1.0 - smoothstep(-20.0, 0.0, e)) * (1.0 - smoothstep(4.2, 6.2, abs(n - 185.0)));
+                float plaza = 1.0 - smoothstep(48.0, 62.0, max(abs(e) * 0.92, abs(n - 185.0)));
+                float array_pad = 1.0 - smoothstep(22.0, 30.0, length(en - vec2(-275.0, 185.0)));
+                float paving = max(max(apron, plaza), max(array_pad, max(road, spur)));
+                float joint = min(abs(fract(en.x * 0.20) - 0.5), abs(fract(en.y * 0.20) - 0.5));
+                float grout = (1.0 - smoothstep(0.003, 0.009, joint)) * pebble_aa;
+                vec3 concrete = vec3(0.37, 0.36, 0.34) * (0.90 + fine_grain * 0.17 - 0.30 * grout - 0.26 * tread);
+                albedo = mix(albedo, concrete, paving);
+                vec2 m = abs(en) - 34.0;
+                flood = (1.0 - smoothstep(-0.04, 0.08, ndotl_sphere))
+                      * (0.56 / (1.0 + dot(m, m) / 520.0) + 0.90 * exp(-dist * dist / 1450.0))
+                      * (1.0 - smoothstep(65.0, 110.0, dist));
+            }
+        }
+    }
+    // The low solar disc slips behind the local terrain tangent. Preserve
+    // penumbra width at subpixel inclinations to avoid shimmering ridges.
+    float rock_world = (u_atmo_strength < 0.08 || u_body_style == 1) ? 1.0 : 0.0;
+    float aspect = dot(geom_n,sun_dir);
+    float solar_width = clamp(0.006 + 0.45 * fwidth(aspect),0.006,0.07);
+    float hillside_light = smoothstep(-solar_width,solar_width,aspect);
+    float sun_shadow = shadow * crater_lit * mix(1.0,hillside_light,rock_world);
+    float ledge = smoothstep(0.06,0.48,slope);
+    // Fine-grained occlusion on leeward walls and darker floor regolith.
+    float occlusion = mix(1.0,0.36 + 0.64*hillside_light*crater_lit,rock_world);
+    albedo *= 1.0 - rock_world * ledge * 0.12;
 
     // Strictly matte regolith/rock (`metallic = 0.0`), ice slightly smoother (`roughness = 0.25`)
     float ice_hint = clamp((u_primary_col.b + u_primary_col.g) * 0.5 - u_primary_col.r, 0.0, 0.45) * 2.2;
@@ -597,7 +705,7 @@ void main() {
         float cos_g = clamp(dot(view_dir, sun_dir), -1.0, 1.0);
         float tan_hg = sqrt(max(1.0 - cos_g, 0.0) / max(1.0 + cos_g, 1e-3));
         float hapke_surge = 1.0 + 0.52 / (1.0 + tan_hg / 0.065);
-        float diff_airless = mix(ndotl, lommel, 0.62) * hapke_surge * geom_term * sun_shadow;
+        float diff_airless = mix(ndotl, lommel, 0.33) * hapke_surge * geom_term * sun_shadow;
 
         // Crisp ice-crystal micro-glint on icy moons (Glacies / Cryon / polar caps)
         float ice_spec = 0.0;
@@ -609,7 +717,7 @@ void main() {
 
         // Dynamic planet-aware subtle bounce/starlight fill (realistic lunar contrast without chalky washout!)
         vec3 bounce_fill = mix(vec3(0.010, 0.011, 0.014), u_primary_col * 0.045, 0.45 * (0.35 + 0.65 * geom_term));
-        bounce_fill *= 0.35 + 0.65 * crater_lit;
+        bounce_fill *= (0.25 + 0.55 * crater_lit) * occlusion;
         vec3 sun_tint = vec3(1.02, 0.99, 0.95);
         // Compress slightly high airless albedo so craters & lunar maria show rich dramatic relief!
         vec3 airless_albedo = pow(max(albedo, vec3(0.01)), vec3(1.22)) * 0.72;
@@ -623,7 +731,8 @@ void main() {
         // Oren-Nayar-like matte dusty scatter + gentle sky hemisphere bounce tinted by u_atmo_tint
         float wrap_diff = ndotl * (0.94 + 0.06 * (1.0 - ndotv));
         vec3 sky_fill = mix(vec3(0.012, 0.016, 0.024), u_atmo_tint * 0.22, soft_day) * (0.45 + 0.55 * max(dot(final_n, up_dir), 0.0));
-        vec3 ground_bounce = albedo * u_primary_col * 0.06 * soft_day;
+        sky_fill *= mix(1.0,0.40,rock_world)*occlusion;
+        vec3 ground_bounce = albedo * u_primary_col * 0.06 * soft_day * occlusion;
 
         // Subtle dielectric GGX sheen ONLY on wet rock / ice (roughness 0.25 on ice, 0.90 matte on rock)
         float a = roughness * roughness;
@@ -634,14 +743,16 @@ void main() {
         lit = albedo * (sky_fill + ground_bounce + wrap_diff * 1.12 * soft_day * sun_tint * sun_shadow) + sun_tint * spec;
 
         // Atmospheric distance aerial perspective haze tinted by u_atmo_tint
-        float alt_den = exp(-max(u_alt_m, 0.0) / 8500.0);
-        float opt_d = (cam_dist / 36000.0) * (0.16 + 0.84 * alt_den);
-        float fog = clamp((1.0 - exp(-opt_d)) * smoothstep(300.0, 4800.0, cam_dist), 0.0, 0.88);
+        float fog = aerial_haze(cam_dist, dot(up_dir,view_dir));
         vec3 haze_col = mix(u_atmo_tint * 0.88 + vec3(0.08), vec3(0.86, 0.46, 0.22), twilight * 0.70) * (0.04 + 0.96 * soft_day);
         float luma = dot(lit, vec3(0.2126, 0.7152, 0.0722));
         lit = mix(lit, vec3(luma), fog * 0.18 * u_atmo_strength);
-        lit = mix(lit, haze_col, fog * u_atmo_strength);
+        lit = mix(lit, haze_col, fog * u_atmo_strength * mix(1.0,0.58,rock_world));
     }
+
+    // Local contact shadows attenuate sky fill as well as direct light at the feet of objects.
+    lit += albedo * vec3(1.16, 0.93, 0.67) * flood;
+    lit *= mix(1.0, 0.64 + 0.36 * shadow, 1.0 - smoothstep(30.0, 180.0, cam_dist));
 
     // Dynamic inverse-square rocket engine exhaust bounce illumination on landing/ascent
     float eng_power = max(u_engine_light_col.r, max(u_engine_light_col.g, u_engine_light_col.b));
@@ -656,5 +767,6 @@ void main() {
         }
     }
 
+    lit = cloud_deck(lit,bp+u_lattice_hi,up_dir,view_dir,sun_dir);
     frag_color = vec4(clamp(lit, vec3(0.0), vec3(3.6)), 1.0);
 }

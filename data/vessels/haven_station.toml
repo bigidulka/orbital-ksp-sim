@@ -1,0 +1,152 @@
+name = "Haven Research Station"
+description = "Deliver a laboratory with a 1.25 m docking ring. Separate the transfer stage in orbit and extend the solar arrays."
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "pod_habitat"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "dock_125"
+parent_uid = 1
+attach_mode = "Top"
+local_offset = [0.0, 1.195, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 3
+part_id = "radiator_large"
+parent_uid = 1
+attach_mode = "Radial"
+local_offset = [1.58, -0.18, 0.0]
+symmetry_count = 2
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 4
+part_id = "rcs_block"
+parent_uid = 1
+attach_mode = "Radial"
+local_offset = [0.0, 0.61, 1.395]
+symmetry_count = 2
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 5
+part_id = "sci_gravimeter"
+parent_uid = 1
+attach_mode = "Radial"
+local_offset = [0.0, -0.37, 1.5]
+symmetry_count = 2
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 6
+part_id = "reaction_wheel_large"
+parent_uid = 1
+attach_mode = "Bottom"
+local_offset = [0.0, -1.27, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 7
+part_id = "solar_large"
+parent_uid = 6
+attach_mode = "Bottom"
+local_offset = [0.0, -0.41, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 8
+part_id = "battery_1200"
+parent_uid = 7
+attach_mode = "Bottom"
+local_offset = [0.0, -0.33, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 9
+part_id = "decoupler_250"
+parent_uid = 8
+attach_mode = "Bottom"
+local_offset = [0.0, -0.415, 0.0]
+symmetry_count = 1
+stage_index = 0
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 10
+part_id = "tank_methalox_superheavy_short"
+parent_uid = 9
+attach_mode = "Bottom"
+local_offset = [0.0, -2.875, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 11
+part_id = "eng_raptor_vac_heavy"
+parent_uid = 10
+attach_mode = "Bottom"
+local_offset = [0.0, -3.425, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 12
+part_id = "decoupler_375"
+parent_uid = 11
+attach_mode = "Bottom"
+local_offset = [0.0, -1.25, 0.0]
+symmetry_count = 1
+stage_index = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 13
+part_id = "tank_methalox_superheavy"
+parent_uid = 12
+attach_mode = "Bottom"
+local_offset = [0.0, -5.675, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 14
+part_id = "eng_raptor_sl_heavy"
+parent_uid = 13
+attach_mode = "Bottom"
+local_offset = [0.0, -6.3, 0.0]
+symmetry_count = 1
+stage_index = 2
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 15
+part_id = "wing_delta_heavy"
+parent_uid = 13
+attach_mode = "Radial"
+local_offset = [1.875, -3.89, 0.0]
+symmetry_count = 4
+stage_index = 2
+fuel_fill_ratio = 1.0

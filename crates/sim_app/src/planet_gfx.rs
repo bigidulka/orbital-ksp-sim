@@ -6,6 +6,7 @@ mod mesh;
 mod render;
 
 pub use render::PlanetGfx;
+pub(crate) use bake::{set_atlas_source, surface_key};
 
 use crate::quadtree_planet::{latest_surface_shading_frame, SurfaceShadingFrame};
 use glam::{Mat3, Mat4, Vec3};
@@ -153,6 +154,7 @@ void main() {
 /// Lightweight, self-contained parameters describing the rendered planet, atmosphere, and sky dome.
 #[derive(Debug, Clone, Copy)]
 pub struct PlanetRenderParams {
+    pub pad_dir: Vec3,
     pub enabled: bool,
     pub center: Vec3,         // planet center in current render coordinates (floating origin in Flight, Vec3::ZERO in Map)
     pub radius: f32,          // planet radius in current render units (meters in Flight, km in Map)
@@ -165,6 +167,7 @@ pub struct PlanetRenderParams {
     pub altitude_norm: f32,   // 0.0 on launchpad .. 1.0 in deep space (blends sky dome & star visibility!)
     pub draw_stars: bool,     // true in Flight & Map, false in Hangar
     pub is_map_mode: bool,    // true in 3D Orbital Map for ALL 11 bodies (even when enabled == false)
+    pub terrain_key: u64,
     pub body_style: u32,      // 0 = Terran 4K baked, 1 = Ares red desert/polar, 2 = Cythera violet-gold clouds, 3 = Jovian banded gas giant, 4 = Thalassa ocean moon, 5 = Cratered regolith/ice
     pub primary_color: [f32; 3],   // body surface_color from TOML
     pub secondary_color: [f32; 3], // body land_color from TOML
@@ -175,6 +178,7 @@ pub struct PlanetRenderParams {
 impl Default for PlanetRenderParams {
     fn default() -> Self {
         Self {
+            pad_dir: Vec3::X,
             enabled: false,
             center: Vec3::ZERO,
             radius: 600_000.0,
@@ -186,6 +190,7 @@ impl Default for PlanetRenderParams {
             altitude_norm: 0.0,
             draw_stars: false,
             is_map_mode: false,
+            terrain_key: 0,
             body_style: 0,
             primary_color: [0.16, 0.42, 0.68],
             secondary_color: [0.24, 0.52, 0.28],
@@ -206,6 +211,7 @@ pub struct NeighborBodyRender {
     pub atmo_tint: [f32; 3],
     pub has_atmo: bool,
     pub has_rings: bool,
+    pub terrain_key: u64,
     pub body_style: u32,
 }
 
@@ -235,6 +241,7 @@ pub(super) fn neighbor_render_params(
     let radius = NEIGHBOR_SKY_DISTANCE * ang.sin();
     let spin = time_s * NEIGHBOR_SPIN_RAD_PER_S + n.body_style as f32 * 1.7;
     Some(PlanetRenderParams {
+        pad_dir: Vec3::X,
         enabled: true,
         center: camera_pos + dir * NEIGHBOR_SKY_DISTANCE,
         radius,
@@ -246,6 +253,7 @@ pub(super) fn neighbor_render_params(
         altitude_norm: 1.0,
         draw_stars: false,
         is_map_mode: false,
+        terrain_key: n.terrain_key,
         body_style: n.body_style,
         primary_color: n.primary_color,
         secondary_color: n.secondary_color,
@@ -396,6 +404,9 @@ pub(super) struct EarthUniforms {
     pub body_basis: Option<glow::UniformLocation>,
     pub albedo_tex: Option<glow::UniformLocation>,
     pub aux_tex: Option<glow::UniformLocation>,
+    pub atlas: Option<glow::UniformLocation>,
+    pub atlas_ready: Option<glow::UniformLocation>,
+    pub planet_seed: Option<glow::UniformLocation>,
     pub camera_pos: Option<glow::UniformLocation>,
     pub sun_dir: Option<glow::UniformLocation>,
     pub time_s: Option<glow::UniformLocation>,
@@ -418,6 +429,9 @@ impl EarthUniforms {
             body_basis: gl.get_uniform_location(p, "u_body_basis"),
             albedo_tex: gl.get_uniform_location(p, "u_albedo_tex"),
             aux_tex: gl.get_uniform_location(p, "u_aux_tex"),
+            atlas: gl.get_uniform_location(p, "u_atlas"),
+            atlas_ready: gl.get_uniform_location(p, "u_atlas_ready"),
+            planet_seed: gl.get_uniform_location(p, "u_planet_seed"),
             camera_pos: gl.get_uniform_location(p, "u_camera_pos"),
             sun_dir: gl.get_uniform_location(p, "u_sun_dir"),
             time_s: gl.get_uniform_location(p, "u_time_s"),
@@ -556,6 +570,8 @@ pub(super) struct PlanetSurfaceUniforms {
     pub bf_from_local: Option<glow::UniformLocation>,
     pub lattice_hi: Option<glow::UniformLocation>,
     pub lattice_lo: Option<glow::UniformLocation>,
+    pub planet_seed: Option<glow::UniformLocation>,
+    pub pad_dir: Option<glow::UniformLocation>,
 }
 
 impl PlanetSurfaceUniforms {
@@ -582,6 +598,8 @@ impl PlanetSurfaceUniforms {
             bf_from_local: gl.get_uniform_location(p, "u_bf_from_local"),
             lattice_hi: gl.get_uniform_location(p, "u_lattice_hi"),
             lattice_lo: gl.get_uniform_location(p, "u_lattice_lo"),
+            planet_seed: gl.get_uniform_location(p, "u_planet_seed"),
+            pad_dir: gl.get_uniform_location(p, "u_pad_dir"),
         }
     }
 }
@@ -607,6 +625,7 @@ mod tests {
             atmo_tint: [0.35, 0.64, 0.98],
             has_atmo: true,
             has_rings: false,
+            terrain_key: 0,
             body_style: 0,
         }
     }

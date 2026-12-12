@@ -174,3 +174,121 @@ pub(super) unsafe fn bake_earth_textures(
 
     Ok((albedo_tex, aux_tex))
 }
+
+
+// Low-frequency elevation, coast and biome atlas. This is intentionally a derivative of
+// the collision surface, never another independent planetary noise generator.
+use glam::DVec3;
+use sim_data::{BodyDef, GameCatalog};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc};
+
+const ATLAS_W: i32 = 768;
+const ATLAS_H: i32 = ATLAS_W / 2;
+
+thread_local! {
+    static SOURCE: RefCell<Option<(Arc<GameCatalog>, DVec3)>> = const { RefCell::new(None) };
+}
+
+/// Only the GL callback submits jobs. Headless scene builders never kick off atlas bakes.
+pub(crate) fn set_atlas_source(catalog: &Arc<GameCatalog>, pad: DVec3) {
+    SOURCE.with(|slot| {
+        let mut src = slot.borrow_mut();
+        if src.as_ref().is_none_or(|(c, p)| !Arc::ptr_eq(c, catalog) || *p != pad) {
+            *src = Some((Arc::clone(catalog), pad));
+        }
+    });
+}
+
+pub(crate) fn surface_key(body: &BodyDef) -> u64 {
+    let Some(t) = &body.terrain else { return 0 };
+    body.id.bytes().fold(t.seed, |h, c| (h ^ c as u64).wrapping_mul(1099511628211)).max(1)
+}
+
+fn bake_surface(body: &BodyDef, pad: DVec3) -> Vec<u8> {
+    let terrain = body.terrain.as_ref().expect("only terrain worlds are scheduled");
+    let relief = (terrain.max_elevation_m - terrain.sea_level_m).max(100.0);
+    let mut pixels = Vec::with_capacity((ATLAS_W * ATLAS_H * 4) as usize);
+    let tau = std::f64::consts::TAU;
+    let meridians: Vec<_> = (0..ATLAS_W).map(|x| {
+        (tau * ((x as f64 + 0.5) / ATLAS_W as f64 - 0.5)).sin_cos()
+    }).collect();
+    for y in 0..ATLAS_H {
+        let (sy, cy) = (0.5 * tau * ((y as f64 + 0.5) / ATLAS_H as f64 - 0.5)).sin_cos();
+        for &(sz, cx) in &meridians {
+            let dir = DVec3::new(cx * cy, sy, sz * cy);
+            let t = sim_core::terrain_sample_at(body, dir, pad);
+            let color = crate::quadtree_planet::shade_pqs_vertex(body, dir, pad, t, 0.0);
+            for channel in &color[..3] {
+                pixels.push((channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            // 0..63: depth, 64..255: land elevation. One shared waterline for all worlds.
+            let elevation = if t.ocean_depth_m > 0.0 {
+                63.0 - 63.0 * (t.ocean_depth_m / 1200.0).clamp(0.0, 1.0)
+            } else {
+                64.0 + 191.0 * ((t.height_m - terrain.sea_level_m) / relief).clamp(0.0, 1.0)
+            };
+            pixels.push(elevation.round() as u8);
+        }
+    }
+    pixels
+}
+
+#[derive(Default)]
+pub(super) struct SurfaceAtlases {
+    revision: Option<(u64, DVec3)>,
+    ready: HashMap<u64, glow::Texture>,
+    pending: Option<(u64, mpsc::Receiver<Vec<u8>>)>,
+}
+
+impl SurfaceAtlases {
+    pub(super) unsafe fn clear(&mut self, gl: &glow::Context) {
+        for (_, texture) in self.ready.drain() {
+            gl.delete_texture(texture);
+        }
+        self.pending = None;
+    }
+
+    /// One pending CPU bake, one mipmapped GL texture per visited body, reset on hot reload.
+    pub(super) unsafe fn poll(&mut self, gl: &glow::Context, key: u64) -> Option<glow::Texture> {
+        if key == 0 { return None; }
+        let (catalog, pad) = SOURCE.with(|c| c.borrow().clone())?;
+        let revision = Some((catalog.revision, pad));
+        if self.revision != revision {
+            self.clear(gl);
+            self.revision = revision;
+        }
+        if let Some((id, rx)) = self.pending.take() {
+            match rx.try_recv() {
+                Ok(data) => {
+                    let tex = gl.create_texture().ok()?;
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, ATLAS_W, ATLAS_H,
+                        0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&data)));
+                    for (param, value) in [
+                        (glow::TEXTURE_WRAP_S, glow::REPEAT), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR)
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, param, value as i32);
+                    }
+                    gl.generate_mipmap(glow::TEXTURE_2D);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    self.ready.insert(id, tex);
+                }
+                Err(mpsc::TryRecvError::Empty) => self.pending = Some((id, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if self.pending.is_none() && !self.ready.contains_key(&key) {
+            let body = catalog.bodies.values().find(|b| surface_key(b) == key)?.clone();
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new().name("orbital-terrain-atlas".into()).spawn(move || {
+                let _ = tx.send(bake_surface(&body, pad));
+            }).is_ok() {
+                self.pending = Some((key, rx));
+            }
+        }
+        self.ready.get(&key).copied()
+    }
+}

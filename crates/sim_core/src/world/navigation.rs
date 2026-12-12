@@ -56,6 +56,32 @@ impl SimWorld {
         }
     }
 
+    /// Append a burn to this vessel's timeline in the current sphere of influence.
+    pub fn enqueue_burn(&mut self, time:f64, prograde:f64, normal:f64, radial:f64)->Result<u64,String>{
+        if ![time,prograde,normal,radial].iter().all(|n|n.is_finite()) || time <= self.mission_time_s {
+            return Err("Burn must be in the future with finite components".into());
+        }
+        let Some(node)=&self.maneuver_node else {
+            self.set_maneuver_node(time,prograde,normal,radial);
+            return Ok(self.next_maneuver_id);
+        };
+        let queue=&mut self.universe.active_vessel_mut().unwrap().runtime.queue;
+        if time <= queue.last().unwrap_or(node).burn_time_s {return Err("Choose a time after the last burn".into());}
+        self.next_maneuver_id=self.next_maneuver_id.saturating_add(1);
+        queue.push(ManeuverNode{id:self.next_maneuver_id,body_id:self.body_id.clone(),burn_time_s:time,
+            dv_prograde_m_s:prograde,dv_normal_m_s:normal,dv_radial_m_s:radial});
+        Ok(self.next_maneuver_id)
+    }
+
+    pub fn advance_burn(&mut self) {
+        self.clear_maneuver_node();
+        let queue=&mut self.universe.active_vessel_mut().unwrap().runtime.queue;
+        if !queue.is_empty() && queue[0].body_id==self.body_id {
+            self.maneuver_node=Some(queue.remove(0));
+            self.refresh_maneuver_prediction();
+        }
+    }
+
     /// Clear active maneuver node and stop any auto-execution.
     pub fn clear_maneuver_node(&mut self) {
         self.maneuver_node = None;
@@ -149,6 +175,12 @@ impl SimWorld {
     }
 
     /// Build a full serializable `WorldSnapshot` for `F5` Quicksave.
+    pub fn campaign_snapshot(&self,career:&crate::CareerState)->WorldSnapshot{
+        let mut s=self.to_snapshot();
+        s.career=Some(career.clone());
+        s
+    }
+    /// Physics-only export. The game uses campaign_snapshot for saves with progression.
     pub fn to_snapshot(&self) -> WorldSnapshot {
         let (m_time, m_dv, m_body) = match &self.maneuver_node {
             Some(n) => (
@@ -159,7 +191,10 @@ impl SimWorld {
             None => (None, [0.0, 0.0, 0.0], None),
         };
         WorldSnapshot {
-            format_version: 1,
+            format_version: crate::persistence::SNAPSHOT_FORMAT_VERSION,
+            checkpoint:None,
+            fleet: Some(self.fleet_snapshot()),
+            career: None,
             saved_at_mission_time_s: self.mission_time_s,
             body_id: self.body_id.clone(),
             vessel: self.vessel.clone(),
@@ -227,6 +262,7 @@ impl SimWorld {
 
         let universe = UniverseState::new_with_active(snap.body_id.clone(), vessel.clone());
         let mut world = Self {
+            physics: super::PhysicsOptions::default(),
             catalog,
             body_id: snap.body_id,
             vessel,
@@ -293,6 +329,9 @@ impl SimWorld {
         if let Some(av) = world.universe.active_vessel_mut() {
             av.solar_deployed = world.solar_deployed;
         }
+        if let Some(fleet) = snap.fleet {
+            world.restore_fleet(fleet)?;
+        }
         world.orbit_points = world.orbit.sample_trajectory(192);
         world.refresh_power_state();
         world.refresh_maneuver_prediction();
@@ -330,15 +369,30 @@ impl SimWorld {
         if self.vessel.landed || self.vessel.destroyed {
             return false;
         }
-        let Some(cur_body) = self.catalog.body(&self.body_id) else {
-            return false;
-        };
-        let cur_r = self.vessel.pos.length();
+        let Some((body,pos,vel))=Self::transition_for(&self.catalog,&self.body_id,&self.vessel,self.mission_time_s) else {return false;};
+        let previous=std::mem::replace(&mut self.body_id,body.id.clone());
+        self.vessel.pos=pos;
+        self.vessel.vel=vel;
+        self.vessel.ang_vel=DVec3::ZERO;
+        self.debris.clear();
+        self.reset_warp();
+        self.orbit=KeplerianElements::from_state(pos,vel,body.mu_m3_s2,body.radius_m);
+        self.orbit_points=self.orbit.sample_trajectory(192);
+        self.last_atmo=sample_atmosphere(body.atmosphere.as_ref(),pos.length()-body.radius_m);
+        self.clear_maneuver_node();
+        self.refresh_maneuver_prediction();
+        self.record_event(FlightEventKind::SoiTransition,format!("{} → {} SOI · Pe {:.1} km", previous,body.name,self.orbit.periapsis_alt_m/1000.));
+        true
+    }
+
+    pub(super) fn transition_for(catalog:&GameCatalog, body_id:&str, vessel:&crate::Vessel, met:f64)->Option<(BodyDef,DVec3,DVec3)> {
+        let cur_body=catalog.body(body_id)?;
+        let cur_r = vessel.pos.length();
 
         // 1. Check entry into any child body's SOI by reference (e.g., Terran -> Selene)
         let mut entered_child: Option<(BodyDef, DVec3, DVec3)> = None;
-        for child in self.catalog.bodies.values() {
-            if child.parent_id.as_deref() != Some(self.body_id.as_str()) {
+        for child in catalog.bodies.values() {
+            if child.parent_id.as_deref() != Some(body_id) {
                 continue;
             }
             let Some(child_orb) = &child.orbit else {
@@ -351,9 +405,9 @@ impl SimWorld {
                 continue;
             }
             let (c_pos, c_vel) =
-                body_orbit_state_at(child_orb, cur_body.mu_m3_s2, self.mission_time_s);
-            let rel_pos = self.vessel.pos - c_pos;
-            let rel_vel = self.vessel.vel - c_vel;
+                body_orbit_state_at(child_orb, cur_body.mu_m3_s2, met);
+            let rel_pos = vessel.pos - c_pos;
+            let rel_vel = vessel.vel - c_vel;
             let dist = rel_pos.length();
             if dist < soi_r * 0.995 && (rel_pos.dot(rel_vel) < 0.0 || dist < soi_r * 0.97) {
                 entered_child = Some((child.clone(), rel_pos, rel_vel));
@@ -361,47 +415,17 @@ impl SimWorld {
             }
         }
 
-        if let Some((child, rel_pos, rel_vel)) = entered_child {
-            self.body_id = child.id.clone();
-            self.vessel.pos = rel_pos;
-            self.vessel.vel = rel_vel;
-            self.vessel.ang_vel = DVec3::ZERO;
-            self.debris.clear();
-            self.warp_index = 0; // Anti-SOI-overshoot invariant!
-            self.orbit = KeplerianElements::from_state(
-                self.vessel.pos,
-                self.vessel.vel,
-                child.mu_m3_s2,
-                child.radius_m,
-            );
-            self.orbit_points = self.orbit.sample_trajectory(192);
-            self.last_atmo = sample_atmosphere(
-                child.atmosphere.as_ref(),
-                self.vessel.pos.length() - child.radius_m,
-            );
-            self.clear_maneuver_node();
-            self.refresh_maneuver_prediction();
-            self.record_event(
-                FlightEventKind::SoiTransition,
-                format!(
-                    "Entered {} SOI! Pe {:.1} km",
-                    child.name,
-                    self.orbit.periapsis_alt_m / 1000.0
-                ),
-            );
-            return true;
-        }
-
+        if entered_child.is_some(){return entered_child;}
         // 2. Check exit from current child body back to its parent body by reference (e.g., Selene -> Terran)
         let exited_parent: Option<(String, BodyDef, DVec3, DVec3)> =
             if let Some(parent_id) = &cur_body.parent_id {
                 if let (Some(parent), Some(cur_orb)) =
-                    (self.catalog.body(parent_id), &cur_body.orbit)
+                    (catalog.body(parent_id), &cur_body.orbit)
                 {
                     let soi_r = body_soi_radius_m(cur_body, parent);
-                    if cur_r > soi_r * 1.005 && self.vessel.pos.dot(self.vessel.vel) > 0.0 {
+                    if cur_r > soi_r * 1.005 && vessel.pos.dot(vessel.vel) > 0.0 {
                         let (b_pos, b_vel) =
-                            body_orbit_state_at(cur_orb, parent.mu_m3_s2, self.mission_time_s);
+                            body_orbit_state_at(cur_orb, parent.mu_m3_s2, met);
                         Some((cur_body.name.clone(), parent.clone(), b_pos, b_vel))
                     } else {
                         None
@@ -413,34 +437,7 @@ impl SimWorld {
                 None
             };
 
-        if let Some((cur_name, parent, b_pos, b_vel)) = exited_parent {
-            self.body_id = parent.id.clone();
-            self.vessel.pos += b_pos;
-            self.vessel.vel += b_vel;
-            self.vessel.ang_vel = DVec3::ZERO;
-            self.debris.clear();
-            self.warp_index = 0;
-            self.orbit = KeplerianElements::from_state(
-                self.vessel.pos,
-                self.vessel.vel,
-                parent.mu_m3_s2,
-                parent.radius_m,
-            );
-            self.orbit_points = self.orbit.sample_trajectory(192);
-            self.last_atmo = sample_atmosphere(
-                parent.atmosphere.as_ref(),
-                self.vessel.pos.length() - parent.radius_m,
-            );
-            self.clear_maneuver_node();
-            self.refresh_maneuver_prediction();
-            self.record_event(
-                FlightEventKind::SoiTransition,
-                format!("Exited {} SOI -> returned to {}", cur_name, parent.name),
-            );
-            return true;
-        }
-
-        false
+        exited_parent.map(|(_,parent,b_pos,b_vel)|(parent,vessel.pos+b_pos,vessel.vel+b_vel))
     }
 
     /// Inertial positions of all child bodies (e.g., Moon) at current `mission_time_s`.
@@ -502,23 +499,25 @@ impl SimWorld {
     /// True heliocentric direction vector from the current body (or vessel when orbiting `sol`)
     /// toward the root star `sol` in planet-centered inertial world coordinates (zero allocation).
     pub fn sun_direction_world(&self) -> DVec3 {
-        let mut cur_id = self.body_id.as_str();
+        Self::sun_at(&self.catalog,&self.body_id,self.vessel.pos,self.mission_time_s)
+    }
+    pub(super) fn sun_at(catalog:&GameCatalog,body_id:&str,pos:DVec3,met:f64)->DVec3{
+        let mut cur_id = body_id;
         let mut helio_pos = DVec3::ZERO;
         let mut is_root_star = true;
 
         for _ in 0..8 {
-            let Some(body) = self.catalog.body(cur_id) else {
+            let Some(body) = catalog.body(cur_id) else {
                 break;
             };
             match (&body.parent_id, &body.orbit) {
                 (Some(parent_id), Some(orb)) => {
                     is_root_star = false;
-                    let parent_mu = self
-                        .catalog
+                    let parent_mu = catalog
                         .body(parent_id)
                         .map(|p| p.mu_m3_s2)
                         .unwrap_or(0.0);
-                    let (rel_pos, _) = body_orbit_state_at(orb, parent_mu, self.mission_time_s);
+                    let (rel_pos, _) = body_orbit_state_at(orb, parent_mu, met);
                     helio_pos += rel_pos;
                     cur_id = parent_id.as_str();
                 }
@@ -527,7 +526,7 @@ impl SimWorld {
         }
 
         if is_root_star {
-            return (-self.vessel.pos).normalize_or(DVec3::X);
+            return (-pos).normalize_or(DVec3::X);
         }
 
         let to_sol = -helio_pos;
@@ -546,6 +545,10 @@ impl SimWorld {
         if self.vessel.destroyed {
             return Err("Cannot start EVA from a destroyed spacecraft".to_string());
         }
+        let pilot = self.universe.active_vessel()
+            .filter(|v| v.runtime.eva_parent.is_none())
+            .and_then(|v|v.runtime.crew.first().cloned())
+            .ok_or("EVA requires an occupied cabin")?;
         let body_id = self.body_id.clone();
         let parent_pos = self.vessel.pos;
         let parent_vel = self.vessel.vel;
@@ -617,6 +620,10 @@ impl SimWorld {
         let parent_vessel_id = self.universe.active_vessel_id;
         self.sync_active_to_universe();
         let eva_id = self.universe.spawn_background_vessel(body_id, eva, false);
+        self.universe.active_vessel_mut().unwrap().runtime.crew.remove(0);
+        let rt = &mut self.universe.vessels.last_mut().unwrap().runtime;
+        rt.crew = vec![pilot];
+        rt.eva_parent = Some(parent_vessel_id);
         self.switch_to_vessel(eva_id)?;
         self.universe.target_vessel_id = Some(parent_vessel_id);
         self.refresh_power_state();

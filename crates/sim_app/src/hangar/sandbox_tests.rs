@@ -71,7 +71,12 @@ fn park_and_unpark_subtree_with_ray_pick_and_undo() {
 
     // Park a fresh catalog part in mid-air as well, then delete it cleanly
     let fresh_id = hangar
-        .park_new_part("tank_methalox_small", 1, Vec3::new(-4.0, 3.0, 0.0), &catalog)
+        .park_new_part(
+            "tank_methalox_small",
+            1,
+            Vec3::new(-4.0, 3.0, 0.0),
+            &catalog,
+        )
         .expect("park_new_part should create a floating ghost");
     assert_eq!(hangar.parked_subtrees.len(), 2);
     assert!(hangar.delete_parked_subtree(fresh_id));
@@ -476,11 +481,168 @@ fn held_and_parked_resized_tank_ghost_keeps_its_true_size() {
     let mut hangar = HangarState::new(&catalog);
     hangar.load_preset("orbital_starter", &catalog);
     assert!(hangar.set_part_tank_scale(7, 1.5, 2.0, &catalog));
-    let h = catalog.part(&hangar.blueprint.parts.iter().find(|p| p.uid == 7).unwrap().part_id).unwrap().dimensions.height as f32;
+    let h = catalog
+        .part(
+            &hangar
+                .blueprint
+                .parts
+                .iter()
+                .find(|p| p.uid == 7)
+                .unwrap()
+                .part_id,
+        )
+        .unwrap()
+        .dimensions
+        .height as f32;
     let subtree = hangar.grab_subtree(7, &catalog).expect("grab");
     let xf = compute_subtree_part_transforms(&subtree, Vec3::ZERO, [0.0; 3]);
     let mut geo = crate::scene::SceneGeometry::default();
     crate::scene::append_vab_floating_ghost_transforms(&mut geo, &catalog, &xf[..1], false, false);
-    let top = geo.additive_vertices.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
-    assert!((top - h).abs() < 5e-3, "ghost half-height {top} instead of {h}");
+    let top = geo
+        .additive_vertices
+        .iter()
+        .map(|v| v.pos[1])
+        .fold(f32::MIN, f32::max);
+    assert!(
+        (top - h).abs() < 5e-3,
+        "ghost half-height {top} instead of {h}"
+    );
+}
+
+#[test]
+fn cancel_or_undo_unpark_restores_exact_ghost() {
+    let c = test_catalog();
+    let mut h = HangarState::new(&c);
+    let at = Vec3::new(1.0, 2.0, -3.0);
+    let sub = h.grab_subtree(7, &c).unwrap();
+    let id = h.park_subtree(sub, at);
+    let before = h.undo_stack.len();
+    let picked = h.unpark_subtree(id).unwrap();
+    h.cancel_subtree_grab(picked);
+    assert_eq!(h.undo_stack.len(), before);
+    assert_eq!(h.parked_subtrees[0].world_pos, at);
+    let picked = h.unpark_subtree(id).unwrap();
+    h.discard_subtree(picked);
+    assert!(h.parked_subtrees.is_empty());
+    h.undo();
+    assert_eq!(h.parked_subtrees[0].id, id);
+    assert_eq!(h.parked_subtrees[0].subtree.parts.len(), 3);
+    h.redo();
+    assert!(h.parked_subtrees.is_empty());
+}
+
+#[test]
+fn stage_swap_is_bijective_and_one_undo() {
+    let c = test_catalog();
+    let mut h = HangarState::new(&c);
+    let initial = h.blueprint.clone();
+    h.swap_stage(1, 1);
+    assert_eq!(h.undo_stack.len(), 1);
+    for (a, b) in initial.parts.iter().zip(&h.blueprint.parts) {
+        assert_eq!(
+            b.stage_index,
+            match a.stage_index {
+                1 => 2,
+                2 => 1,
+                other => other,
+            }
+        );
+    }
+    h.undo();
+    assert_eq!(
+        h.blueprint.to_toml_string().unwrap(),
+        initial.to_toml_string().unwrap()
+    );
+}
+
+#[test]
+fn radial_groups_propagate_to_children_and_mirror_is_separate() {
+    let c = test_catalog();
+    let mut h = HangarState::new(&c);
+    let snap = SnapTarget {
+        parent_uid: 7,
+        attach_mode: AttachMode::Radial,
+        local_offset: [1.4, 0., 0.4],
+        symmetry_count: 7,
+        world_pos: Vec3::ZERO,
+        is_stack_node: false,
+    };
+    h.attach_at_snap("tank_rp1_radial", &snap, &c);
+    let tank = h.selected_uid.unwrap();
+    let nodes = h
+        .open_stack_nodes(&c)
+        .into_iter()
+        .filter(|(id, m, _)| *id == tank && *m == AttachMode::Bottom)
+        .count();
+    assert_eq!(nodes, 7);
+    h.attach_mode = AttachMode::Bottom;
+    h.attach_part("eng_kestrel_sl", &c);
+    assert_eq!(h.blueprint.parts.last().unwrap().symmetry_count, 7);
+    h.selected_uid = Some(tank);
+    h.set_selected_symmetry(5);
+    assert_eq!(h.blueprint.parts.last().unwrap().symmetry_count, 5);
+    let count = h.blueprint.parts.len();
+    h.workshop.mirror = true;
+    h.attach_at_snap("tank_rp1_radial", &snap, &c);
+    let mirrors = &h.blueprint.parts[count..];
+    assert_eq!(mirrors.len(), 2);
+    assert_eq!(mirrors[0].symmetry_count, 1);
+    assert_eq!(mirrors[0].local_offset[0], -mirrors[1].local_offset[0]);
+    assert_eq!(mirrors[0].local_offset[2], mirrors[1].local_offset[2]);
+    c.validate_vessel(&h.blueprint).unwrap();
+    h.undo();
+    assert_eq!(h.blueprint.parts.len(), count);
+}
+
+#[test]
+fn rotated_sockets_and_drag_undo_follow_drawn_tank() {
+    let c = test_catalog();
+    let mut h = HangarState::new(&c);
+    h.new_blank(&c);
+    h.attach_mode = AttachMode::Bottom;
+    h.attach_part("tank_rp1_large", &c);
+    let tank = h.selected_uid.unwrap();
+    let center = compute_vessel_local_positions(&h.blueprint)[&tank].as_vec3();
+    h.workshop.tool = BuildTool::Rotate;
+    h.begin_gizmo(tank, 2, egui::Pos2::ZERO, egui::Vec2::X);
+    h.update_gizmo(egui::pos2(99.0, 0.0), true, false);
+    h.end_gizmo(false);
+    let point = h
+        .open_stack_nodes(&c)
+        .into_iter()
+        .find(|&(id, m, _)| id == tank && m == AttachMode::Bottom)
+        .unwrap()
+        .2;
+    assert!((point - center - Vec3::X * 3.1).length() < 1e-4);
+    let ray = center + Vec3::X * 2. + Vec3::Z * 5.;
+    assert_eq!(h.pick_part_from_ray(&c, ray, Vec3::NEG_Z), Some(tank));
+    h.undo();
+    assert_ne!(h.pick_part_from_ray(&c, ray, Vec3::NEG_Z), Some(tank));
+    h.workshop.tool = BuildTool::Move;
+    h.begin_gizmo(tank, 0, egui::Pos2::ZERO, egui::Vec2::X * 10.);
+    h.update_gizmo(egui::pos2(12., 0.), true, false);
+    let moved = compute_vessel_local_positions(&h.blueprint)[&tank].as_vec3();
+    assert!((moved.x - center.x - 1.25).abs() < 1e-4);
+    h.end_gizmo(true);
+    assert_eq!(
+        center,
+        compute_vessel_local_positions(&h.blueprint)[&tank].as_vec3()
+    );
+}
+
+#[test]
+fn size_and_radial_shelf_filters_compose() {
+    let c = test_catalog();
+    let mut h = HangarState::new(&c);
+    h.workshop.shelf = Shelf::Tanks;
+    h.workshop.fit = Fit::Radial;
+    h.workshop.diameter = 2;
+    let parts = h.workshop_parts(&c);
+    assert!(parts.iter().any(|d| d.id == "tank_rp1_radial"));
+    assert!(parts
+        .iter()
+        .all(|d| Workshop::size_class(d.dimensions.max_radius() * 2.) == 2));
+    h.workshop.remember("tank_rp1_radial");
+    h.workshop.shelf = Shelf::Recent;
+    assert_eq!(h.workshop_parts(&c).len(), 1);
 }

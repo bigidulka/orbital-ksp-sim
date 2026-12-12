@@ -23,7 +23,7 @@ use crate::particles_gfx::{
 use crate::quadtree_planet::{
     build_quadtree_surface_mesh_and_scatters, PlanetSurfaceVertex,
 };
-use crate::renderer::planet_gfx::NeighborBodyRender;
+use crate::renderer::planet_gfx::{NeighborBodyRender, set_atlas_source, surface_key};
 use crate::renderer::PlanetRenderParams;
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
@@ -178,8 +178,8 @@ impl OrbitCamera {
         Self {
             yaw: 0.65,
             pitch: 0.25,
-            distance: 18.0,
-            target: Vec3::new(0.0, -3.5, 0.0),
+            distance: 22.0,
+            target: Vec3::new(0.0, -5.2, 0.0),
             fov_y_rad: 48.0_f32.to_radians(),
         }
     }
@@ -787,7 +787,8 @@ fn flight_planet_scale_and_far(
     has_rings: bool,
 ) -> (f32, f32, f32) {
     let max_center_dist = if has_rings { 700_000.0_f32 } else { 850_000.0_f32 };
-    let scale_down = if dist_to_center > max_center_dist {
+    // CDLOD emits vertices in real metres, including its horizon and shadow receivers.
+    let scale_down = if dist_to_center > max_center_dist && dist_to_center >= body_radius_m * 1.45 {
         max_center_dist / dist_to_center
     } else {
         1.0
@@ -911,6 +912,7 @@ fn append_neighbor_bodies(
         visible.push((
             dist_m,
             NeighborBodyRender {
+                terrain_key: surface_key(other),
                 dir: dir.as_vec3(),
                 angular_radius,
                 primary_color: other.surface_color,
@@ -971,7 +973,10 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
         world_to_local.z_axis.as_vec3(),
     );
 
+    set_atlas_source(&world.catalog, world.launchpad_up_body_fixed);
     PlanetRenderParams {
+        terrain_key: surface_key(body),
+        pad_dir: world.launchpad_up_body_fixed.as_vec3(),
         enabled: true,
         center: p_center,
         radius: p_rad,
@@ -1052,9 +1057,17 @@ pub fn build_map_planet_params_focused(
         0.0
     };
     let (body_style, has_rings) = planet_body_style(body);
-    let sun_dir = world.sun_direction_world().as_vec3().normalize();
+    let sun_dir = if body.id == world.body_id || body.parent_id.is_none() {
+        world.sun_direction_world().as_vec3().normalize()
+    } else {
+        let p = world.body_heliocentric_positions().get(&body.id).copied().unwrap_or(DVec3::NEG_X);
+        ((-p).normalize_or(DVec3::X) + DVec3::Y * 0.20).normalize().as_vec3()
+    };
 
+    set_atlas_source(&world.catalog, world.launchpad_up_body_fixed);
     PlanetRenderParams {
+        terrain_key: surface_key(body),
+        pad_dir: world.launchpad_up_body_fixed.as_vec3(),
         enabled: use_planet_shader,
         center: Vec3::ZERO,
         radius: r_u.max(25.0),
@@ -1207,7 +1220,7 @@ pub fn build_flight_scene_with_fx_into(
 
     append_neighbor_bodies(&mut geo.neighbor_bodies, world, world_to_local);
 
-    // 1. Space Center Launchpad Complex (on home/launch-site bodies) OR Dedicated Quadtree PQS CDLOD
+    // 1. Every rocky world uses the same surface as physics. Pad geometry is a separate overlay.
     let (pad_pos_w, pad_up_w) = world.launchpad_world_pose();
     let pad_rel_w = pad_pos_w - world.vessel.pos;
     let pad_dist_m = pad_rel_w.length();
@@ -1222,7 +1235,8 @@ pub fn build_flight_scene_with_fx_into(
     let mut inst_items: Vec<InstItem> =
         Vec::with_capacity(world.vessel.parts.len() * 2 + world.debris.len() * 4);
 
-    if body.terrain.is_some() && body.launch_site.is_none() && alt < r_body * 0.45 {
+    if body.terrain.is_some() && alt < r_body * 0.45 {
+        let (depth, grid, leaves) = crate::quadtree_planet::flight_surface_budget(world.catalog.revision);
         let rot_mat = glam::DMat3::from_rotation_y(world.planet_rotation_rad());
         let quad = build_quadtree_surface_mesh_and_scatters(
             body,
@@ -1231,9 +1245,9 @@ pub fn build_flight_scene_with_fx_into(
             world.vessel.pos,
             world_to_local,
             eye,
-            9,
-            10,
-            40,
+            depth,
+            grid,
+            leaves,
         );
         geo.quadtree_surface_verts = quad.vertices;
         geo.quadtree_surface_indices = quad.indices;
@@ -1254,7 +1268,8 @@ pub fn build_flight_scene_with_fx_into(
                 PartInstanceGpu::with_tint(model, tint),
             ));
         }
-    } else if body.launch_site.is_some() && pad_dist_m < 40_000.0 {
+    }
+    if body.launch_site.is_some() && pad_dist_m < 40_000.0 {
         geo.detail_origin = pad_rel_l;
         let floodlight_heads =
             append_launchpad(&mut geo.solid_vertices, pad_rel_l, pad_up_l, anim_time_s);
@@ -1387,6 +1402,8 @@ pub fn build_flight_scene_with_fx_into(
     let mut ablation_sources: Vec<(Vec3, f32, f32)> = Vec::new();
     let atmo_frac = world.last_atmo.pressure_ratio.clamp(0.0, 1.0);
     let active_is_eva = is_eva_astronaut(&world.vessel);
+    let pose = deployment_pose(world.universe.active_vessel_id, world.mission_time_s,
+        world.vessel.landing_legs_deployed, world.solar_deployed);
 
     for p in &world.vessel.parts {
         let Some(def) = world.catalog.part(&p.part_id) else {
@@ -1415,8 +1432,11 @@ pub fn build_flight_scene_with_fx_into(
             atmo_frac,
             v_surface_l,
             anim_time_s,
-            world.vessel.landing_legs_deployed,
+            pose,
         );
+    }
+    if !active_is_eva {
+        append_integrated_solar(&mut geo.solid_vertices, &world.vessel, vessel_mat, pose.solar);
     }
 
     // 2c. Stateful 1024-Particle Physics Solver (Nozzle Trails, Universal Surface/Lunar Impingement, Ablation Sparks)
@@ -1565,6 +1585,7 @@ pub fn build_flight_scene_with_fx_into(
     // 4. Detached spent stage debris routed through GPU instancing!
     for debris in &world.debris {
         append_debris_body_instanced(
+            &mut geo.solid_vertices,
             &mut inst_items,
             debris,
             &world.catalog,
@@ -1587,40 +1608,24 @@ pub fn build_flight_scene_with_fx_into(
             inst_items.push(eva_astronaut_instance(&bg.vessel, bg_mat, [0.0; 4]));
             continue;
         }
+        let pose = deployment_pose(bg.id, world.mission_time_s, bg.vessel.landing_legs_deployed, bg.solar_deployed);
+        let omega = DVec3::Y * body.angular_velocity_rad_s();
+        let bg_air = (world_to_local * (bg.vessel.vel - omega.cross(bg.vessel.pos))).as_vec3();
         for p in &bg.vessel.parts {
-            let mesh_key = part_mesh_key(p);
-            let sym = p.symmetry_count.max(1) as usize;
-            let base_p = p.vessel_pos.as_vec3();
-            let rad_r = (base_p.x * base_p.x + base_p.z * base_p.z).sqrt();
-            let base_a = base_p.z.atan2(base_p.x);
-            for k in 0..sym {
-                let a = if sym > 1 { base_a + TAU * (k as f32) / (sym as f32) } else { 0.0 };
-                let pos = if sym > 1 && rad_r > 1e-3 {
-                    Vec3::new(rad_r * a.cos(), base_p.y, rad_r * a.sin())
-                } else {
-                    base_p
-                };
-                let pm = bg_mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-a);
-                inst_items.push((mesh_key.clone(), rev, PartInstanceGpu::from_mat4(pm)));
-            }
+            let Some(def) = world.catalog.part(&p.part_id) else { continue };
+            // Same transforms and deployed accessories as the active vessel, including fairings.
+            // No nozzle or ablation registrations in the active vessel's particle solver.
+            append_runtime_part_instanced_with_fx(
+                &mut inst_items, &mut geo.solid_vertices, Some(&mut geo.additive_vertices),
+                Some(&mut geo.line_vertices), None, None, p, def, rev, bg_mat,
+                PartInstanceGpu::pack_heat_tint(compute_part_thermal_glow(p, def, 0.0)),
+                ambient_pressure_pa, atmo_frac, bg_air, anim_time_s, pose,
+            );
         }
+        append_integrated_solar(&mut geo.solid_vertices, &bg.vessel, bg_mat, pose.solar);
     }
 
     flush_instanced_items(&inst_items, &mut geo.instanced_batches);
-
-    // 4c. Deployed Solar Array Wings flanking the command pod when `world.solar_deployed`!
-    //     (EVA suits spawn with `solar_deployed` set for their power model, but carry no wings)
-    if world.solar_deployed && !world.vessel.destroyed && !active_is_eva {
-        let pod_y = (world.vessel.mass_props.top_extent_m as f32) * 0.45;
-        let solar_blue = [0.06, 0.16, 0.42, pack_mat_alpha(MAT_SOLAR_GLASS, 0.06)];
-        let solar_frame = [0.68, 0.72, 0.78, pack_mat_alpha(MAT_ALUMINUM, 0.0)];
-        for &sx in &[-1.0_f32, 1.0] {
-            let wing_m = vessel_mat * Mat4::from_translation(Vec3::new(sx * 2.35, pod_y, 0.0));
-            push_box(&mut geo.solid_vertices, wing_m, Vec3::new(3.2, 0.05, 1.05), solar_blue);
-            let strut_m = vessel_mat * Mat4::from_translation(Vec3::new(sx * 0.75, pod_y, 0.0));
-            push_box(&mut geo.solid_vertices, strut_m, Vec3::new(0.85, 0.09, 0.12), solar_frame);
-        }
-    }
 
     // Ensure non-empty solid_vertices when in deep orbit so shadow pass & smoke-test invariants hold
     // cleanly even when all vessel parts are GPU-instanced (single tiny unobtrusive origin reference)
@@ -2074,7 +2079,26 @@ fn append_orbit_curve_offset(
     }
 }
 
+/// An ejected half-shell has its own centre of mass and should not inherit the base adapter mesh.
+fn append_fairing_half(out: &mut Vec<MeshVertex>, model: Mat4, r: f32, h: f32, side: f32) {
+    let c = [0.87, 0.89, 0.91, pack_mat_alpha(MAT_WHITE_PAINT, 0.0)];
+    let edge = [0.43, 0.45, 0.50, pack_mat_alpha(MAT_ALUMINUM, 0.0)];
+    let mat = model * Mat4::from_translation(Vec3::new(-side * r * 0.55, -0.45 * h, 0.0));
+    let point = |angle: f32, height: f32, radius: f32| {
+        Vec3::new(side * radius * angle.cos(), height, side * radius * angle.sin())
+    };
+    for i in 0..16 {
+        let a = -FRAC_PI_2 + i as f32 * TAU / 32.0;
+        let b = a + TAU / 32.0;
+        for (lo, hi, r0, r1, col) in [(0.0, 0.065, r, r, edge), (0.065, 0.62*h, r, r, c),
+                                       (0.62*h, h, r, 0.08, c)] {
+            push_quad(out, mat, point(a,lo,r0), point(a,hi,r1), point(b,hi,r1), point(b,lo,r0), col);
+        }
+    }
+}
+
 fn append_debris_body_instanced<'a>(
+    solid: &mut Vec<MeshVertex>,
     inst_items: &mut Vec<InstItem<'a>>,
     debris: &'a DebrisBody,
     catalog: &GameCatalog,
@@ -2097,8 +2121,17 @@ fn append_debris_body_instanced<'a>(
         * Mat4::from_translation(Vec3::new(0.0, -mean_y, 0.0));
     let rev = catalog.revision;
     for p in &debris.parts {
-        if catalog.part(&p.part_id).is_none() {
-            continue;
+        let Some(def) = catalog.part(&p.part_id) else { continue };
+        if p.fairing_jettisoned && debris.parts.len() == 1 && debris.name.contains(" Fairing Half ") {
+            let side = if debris.name.ends_with(" Half 2") { -1.0 } else { 1.0 };
+            if let Some((r, h)) = def.modules.iter().find_map(|m| match m {
+                PartModule::Fairing { fairing_radius_m, fairing_height_m, .. } =>
+                    Some((*fairing_radius_m as f32, *fairing_height_m as f32)),
+                _ => None,
+            }) {
+                append_fairing_half(solid, mat, r, h, side);
+                continue;
+            }
         }
         let mesh_key = part_mesh_key(p);
         let sym = p.symmetry_count.max(1) as usize;
@@ -2116,7 +2149,8 @@ fn append_debris_body_instanced<'a>(
             } else {
                 base_pos
             };
-            let part_mat = mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle);
+            let part_mat = mat * Mat4::from_translation(pos) * Mat4::from_rotation_y(-angle)
+                * local_part_rotation(p);
             inst_items.push((mesh_key.clone(), rev, PartInstanceGpu::from_mat4(part_mat)));
         }
     }
@@ -2187,6 +2221,76 @@ fn extract_engine_fx_spec(def: &PartDef) -> Option<EngineFxSpec> {
     None
 }
 
+#[derive(Clone, Copy)]
+struct DeploymentPose {
+    legs: f32,
+    solar: f32,
+}
+
+thread_local! {
+    static DEPLOYMENTS: std::cell::RefCell<HashMap<u64, (f64, DeploymentPose)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Visual travel runs on mission time, so it freezes on pause and follows the same
+/// vessel when the player switches to its neighbour or an EVA suit.
+fn deployment_pose(id: u64, now: f64, legs: bool, solar: bool) -> DeploymentPose {
+    let target = DeploymentPose { legs: legs as u8 as f32, solar: solar as u8 as f32 };
+    DEPLOYMENTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 128 && !cache.contains_key(&id) { cache.clear(); }
+        let (last, pose) = cache.entry(id).or_insert((now, target));
+        let dt = (now - *last) as f32;
+        *last = now;
+        if !(0.0..=3.0).contains(&dt) {
+            *pose = target;
+        } else {
+            pose.legs += (target.legs - pose.legs).clamp(-dt / 0.8, dt / 0.8);
+            pose.solar += (target.solar - pose.solar).clamp(-dt / 2.2, dt / 2.2);
+        }
+        let ease = |v: f32| v * v * (3.0 - 2.0 * v);
+        DeploymentPose { legs: ease(pose.legs), solar: ease(pose.solar) }
+    })
+}
+
+fn local_part_rotation(p: &RuntimePart) -> Mat4 {
+    let [rx, ry, rz] = p.local_rotation_deg.map(f32::to_radians);
+    Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::YXZ, ry, rx, rz))
+}
+
+/// Opposed hinged solar wings. The panels keep their true length as the hinges unfold.
+fn append_solar_wings(out: &mut Vec<MeshVertex>, mount: Mat4, base: f32, extent: f32, open: f32) {
+    if open < 0.001 { return; }
+    let blue = [0.045, 0.125, 0.33, pack_mat_alpha(MAT_SOLAR_GLASS, 0.08)];
+    let frame = [0.68, 0.72, 0.78, pack_mat_alpha(MAT_ALUMINUM, 0.0)];
+    for sign in [-1.0_f32, 1.0] {
+        let arm = 0.21 * extent;
+        push_box(out, mount * Mat4::from_translation(Vec3::X * sign * (base + arm * 0.5)),
+                 Vec3::new(arm, 0.06, 0.07), frame);
+        let mut hinge = Vec3::X * sign * (base + arm);
+        for i in 0..6 {
+            let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let angle = sign * dir * (1.0 - open) * 1.47;
+            let turn = Mat4::from_rotation_z(angle);
+            let d = turn.transform_vector3(Vec3::X * sign * (extent / 6.0));
+            let panel = mount * Mat4::from_translation(hinge + d * 0.5) * turn;
+            let width = extent * 0.315;
+            push_box(out, panel, Vec3::new(extent * 0.16, 0.025, width), blue);
+            push_box(out, panel * Mat4::from_translation(Vec3::X * sign * (extent / 12.0)),
+                     Vec3::new(0.018, 0.04, width + 0.02), frame);
+            hinge += d;
+        }
+    }
+}
+
+fn append_integrated_solar(out: &mut Vec<MeshVertex>, vessel: &Vessel, model: Mat4, open: f32) {
+    if vessel.destroyed || open <= 0.0 || vessel.parts.iter().any(|p| p.part_id.starts_with("solar_")) {
+        return;
+    }
+    let y = vessel.mass_props.top_extent_m as f32 * 0.45;
+    append_solar_wings(out, model * Mat4::from_translation(Vec3::Y * y), 0.50, 3.2, open);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_runtime_part_instanced<'a>(
     inst_items: &mut Vec<InstItem<'a>>,
@@ -2219,7 +2323,7 @@ fn append_runtime_part_instanced<'a>(
         (ambient_pressure_pa / 101_325.0).clamp(0.0, 1.0),
         v_air_local,
         anim_time_s,
-        landing_legs_deployed,
+        DeploymentPose { legs: landing_legs_deployed as u8 as f32, solar: 0.0 },
     );
 }
 
@@ -2240,13 +2344,13 @@ fn append_runtime_part_instanced_with_fx<'a>(
     atmo_frac: f64,
     v_air_local: Vec3,
     anim_time_s: f32,
-    landing_legs_deployed: bool,
+    pose: DeploymentPose,
 ) {
     let sym = part.symmetry_count.max(1) as usize;
     let base_pos = part.vessel_pos.as_vec3();
     let radial_r = (base_pos.x * base_pos.x + base_pos.z * base_pos.z).sqrt();
     let base_angle = base_pos.z.atan2(base_pos.x);
-    let is_retracted_leg = !landing_legs_deployed && def.id.contains("landing_leg");
+    let fold = if def.id.contains("landing_leg") { 1.0 - pose.legs } else { 0.0 };
     let eng_spec = if part.engine_active && part.current_throttle > 0.01 {
         extract_engine_fx_spec(def)
     } else {
@@ -2269,21 +2373,14 @@ fn append_runtime_part_instanced_with_fx<'a>(
         } else {
             base_pos
         };
-        let leg_fold = if is_retracted_leg {
-            Mat4::from_translation(Vec3::new(-0.14, 0.35, 0.0))
-                * Mat4::from_rotation_z(0.68)
-                * Mat4::from_scale(Vec3::new(0.45, 0.85, 0.72))
+        let leg_fold = if fold > 0.0 {
+            Mat4::from_translation(Vec3::new(-0.14, 0.35, 0.0) * fold)
+                * Mat4::from_rotation_z(0.68 * fold)
+                * Mat4::from_scale(Vec3::ONE.lerp(Vec3::new(0.45, 0.85, 0.72), fold))
         } else {
             Mat4::IDENTITY
         };
-        let user_rot = if part.local_rotation_deg != [0.0; 3] {
-            let rx = part.local_rotation_deg[0].to_radians();
-            let ry = part.local_rotation_deg[1].to_radians();
-            let rz = part.local_rotation_deg[2].to_radians();
-            Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::YXZ, ry, rx, rz))
-        } else {
-            Mat4::IDENTITY
-        };
+        let user_rot = local_part_rotation(part);
         let part_mat = vessel_mat
             * Mat4::from_translation(pos)
             * Mat4::from_rotation_y(-angle)
@@ -2295,6 +2392,11 @@ fn append_runtime_part_instanced_with_fx<'a>(
             catalog_rev,
             PartInstanceGpu::with_tint(part_mat, tint_rgba),
         ));
+
+        if def.id.starts_with("solar_") {
+            let mount_radius = dims.max_radius() as f32;
+            append_solar_wings(solid, part_mat, mount_radius, mount_radius * 7.0, pose.solar);
+        }
 
         // 3D Procedural Payload Fairing Clamshell Shroud (rendered until staged/jettisoned!)
         if !part.fairing_jettisoned {
@@ -2746,6 +2848,15 @@ fn append_vab_interior(
                 Vec3::new(3.2, 0.38, col_dist * 2.0),
                 catwalk_steel,
             );
+            for k in -7..=7 {
+                let z=col_dist*k as f32/7.;
+                push_box(solid,Mat4::from_translation(Vec3::new(sx*(col_dist-3.1),y+0.55,z)),Vec3::new(0.075,0.9,0.075),steel_col);
+                if k<7 {
+                    let brace=Mat4::from_translation(Vec3::new(sx*(col_dist-0.7),y-3.7,z+col_dist/14.))
+                        *Mat4::from_rotation_x(if k%2==0{0.44}else{-0.44});
+                    push_box(solid,brace,Vec3::new(0.17,7.99,0.13),steel_col);
+                }
+            }
             // Yellow guardrail beam along inner catwalk edge
             push_box(
                 solid,
@@ -2877,7 +2988,7 @@ fn append_launchpad(
         8.9,
         0.16,
         8,
-        [0.82, 0.64, 0.16, m_concrete],
+        [0.38, 0.36, 0.31, m_concrete],
         [0.30, 0.32, 0.35, m_concrete],
     );
 
@@ -2949,7 +3060,21 @@ fn append_launchpad(
             [0.86, 0.87, 0.90, m_tower]
         };
         let t_mat = base_mat * Mat4::from_translation(Vec3::new(-8.2, y, 0.0));
-        push_frustum(verts, t_mat, 1.55, 1.65, level_h, 4, col, col);
+        // Open steel structure, service deck, vertical conduits, guard rails and bracing.
+        let frame=[0.22,0.245,0.265,m_tower];
+        push_box(verts,t_mat*Mat4::from_translation(Vec3::Y*2.18),Vec3::new(3.35,0.23,3.35),frame);
+        for side in 0..4 {
+            let face=t_mat*Mat4::from_rotation_y(side as f32 * FRAC_PI_2);
+            push_box(verts,face*Mat4::from_translation(Vec3::new(1.35,0.,1.35)),Vec3::new(0.21,level_h,0.21),col);
+            for sign in [-1.0_f32,1.] {
+                push_box(verts,face*Mat4::from_translation(Vec3::new(0.,0.,1.35))*Mat4::from_rotation_z(sign*0.555),Vec3::new(0.105,5.08,0.105),col);
+                push_box(verts,face*Mat4::from_translation(Vec3::new(sign*1.52,2.60,1.52)),Vec3::new(0.055,0.96,0.055),frame);
+            }
+            push_box(verts,face*Mat4::from_translation(Vec3::new(0.,3.06,1.52)),Vec3::new(3.07,0.055,0.055),[0.76,0.53,0.12,m_tower]);
+        }
+        for i in -1..=1 {
+            push_frustum(verts,t_mat*Mat4::from_translation(Vec3::new(i as f32*0.52,0.,0.)),0.21,0.21,level_h,8,frame,col);
+        }
     }
     for &(arm_y, arm_len, arm_r) in &[(10.5_f32, 6.2_f32, 0.28_f32), (16.8, 5.8, 0.32)] {
         let arm = base_mat
@@ -3687,6 +3812,26 @@ mod tests {
     }
 
     #[test]
+    fn deployed_hardware_follows_mission_time_and_shows_real_shell_halves() {
+        let stowed = deployment_pose(7, 0.0, false, false);
+        assert_eq!((stowed.legs, stowed.solar), (0.0, 0.0));
+        let half = deployment_pose(7, 0.4, true, true);
+        assert!((half.legs - 0.5).abs() < 1e-5 && half.solar > 0.0 && half.solar < 0.5);
+        assert_eq!(deployment_pose(7, 0.4, true, true).solar, half.solar);
+        let opened = deployment_pose(7, 2.5, true, true);
+        assert_eq!((opened.legs, opened.solar), (1.0, 1.0));
+        let mut panels = Vec::new();
+        append_solar_wings(&mut panels, Mat4::IDENTITY, 0.5, 3.2, opened.solar);
+        assert!(panels.iter().any(|v| v.pos[0] > 4.0));
+        for sign in [-1.0, 1.0] {
+            let mut half = Vec::new();
+            append_fairing_half(&mut half, Mat4::IDENTITY, 1.5, 4.0, sign);
+            assert!(half.iter().all(|v| v.pos[0] * sign >= -0.826));
+            assert!(half.iter().any(|v| v.pos[1] > 2.0));
+        }
+    }
+
+    #[test]
     fn solar_system_map_focus_renders_all_11_bodies() {
         let catalog = test_catalog();
         assert_eq!(catalog.bodies.len(), 11, "Expected 11-body solar system");
@@ -4061,7 +4206,8 @@ mod tests {
         let (pad_pos_w, pad_up_w) = night_world.launchpad_world_pose();
         night_world.vessel.pos = pad_pos_w + pad_up_w * 4.0;
         let night_geo = build_flight_scene(&night_world, &cam, 16.0 / 9.0, 1.0);
-        assert!(!night_geo.quadtree_active, "Terran keeps KSC clipmap + sphere");
+        assert!(night_geo.quadtree_active, "Terran must render the physical terrain under the pad");
+        assert!(!night_geo.quadtree_surface_indices.is_empty());
         assert!(night_geo.sun_vis < 0.05, "Midnight launchpad must have sun_vis ~ 0 (got {})", night_geo.sun_vis);
         assert_eq!(night_geo.spot_count, 4, "Night launchpad must turn on all 4 stadium floodlights");
         assert!(night_geo.spot_color.x > 0.9, "Night floodlight intensity should illuminate rocket & pad");

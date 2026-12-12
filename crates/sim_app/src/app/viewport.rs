@@ -1,3 +1,4 @@
+mod gizmo;
 use super::{AppScene, OrbitalSimApp, VabPickCacheKey};
 use crate::hangar::{
     compute_subtree_part_transforms, project_ray_to_vab_plane, HangarState,
@@ -58,7 +59,7 @@ impl OrbitalSimApp {
                 let aspect = (rect.width() / rect.height().max(1.0)).max(0.1);
 
                 // 1. Camera / Pointer input dispatch
-                if self.scene == AppScene::Hangar {
+                if self.demo.is_some() { /* the camera is scripted during the tour */ } else if self.scene == AppScene::Hangar {
                     self.handle_vab_viewport_input(ui, rect, &resp, aspect);
                 } else {
                     let active_cam = match self.scene {
@@ -72,7 +73,7 @@ impl OrbitalSimApp {
                     }
                 }
 
-                if resp.hovered() {
+                if self.demo.is_none() && resp.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.1 {
                         let (min_d, max_d) = match self.scene {
@@ -118,7 +119,7 @@ impl OrbitalSimApp {
                                 Vec::new()
                             };
                             let single_part_ghost = if self.dragging_subtree.is_none()
-                                && self.hangar.held_rotation_deg == [0.0, 0.0, 0.0]
+                                && !self.hangar.workshop.mirror && self.hangar.held_rotation_deg == [0.0, 0.0, 0.0]
                             {
                                 self.dragging_part_id.as_ref().and_then(|pid| {
                                     self.current_snap.as_ref().map(|snap| VabGhostPreview {
@@ -168,28 +169,28 @@ impl OrbitalSimApp {
 
                             // KSP 1 Sandbox VAB: held subtree OR catalog part rotates live with WASD/QE!
                             if let Some(ref sub) = self.dragging_subtree {
-                                let (root_pos, valid) = if let Some(ref snap) = self.current_snap {
-                                    (snap.world_pos, true)
+                                let root_pos = if let Some(ref snap) = self.current_snap {
+                                    let adjusted=self.hangar.subtree_snap_offset(sub,snap,&self.catalog);
+                                    snap.world_pos + (DVec3::from_array(adjusted)-DVec3::from_array(snap.local_offset)).as_vec3()
                                 } else {
-                                    (self.cursor_plane_pos, false)
+                                    self.cursor_plane_pos
                                 };
-                                let xforms = compute_subtree_part_transforms(
-                                    sub,
-                                    root_pos,
-                                    self.hangar.held_rotation_deg,
-                                );
-                                append_vab_floating_ghost_transforms(
-                                    &mut geo_guard,
-                                    &self.catalog,
-                                    &xforms,
-                                    valid,
-                                    false,
-                                );
+                                let mut xforms = compute_subtree_part_transforms(sub, root_pos, self.hangar.held_rotation_deg);
+                                if let Some(snap)=&self.current_snap {
+                                    // Use vessel-centred radial copies just like committed instances.
+                                    let old=sub.parts[0].symmetry_count;
+                                    for (pose,part) in xforms.iter_mut().zip(&sub.parts) {
+                                        if part.symmetry_count==old || part.attach_mode!=sim_data::AttachMode::Radial {pose.3=snap.symmetry_count;}
+                                        append_vab_floating_ghost_transforms(&mut geo_guard,&self.catalog,std::slice::from_ref(pose),true,false);
+                                    }
+                                } else {
+                                    append_vab_floating_ghost_transforms(&mut geo_guard,&self.catalog,&xforms,false,false);
+                                }
                             } else if let Some(ref pid) = self.dragging_part_id {
                                 let held_q =
                                     HangarState::euler_deg_to_quat(self.hangar.held_rotation_deg);
                                 if let Some(ref snap) = self.current_snap {
-                                    if self.hangar.held_rotation_deg != [0.0, 0.0, 0.0] {
+                                    if self.hangar.workshop.mirror || self.hangar.held_rotation_deg != [0.0, 0.0, 0.0] {
                                         let snapped_part =
                                             [(pid.clone(), snap.world_pos, held_q, snap.symmetry_count)];
                                         append_vab_floating_ghost_transforms(
@@ -214,6 +215,23 @@ impl OrbitalSimApp {
                                         false,
                                         false,
                                     );
+                                }
+                            }
+                            if self.hangar.workshop.mirror {
+                                if let Some(snap)=self.current_snap.as_ref().filter(|s| !s.is_stack_node && s.local_offset[0].abs()>1e-5) {
+                                    let mut reflected=if let Some(sub)=&self.dragging_subtree {
+                                        compute_subtree_part_transforms(sub,snap.world_pos,self.hangar.held_rotation_deg)
+                                    } else if let Some(pid)=&self.dragging_part_id {
+                                        vec![(pid.clone(),snap.world_pos,HangarState::euler_deg_to_quat(self.hangar.held_rotation_deg),1)]
+                                    } else {Vec::new()};
+                                    let pivot_x=snap.world_pos.x-snap.local_offset[0] as f32;
+                                    for (_,pos,rot,sym) in &mut reflected {
+                                        pos.x=2.0*pivot_x-pos.x;
+                                        let (y,x,z)=rot.to_euler(glam::EulerRot::YXZ);
+                                        *rot=glam::Quat::from_euler(glam::EulerRot::YXZ,std::f32::consts::PI-y,x,-z);
+                                        *sym=1;
+                                    }
+                                    append_vab_floating_ghost_transforms(&mut geo_guard,&self.catalog,&reflected,true,false);
                                 }
                             }
                             PlanetRenderParams::default()
@@ -309,6 +327,7 @@ impl OrbitalSimApp {
                     )),
                 };
                 ui.painter().add(cb);
+                if self.demo.is_none() && self.scene==AppScene::Hangar {self.paint_gizmo(ui,rect);}
             });
 
         (viewport_rect, map_vp)
@@ -476,6 +495,8 @@ impl OrbitalSimApp {
             self.current_snap = None;
             self.vab_pick_cache = None;
         }
+
+        if !holding_anything && self.interact_gizmo(ui,rect,resp){return;}
 
         // LMB drag on the Root Pod smoothly lifts/lowers the entire rocket (free space underneath!)
         // LMB drag on empty VAB air still orbits the camera conveniently!

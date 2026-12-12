@@ -5,10 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Current on-disk quicksave format version.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
 fn default_format_version() -> u32 {
-    SNAPSHOT_FORMAT_VERSION
+    1
 }
 
 fn default_sas_mode_tag() -> String {
@@ -34,6 +34,12 @@ fn default_max_temp_k() -> f64 {
 /// Complete serializable snapshot of a live `SimWorld` flight state (F5 Quicksave / F9 Quickload).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldSnapshot {
+    #[serde(default)]
+    pub checkpoint:Option<Box<LaunchCheckpoint>>,
+    #[serde(default)]
+    pub fleet: Option<FleetSave>,
+    #[serde(default)]
+    pub career: Option<crate::CareerState>,
     #[serde(default = "default_format_version")]
     pub format_version: u32,
     #[serde(default)]
@@ -94,6 +100,36 @@ pub struct WorldSnapshot {
     pub suicide_burn_enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchCheckpoint {
+    pub before:Option<WorldSnapshot>,
+    pub after:WorldSnapshot,
+    pub career:crate::CareerState,
+    pub design:sim_data::VesselBlueprint,
+}
+
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub struct FleetSave {
+    pub active: u64,
+    pub next: u64,
+    pub target: Option<u64>,
+    pub runtime: crate::universe::VesselRuntimeState,
+    pub background: Vec<crate::TrackedVessel>,
+    pub next_debris: u64,
+    pub next_node: u64,
+    pub warp_target: Option<f64>,
+    #[serde(default)]
+    pub physics: crate::world::PhysicsOptions,
+}
+
+fn valid_parts(v:&Vessel)->bool {
+    let mut ids=std::collections::HashSet::new();
+    (v.destroyed||!v.parts.is_empty()) && v.parts.iter().all(|p|
+        ids.insert(p.uid) && !p.part_id.is_empty() && p.temperature_k.is_finite() &&
+        p.resources_m3.values().all(|q|q.is_finite() && *q>=0.) && p.vessel_pos.is_finite() &&
+        p.local_rotation_deg.iter().all(|a|a.is_finite()))
+}
+
 impl WorldSnapshot {
     /// Serialize this world snapshot into human-readable pretty TOML.
     pub fn to_toml_string(&self) -> Result<String, String> {
@@ -114,12 +150,31 @@ impl WorldSnapshot {
 
     /// Validate structural invariants of a snapshot (version, finite kinematics, body id).
     pub fn validate(&self) -> Result<(), String> {
-        if self.format_version != SNAPSHOT_FORMAT_VERSION {
+        if let Some(cp)=&self.checkpoint {
+            for snap in cp.before.iter().chain(std::iter::once(&cp.after)){
+                if snap.checkpoint.is_some(){return Err("Nested launch checkpoint".into());}
+                snap.validate()?;
+            }
+        }
+        if let Some(f) = &self.fleet {
+            let mut ids = std::collections::HashSet::from([f.active]);
+            if f.active == 0 || f.next <= f.active || f.background.iter().any(|b|
+                !ids.insert(b.id) || b.id == 0 || b.id >= f.next || !b.vessel.pos.is_finite()
+                || !b.vessel.vel.is_finite() || !b.vessel.rot.is_finite() || b.body_id.is_empty()
+                || b.vessel.rot.length_squared()<1e-12 || !b.vessel.ang_vel.is_finite()
+                || !valid_parts(&b.vessel))
+                || f.target.is_some_and(|id| id == f.active || !ids.contains(&id))
+            { return Err("Invalid fleet IDs, target or orbital state".into()); }
+        } else if self.format_version == 2 {
+            return Err("Missing fleet in format 2".into());
+        }
+        if !matches!(self.format_version, 1 | SNAPSHOT_FORMAT_VERSION) {
             return Err(format!(
                 "Unsupported quicksave format_version {} (expected {})",
                 self.format_version, SNAPSHOT_FORMAT_VERSION
             ));
         }
+        if !valid_parts(&self.vessel){return Err("Invalid vessel part state".into());}
         if self.body_id.trim().is_empty() {
             return Err("Quicksave body_id must not be empty".to_string());
         }
@@ -202,6 +257,14 @@ impl WorldSnapshot {
             )
         })?;
 
+        if let Ok(previous) = Self::load_from_path(path) {
+            let backup = path.with_extension(if previous.format_version == 1 { "v1.bak" } else { "bak" });
+            if previous.format_version != 1 || !backup.exists() {
+                let pending = backup.with_extension("bak.pending");
+                fs::copy(path, &pending).and_then(|_|fs::rename(pending, backup))
+                    .map_err(|e|format!("Cannot back up current save: {e}"))?;
+            }
+        }
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
@@ -311,6 +374,12 @@ mod tests {
         vessel.throttle = 0.25;
 
         WorldSnapshot {
+            checkpoint: None,
+            fleet: Some(FleetSave {
+                active: 1, next: 2, target: None, runtime: Default::default(),
+                background: vec![], next_debris: 100, next_node: 2, warp_target: None, physics: Default::default(),
+            }),
+            career: None,
             format_version: SNAPSHOT_FORMAT_VERSION,
             saved_at_mission_time_s: 412.5,
             body_id: "terran".to_string(),
