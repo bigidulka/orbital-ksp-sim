@@ -99,6 +99,14 @@ impl SimWorld {
     /// Analytical Keplerian on-rails warp (exact two-body propagation, zero numerical drift!).
     /// Automatically clamps step & drops warp to 1× right before an SOI crossing or maneuver burn!
     pub fn step_on_rails(&mut self, mut dt: f64) {
+        // The analytic propagator skips step_thermal_and_overheat. Do not retain
+        // the final atmospheric frame's visibility or ablation during warp.
+        for part in &mut self.vessel.parts {
+            part.flow_exposure = [0.0; 8];
+            part.flow_ablation = [0.;8];
+            part.windward_exposure = 0.0;
+            part.ablation_rate_kg_s = 0.0;
+        }
         let catalog = Arc::clone(&self.catalog);
         let body = catalog
             .body(&self.body_id)
@@ -493,9 +501,11 @@ impl SimWorld {
         );
 
         // 3b. Heat-shield ablation, thermal integration, and overheat destruction
-        self.apply_wing_forces(atmo, v_air, pilot_cmd_body, &mut aero);
         self.step_environment_heat(atmo,dt);
         let max_temp = self.step_thermal_and_overheat(atmo, v_air, &aero, dt);
+
+        // Use the exposure of each copy from this tick, including after staging.
+        self.apply_wing_forces(atmo, v_air, pilot_cmd_body, &mut aero);
 
         // 3c. Analytical aerodynamic structural breakup (Max-Q * sin(AoA) * slenderness)
         self.step_aerodynamic_breakup(&aero, dt);

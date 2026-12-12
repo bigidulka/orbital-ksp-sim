@@ -5,8 +5,7 @@
 use crate::particles_gfx::{
     SoftParticle, PARTICLE_KIND_MACH_VAPOR, PARTICLE_KIND_SMOKE, PARTICLE_KIND_SPARK,
 };
-use crate::scene::MeshVertex;
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::Vec3;
 use std::f32::consts::TAU;
 
 pub const MAX_PARTICLES: usize = 1024;
@@ -14,6 +13,7 @@ pub const MAX_PARTICLES: usize = 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct SimParticle {
     pub active: bool,
+    pub ablation: bool,
     pub pos_local: Vec3,
     pub vel_local: Vec3,
     pub age_s: f32,
@@ -38,7 +38,7 @@ pub struct SimParticle {
 impl Default for SimParticle {
     fn default() -> Self {
         Self {
-            active: false, pos_local: Vec3::ZERO, vel_local: Vec3::ZERO,
+            active: false, ablation: false, pos_local: Vec3::ZERO, vel_local: Vec3::ZERO,
             age_s: 0.0, max_age_s: 1.0, radius_m: 0.25, grow_rate: 0.0,
             temp_01: 0.0, cool_rate: 1.0, opacity: 0.0,
             color_rgb: [1.0, 1.0, 1.0], glow_rgb: [0.0, 0.0, 0.0],
@@ -74,13 +74,6 @@ pub struct SurfaceContext {
     pub surface_color_rgb: [f32; 3],
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct MachShoulderInput {
-    pub pos_local: Vec3,
-    pub radius_m: f32,
-    pub step_strength: f32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlumeGasDynamics {
     pub expansion_ratio: f32,
@@ -98,6 +91,7 @@ pub struct StatefulFxSolver {
     nozzle_accum: f32,
     impingement_accum: f32,
     ablation_accum: f32,
+    previous_air: Option<(u64, Vec3)>,
 }
 
 impl Default for StatefulFxSolver {
@@ -113,6 +107,7 @@ impl StatefulFxSolver {
             nozzle_accum: 0.0,
             impingement_accum: 0.0,
             ablation_accum: 0.0,
+            previous_air: None,
         }
     }
 
@@ -123,6 +118,7 @@ impl StatefulFxSolver {
         self.nozzle_accum = 0.0;
         self.impingement_accum = 0.0;
         self.ablation_accum = 0.0;
+        self.previous_air = None;
     }
 
     #[allow(dead_code)]
@@ -180,8 +176,15 @@ impl StatefulFxSolver {
                 p.active = false;
                 continue;
             }
-            p.pos_local -= shift;
-            let drag_k = p.drag_coeff.max(0.0) * rho;
+            if p.ablation {
+                // In the co-moving frame, drag accelerates the particle towards -v_air.
+                let air=shift / dt;
+                let rel=p.vel_local+air;
+                p.vel_local=rel/(1.+dt*rho*p.drag_coeff*rel.length())-air;
+            } else {
+                p.pos_local -= shift;
+            }
+            let drag_k = if p.ablation {0.} else {p.drag_coeff.max(0.0) * rho};
             if drag_k > 0.0 {
                 let speed = p.vel_local.length();
                 if speed > 1e-4 { p.vel_local /= 1.0 + speed * drag_k * dt; }
@@ -418,31 +421,41 @@ impl StatefulFxSolver {
         }
     }
 
-    /// Incandescent heat-shield ablation embers swept downstream along `-v_air_hat`.
-    pub fn emit_ablation_sparks(
-        &mut self, part_pos_local: Vec3, part_radius_m: f32,
-        ablation_rate_kg_s: f32, v_air_local: Vec3, dt_s: f32,
-    ) {
-        if !dt_s.is_finite() || dt_s <= 0.0 || !ablation_rate_kg_s.is_finite()
-            || ablation_rate_kg_s <= 1e-4 || !part_radius_m.is_finite() || part_radius_m <= 0.02 { return; }
-        let Some(v_air_hat) = v_air_local.try_normalize() else { return };
-        self.ablation_accum += (14.0 + 95.0 * ablation_rate_kg_s.sqrt()).clamp(14.0, 140.0) * dt_s.min(0.1);
-        let count = (self.ablation_accum.floor() as usize).min(12);
-        self.ablation_accum = (self.ablation_accum - count as f32).clamp(0.0, 4.0);
-        if count == 0 { return; }
+    /// Short memory for the direction of older parcels of gas. A change of
+    /// active vessel or a transition to space invalidates the history.
+    pub fn advect_wind(&mut self, w: Vec3, id: u64, in_air: bool, dt: f32) -> Vec3 {
+        if self.previous_air.is_some_and(|(v,_)| v!=id) { self.reset(); }
+        if !in_air {
+            self.previous_air=None;
+            for p in &mut self.particles {if p.ablation {p.active=false;}}
+            return w;
+        }
+        let old=self.previous_air.map_or(w,|(_,dir)|dir);
+        let dt=if dt.is_finite(){dt}else{0.};
+        let lag=old.lerp(w,1.-(-dt.clamp(0.,0.15)/0.08).exp()).normalize_or(w);
+        self.previous_air=Some((id,lag));
+        lag
+    }
 
-        let (_, side_a, side_b) = orthonormal_basis(v_air_hat, Vec3::X, Vec3::Z);
-        let r = part_radius_m.clamp(0.15, 6.0);
+    /// Embers start at exposed points of the mesh, travelling with the craft
+    /// until decelerated by the surrounding air. They are stored in the ship frame.
+    pub fn emit_surface_sparks(&mut self, edge: &[(Vec3,Vec3)], rate: f32, air: Vec3, dt_s:f32) {
+        if dt_s<=0. || !dt_s.is_finite() || edge.is_empty() || !rate.is_finite() || rate<=1e-5 {return;}
+        let Some(v_air_hat)=air.try_normalize() else {return;};
+        self.ablation_accum+=(180.*rate.sqrt()).min(250.)*dt_s.min(0.1);
+        let count=(self.ablation_accum.floor() as usize).min(16);
+        self.ablation_accum=(self.ablation_accum-count as f32).clamp(0.,4.);
         for _ in 0..count {
-            let az = self.range_f32(0.0, TAU);
-            let rad = side_a * az.cos() + side_b * az.sin();
+            let i=(self.next_f32()*edge.len() as f32) as usize;
+            let (origin,rad)=edge[i.min(edge.len()-1)];
+            let az=self.range_f32(0.,TAU);
             let rf = self.next_f32().sqrt();
             let hdr = self.range_f32(2.8, 5.2);
             let p = SimParticle {
-                pos_local: part_pos_local + v_air_hat * (r * self.range_f32(0.45, 0.92)) + rad * (r * (0.25 + 0.78 * rf)),
+                pos_local: origin, ablation: true,
                 vel_local: -v_air_hat * self.range_f32(38.0, 115.0) + rad * (self.range_f32(6.0, 24.0) * (0.4 + 0.6 * rf)),
                 max_age_s: self.range_f32(0.22, 0.62),
-                radius_m: self.range_f32(0.10, 0.28) * (0.7 + 0.3 * (r / 1.25).sqrt()), grow_rate: -0.08,
+                radius_m: self.range_f32(0.026, 0.065), grow_rate: -0.04,
                 temp_01: 1.0, cool_rate: self.range_f32(1.5, 2.8), opacity: self.range_f32(0.75, 1.0),
                 color_rgb: [hdr * 1.12, hdr * 0.78, hdr * 0.34], glow_rgb: [hdr * 1.35, hdr * 0.85, hdr * 0.30],
                 seed: self.range_f32(1.0, 999.0), spin: az, spin_rate: self.range_f32(-2.0, 2.0),
@@ -459,89 +472,6 @@ pub fn mach_cone_half_angle_rad(mach: f32) -> f32 {
     if mach >= 1.02 { return (1.0 / mach).clamp(-1.0, 1.0).asin(); }
     let disk_rad = 87.0_f32.to_radians();
     disk_rad + ((1.0_f32 / 1.02).asin() - disk_rad) * smoothstep(0.88, 1.02, mach)
-}
-
-/// Geometry-driven Prandtl-Glauert vapor skirt at each real cross-section shoulder, oriented
-/// along real airflow `v_air_local` and scaled strictly by `humidity * atmo_density`.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_physical_mach_cone(
-    shoulders: &[MachShoulderInput], v_air_local: Vec3, mach: f32,
-    atmo_density_kg_m3: f32, humidity_01: f32, anim_time_s: f32, out: &mut Vec<SoftParticle>,
-) {
-    if !mach.is_finite() || !atmo_density_kg_m3.is_finite() || !humidity_01.is_finite()
-        || shoulders.is_empty() || humidity_01 <= 0.01 || atmo_density_kg_m3 <= 0.05
-        || !(0.86..=1.30).contains(&mach) { return; }
-    let Some(v_air_hat) = v_air_local.try_normalize() else { return };
-    let mach_env = if mach < 0.95 { smoothstep(0.86, 0.95, mach) }
-        else if mach <= 1.08 { let d = (mach - 1.00) / 0.08; 1.0 - 0.10 * d * d }
-        else { 1.0 - smoothstep(1.08, 1.28, mach) };
-    let base_s = mach_env * (humidity_01.clamp(0.0, 1.0) * smoothstep(0.05, 0.55, atmo_density_kg_m3)).clamp(0.0, 1.2);
-    if base_s <= 0.015 { return; }
-
-    let (_, side_a, side_b) = orthonormal_basis(v_air_hat, Vec3::X, Vec3::Z);
-    let mu = mach_cone_half_angle_rad(mach);
-    let (sin_mu, cos_mu) = (mu.sin(), mu.cos());
-    let t = if anim_time_s.is_finite() { anim_time_s } else { 0.0 };
-
-    for (sh_idx, sh) in shoulders.iter().take(6).enumerate() {
-        if !sh.pos_local.is_finite() || sh.radius_m <= 0.08 || sh.step_strength <= 0.05 { continue; }
-        let sh_s = (base_s * (0.45 + 0.55 * sh.step_strength.clamp(0.05, 1.5))).clamp(0.0, 1.15);
-        if sh_s <= 0.02 { continue; }
-        let r = sh.radius_m.clamp(0.15, 8.0);
-        let inner_n = ((r * 8.0).round() as usize).clamp(8, 18);
-        let outer_n = (inner_n / 2).max(5);
-        for i in 0..(inner_n + outer_n) {
-            let (ring, frac) = if i < inner_n { (0.0_f32, i as f32 / inner_n as f32) }
-                else { (1.0_f32, (i - inner_n) as f32 / outer_n as f32) };
-            let h0 = hash_f32((sh_idx as u32) * 197 + (i as u32) * 31 + 17);
-            let h1 = hash_f32((sh_idx as u32) * 197 + (i as u32) * 31 + 19);
-            let theta = frac * TAU + t * (1.2 - 0.35 * ring) + h0 * 0.28;
-            let radial = side_a * theta.cos() + side_b * theta.sin();
-            let gen_dir = -v_air_hat * cos_mu + radial * sin_mu;
-            let slant = r * ((0.22 + ring * 0.85) + 0.28 * h1) * (0.85 + 0.30 * sh_s);
-            out.push(SoftParticle {
-                pos: (sh.pos_local + radial * (r * 1.03) + gen_dir * slant).to_array(),
-                radius: (r * (0.55 + 0.38 * ring + 0.18 * h0) * (0.72 + 0.38 * sh_s)).clamp(0.28, 7.5),
-                color: [0.95, 0.99, 1.04, ((0.38 - 0.10 * ring) * sh_s).clamp(0.01, 0.56)],
-                glow_color: [0.22 * sh_s, 0.30 * sh_s, 0.38 * sh_s, theta + t * (1.5 + 0.7 * h1)],
-                params: [300.0 + (((sh_idx * 41 + i * 13) % 640) as f32), 0.22 + 0.36 * ring, 0.88 + 0.35 * h1, PARTICLE_KIND_MACH_VAPOR],
-            });
-        }
-    }
-}
-
-/// Razor-crisp translucent supersonic Mach shock cones at exact `mu = arcsin(1 / M)`
-/// for `M in [1.02, 4.5]` in dense air (`q > 1500 Pa`).
-pub fn append_mach_shock_cones(
-    additive_vertices: &mut Vec<MeshVertex>, shoulders: &[MachShoulderInput],
-    v_air_local: Vec3, mach: f32, dynamic_pressure_pa: f32, anim_time_s: f32,
-) {
-    if !mach.is_finite() || !dynamic_pressure_pa.is_finite() || shoulders.is_empty()
-        || !(1.02..=4.5).contains(&mach) || dynamic_pressure_pa <= 1_500.0 { return; }
-    let Some(v_air_hat) = v_air_local.try_normalize() else { return };
-    let mu = (1.0 / mach).clamp(-1.0, 1.0).asin();
-    let (sin_mu, cos_mu) = (mu.sin(), mu.cos());
-    let q_env = ((dynamic_pressure_pa - 1_500.0) / 18_500.0).clamp(0.0, 1.0);
-    let m_env = smoothstep(1.02, 1.14, mach) * (1.0 - smoothstep(3.75, 4.50, mach));
-    let t = if anim_time_s.is_finite() { anim_time_s } else { 0.0 };
-    let base_alpha = (0.34 * q_env * m_env * (0.94 + 0.06 * (t * 24.0).sin())).clamp(0.0, 0.42);
-    if base_alpha <= 0.008 { return; }
-
-    let rot_mat = Mat4::from_quat(Quat::from_rotation_arc(Vec3::Y, v_air_hat));
-    for sh in shoulders.iter().take(6) {
-        if !sh.pos_local.is_finite() || sh.radius_m <= 0.08 || sh.step_strength <= 0.05 { continue; }
-        let step = sh.step_strength.clamp(0.05, 1.5);
-        let r0 = sh.radius_m.clamp(0.12, 8.0) * 1.03;
-        let slant = (r0 * (2.6 + 1.5 * step)).clamp(1.4, 18.0);
-        let (lip_s, tail_s) = (slant * 0.22, slant * 0.78);
-        let (lip_h, tail_h) = ((lip_s * cos_mu).max(0.04), (tail_s * cos_mu).max(0.10));
-        let (r_mid, r_end) = (r0 + lip_s * sin_mu, r0 + slant * sin_mu);
-        let s = base_alpha * (0.55 + 0.45 * step);
-        let (lip_col, mid_col) = ([0.68 * s, 0.88 * s, 1.08 * s, 1.0], [0.32 * s, 0.48 * s, 0.68 * s, 1.0]);
-        let base = Mat4::from_translation(sh.pos_local) * rot_mat;
-        push_open_frustum(additive_vertices, base * Mat4::from_translation(Vec3::new(0.0, -lip_h * 0.5, 0.0)), r0, r_mid, lip_h, 24, lip_col, mid_col);
-        push_open_frustum(additive_vertices, base * Mat4::from_translation(Vec3::new(0.0, -lip_h - tail_h * 0.5, 0.0)), r_mid, r_end, tail_h, 24, mid_col, [0.0, 0.0, 0.0, 1.0]);
-    }
 }
 
 /// Physical Prandtl-Meyer exhaust plume gas-dynamics from real pressure ratio `p_e / p_amb`.
@@ -581,14 +511,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-#[inline]
-fn hash_f32(mut x: u32) -> f32 {
-    x ^= x >> 16; x = x.wrapping_mul(0x7FEB_352D);
-    x ^= x >> 15; x = x.wrapping_mul(0x846C_A68B);
-    x ^= x >> 16;
-    (x & 0x00FF_FFFF) as f32 / 16_777_215.0
-}
-
 fn orthonormal_basis(up_hint: Vec3, east_hint: Vec3, north_hint: Vec3) -> (Vec3, Vec3, Vec3) {
     let u = up_hint.try_normalize().unwrap_or(Vec3::Y);
     let e = (east_hint - u * east_hint.dot(u)).try_normalize().unwrap_or_else(|| {
@@ -597,32 +519,6 @@ fn orthonormal_basis(up_hint: Vec3, east_hint: Vec3, north_hint: Vec3) -> (Vec3,
     let n = (north_hint - u * north_hint.dot(u) - e * north_hint.dot(e))
         .try_normalize().unwrap_or_else(|| u.cross(e).normalize_or(Vec3::Z));
     (u, e, n)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_open_frustum(
-    verts: &mut Vec<MeshVertex>, mat: Mat4, r_top: f32, r_bot: f32,
-    height: f32, segs: usize, top_col: [f32; 4], bot_col: [f32; 4],
-) {
-    let hh = height * 0.5;
-    let nmat = Mat3::from_mat4(mat);
-    let slope_y = (r_bot - r_top) / height.max(0.01);
-    for i in 0..segs {
-        let (a0, a1) = (TAU * (i as f32) / (segs as f32), TAU * ((i + 1) as f32) / (segs as f32));
-        let (c0, s0, c1, s1) = (a0.cos(), a0.sin(), a1.cos(), a1.sin());
-        let t0 = mat.transform_point3(Vec3::new(r_top * c0, hh, r_top * s0));
-        let t1 = mat.transform_point3(Vec3::new(r_top * c1, hh, r_top * s1));
-        let b0 = mat.transform_point3(Vec3::new(r_bot * c0, -hh, r_bot * s0));
-        let b1 = mat.transform_point3(Vec3::new(r_bot * c1, -hh, r_bot * s1));
-        let n0 = (nmat * Vec3::new(c0, slope_y, s0)).normalize_or(Vec3::X);
-        let n1 = (nmat * Vec3::new(c1, slope_y, s1)).normalize_or(Vec3::X);
-        verts.push(MeshVertex { pos: t0.to_array(), normal: n0.to_array(), color: top_col });
-        verts.push(MeshVertex { pos: b0.to_array(), normal: n0.to_array(), color: bot_col });
-        verts.push(MeshVertex { pos: b1.to_array(), normal: n1.to_array(), color: bot_col });
-        verts.push(MeshVertex { pos: t0.to_array(), normal: n0.to_array(), color: top_col });
-        verts.push(MeshVertex { pos: b1.to_array(), normal: n1.to_array(), color: bot_col });
-        verts.push(MeshVertex { pos: t1.to_array(), normal: n1.to_array(), color: top_col });
-    }
 }
 
 #[cfg(test)]
@@ -690,22 +586,7 @@ mod tests {
         assert!((mach_cone_half_angle_rad(4.0) - (0.25_f32).asin()).abs() < 1e-5);
         assert!(mach_cone_half_angle_rad(0.90).to_degrees() > 80.0);
 
-        let sh = [MachShoulderInput { pos_local: Vec3::ZERO, radius_m: 1.25, step_strength: 1.0 }];
-        let mut verts = Vec::new();
-        append_mach_shock_cones(&mut verts, &sh, Vec3::Y, 2.0, 12_000.0, 0.5);
-        assert!(!verts.is_empty());
-        let sample = verts[1].pos;
-        let deg = (sample[0].hypot(sample[2]) - 1.25 * 1.03).atan2(-sample[1]).to_degrees();
-        assert!((deg - 30.0).abs() < 0.05);
-    }
-
-    #[test]
-    fn humidity_zero_suppresses_prandtl_glauert_condensation() {
-        let sh = [MachShoulderInput { pos_local: Vec3::new(0.0, 4.0, 0.0), radius_m: 1.5, step_strength: 1.0 }];
-        let (mut dry, mut humid) = (Vec::new(), Vec::new());
-        emit_physical_mach_cone(&sh, Vec3::Y, 1.0, 0.85, 0.0, 1.0, &mut dry);
-        emit_physical_mach_cone(&sh, Vec3::Y, 1.0, 0.85, 0.72, 1.0, &mut humid);
-        assert!(dry.is_empty() && !humid.is_empty());
+        // The contour geometry itself and the humidity cut-off are tested in scene::airflow.
     }
 
     #[test]
@@ -731,7 +612,9 @@ mod tests {
         assert!(solver.active_count() > 0 && (4.5..=7.5).contains(&solver.particles()[0].max_age_s));
 
         solver.reset();
-        solver.emit_ablation_sparks(Vec3::new(0.0, -1.0, 0.0), 1.25, 0.45, -Vec3::Y, 0.05);
+        let origin = Vec3::new(0.0,-1.0,0.0);
+        solver.emit_surface_sparks(&[(origin,Vec3::X)],0.45,-Vec3::Y,0.05);
+        assert_eq!(solver.particles()[0].pos_local,origin);
         assert!(solver.active_count() > 0);
         assert!(solver.particles()[0].vel_local.y > 0.0 && solver.particles()[0].kind == PARTICLE_KIND_SPARK);
     }

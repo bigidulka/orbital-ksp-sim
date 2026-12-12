@@ -304,9 +304,9 @@ void main() {
     // KIND 2: Prandtl-Glauert Mach 1 Condensation Vapor Cone (2 bilinear taps)
     // =========================================================================
     if (kind > 1.5) {
-        vec2 flow_uv = swirl_uv * 0.42 + seed_ofs + vec2(u_time_s * 0.19, -u_time_s * 0.14);
+        vec2 flow_uv = swirl_uv * 0.42 + seed_ofs + vec2(age * 0.11, -age * 0.084);
         vec4 s0 = texture(u_noise_tex, flow_uv);
-        vec4 s1 = texture(u_noise_tex, flow_uv * 2.1 - vec2(u_time_s * 0.28, 0.0));
+        vec4 s1 = texture(u_noise_tex, flow_uv * 2.1 - vec2(age * 0.17, 0.0));
         float wisp = s0.r;
         float fine = s1.a;
         float gauss = exp(-r2 * (2.25 + 0.45 / softness));

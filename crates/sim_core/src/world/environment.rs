@@ -2,9 +2,9 @@
 //! Uses mission time for weather, so a save/reload does not change the gust phase.
 use super::SimWorld;
 use crate::{AeroForces, AtmoSample, STEFAN_BOLTZMANN};
-use glam::{DQuat, DVec3, EulerRot};
+use glam::{DQuat, DVec3};
 use sim_data::{PartModule, ShapeKind};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::PI;
 
 /// Attached flow up to ~15 degrees, blending into separated flow over the next 15.
 /// Squared sine drag also damps broadside motion when lift goes to zero.
@@ -72,11 +72,6 @@ impl SimWorld {
             if def.dimensions.kind != ShapeKind::Fin {
                 continue;
             }
-            let [x, y, z] = p.local_rotation_deg.map(|d| f64::from(d).to_radians());
-            let turned = DQuat::from_euler(EulerRot::YXZ, y, x, z);
-            let n = p.symmetry_count.max(1);
-            let radius = p.vessel_pos.x.hypot(p.vessel_pos.z);
-            let base = p.vessel_pos.z.atan2(p.vessel_pos.x);
             for module in &def.modules {
                 let PartModule::AeroSurface {
                     lift_coeff,
@@ -86,19 +81,15 @@ impl SimWorld {
                 else {
                     continue;
                 };
-                for i in 0..n {
-                    let az = if n == 1 {
-                        0.0
-                    } else {
-                        base + TAU * f64::from(i) / f64::from(n)
-                    };
-                    let around = DQuat::from_rotation_y(-az);
-                    let center = if n == 1 {
-                        p.vessel_pos
-                    } else {
-                        around * DVec3::new(radius, p.vessel_pos.y, 0.0)
-                    };
-                    let axes = around * turned;
+                for (i, (center, axes)) in super::contact::part_copies(p).enumerate() {
+                    // Local dynamic pressure in the wake. Even in deep shadow a small
+                    // residual cross-flow remains for the lifting surface.
+                    let exposed = p
+                        .flow_exposure
+                        .get(i)
+                        .copied()
+                        .unwrap_or(p.windward_exposure);
+                    let pressure_ratio = 0.12 + 0.88 * f64::from(exposed.clamp(0., 1.));
                     let span = axes * DVec3::X;
                     let chord = axes * DVec3::Y;
                     let normal = axes * DVec3::Z;
@@ -122,7 +113,11 @@ impl SimWorld {
                     let alpha = incidence + 0.38 * control * (*control_authority).clamp(0.0, 1.0);
                     let (cl, cd) = section(alpha, *lift_coeff, *drag_coeff);
                     let force = (lift_axis * cl - direction * cd)
-                        * (0.5 * atmo.density_kg_m3 * speed2 * p.cross_section_m2(def));
+                        * (0.5
+                            * atmo.density_kg_m3
+                            * speed2
+                            * p.cross_section_m2(def)
+                            * pressure_ratio);
                     total += force;
                     aero.torque_body += lever.cross(force);
                 }
@@ -298,6 +293,13 @@ mod tests {
         assert!(local.z < 0.0);
         assert!(aero.force_world.dot(v) < 0.0);
         assert!(aero.torque_body.x > 0.0);
+        let mut clear = AeroForces::default();
+        for part in &mut world.vessel.parts {
+            part.flow_exposure = [1.; 8];
+        }
+        world.apply_wing_forces(world.last_atmo, v, DVec3::ZERO, &mut clear);
+        assert!(clear.force_world.length() > aero.force_world.length() * 5.);
+        assert!(clear.torque_body.x > aero.torque_body.x * 5.);
         let mut controlled = AeroForces::default();
         world.apply_wing_forces(
             world.last_atmo,

@@ -387,7 +387,9 @@ void main() {
     v_lathe_r = length(a_pos.xz);
     v_normal = world_n;
     v_color = a_color;
-    v_tint = a_tint;
+    // The wake pass uses the spare RGB slots on atmospheric thermal instances.
+    // Reconstruct the blackbody tint for the regular material shader.
+    v_tint = a_tint.r <= -1.0 ? vec4(vec3(0.75,0.24,0.04) * a_tint.a, a_tint.a) : a_tint;
     v_view_dir = u_camera_pos - world_pos;
     v_light_space_pos = u_light_vp * world_pos4;
     gl_Position = u_view_proj * world_pos4;
@@ -1363,11 +1365,8 @@ void main() {
 }
 "#;
 
-/// True 3D Plasma-Shell extrusion vertex shader (`glDrawArraysInstanced`).
-///
-/// Reuses the exact same per-part static VAOs and single-frame `instance_vbo` slices to wrap
-/// ANY rocket, booster, fin, heatshield, or `.glb` contour in a Billig bow-shock + turbulent
-/// downstream plasma wake at ANY angle of attack with zero extra CPU mesh generation.
+/// Short windward contact layer. A negative a_tint.r identifies an active
+/// atmospheric copy, even when it shares a draw call with other vessels.
 pub const PLASMA_SHELL_VERT_SRC: &str = r#"#version 330 core
 layout (location = 0) in vec3 a_pos;
 layout (location = 1) in vec3 a_normal;
@@ -1383,97 +1382,45 @@ uniform float u_time_s;
 uniform float u_layer; // 0.0 = tight bright inner bow sheath, 1.0 = wider turbulent outer ionization sheath
 
 out float v_ndotv;
-out float v_wake_t;
-out float v_part_heat;
+out float v_load;
 out vec3 v_world_pos;
 out vec3 v_world_n;
+out vec3 v_relative;
 
 void main() {
+    float exposure = clamp(-a_tint.r - 1.0, 0.0, 1.0);
+    if (exposure < 0.001) {
+        gl_Position = vec4(2.0,2.0,2.0,1.0);
+        return;
+    }
     vec3 world_pos = (a_model * vec4(a_pos, 1.0)).xyz;
-
-    // Exact cofactor/adjugate of upper 3x3 handles uniform & non-uniform scale cleanly.
-    // Blend local extrusion direction smoothly toward local radial direction so flat-shaded
-    // hard-edge polygons NEVER tear apart into disconnected shards!
     mat3 m = mat3(a_model);
-    vec3 c0 = cross(m[1], m[2]);
-    vec3 c1 = cross(m[2], m[0]);
-    vec3 c2 = cross(m[0], m[1]);
-    mat3 normal_mat = mat3(c0, c1, c2);
-
-    vec3 n_raw = normal_mat * a_normal;
-    vec3 world_n = normalize(length(n_raw) > 1e-6 ? n_raw : vec3(0.0, 1.0, 0.0));
-
-    vec3 local_radial = normalize(a_pos + vec3(0.0, 0.001, 0.0));
-    vec3 local_extrude = normalize(mix(local_radial, a_normal, 0.35));
-    vec3 ext_raw = normal_mat * local_extrude;
-    vec3 extrude_n = normalize(length(ext_raw) > 1e-6 ? ext_raw : world_n);
-
-    float ndotv = dot(extrude_n, u_airflow_dir);
-
-    // Per-part exposure weight from a_tint.a (0.0 < a <= 1.0 -> per-part real temp_k heat).
-    // Leeward shadowed parts (low temp) get reduced bow-shock brightness & thickness;
-    // untinted/non-thermal parts default to a subtle baseline so rapid shock onset still wraps cleanly.
-    float part_heat = (a_tint.a > 0.001 && a_tint.a <= 1.0)
-        ? clamp(0.18 + 0.82 * a_tint.a, 0.18, 1.0)
-        : 0.35;
-
-    // Physical Billig detached bow-shock standoff correlation: delta/R = 0.143 * exp(3.24 / M^2)
-    float m2 = max(u_mach * u_mach, 2.25);
-    float billig = clamp(0.143 * exp(3.24 / m2), 0.14, 0.55);
-
-    float intensity = clamp(u_intensity, 0.0, 1.0);
-    float layer_scale = mix(1.0, 1.72, clamp(u_layer, 0.0, 1.0));
-    float part_scale = mix(0.65, 1.08, part_heat);
-
-    // Supersonic flow phase along airflow axis for dynamic wake undulation
-    float axial = dot(world_pos, u_airflow_dir);
-    vec3 lateral = world_pos - u_airflow_dir * axial;
-    float flow_phase = axial * 1.85 + dot(lateral, vec3(2.3, 1.7, 2.9)) + u_time_s * (14.0 + u_mach * 3.2);
-
-    vec3 extruded = world_pos;
-    float wake_t = 0.0;
-
-    // Windward bow-shock standoff envelope hugging 3D nose / heatshield / leading edges
-    if (ndotv > 0.0) {
-        float standoff = (0.06 + 0.24 * billig) * (0.5 + 0.5 * intensity) * layer_scale * part_scale;
-        float wind_w = smoothstep(0.0, 0.35, ndotv);
-        extruded += (extrude_n * 0.72 + u_airflow_dir * 0.48) * standoff * (0.55 + 0.45 * wind_w);
-    }
-
-    // Flanks & leeward faces sweep downstream along -u_airflow_dir into a fiery plasma wake
-    if (ndotv <= 0.15) {
-        float flank_blend = smoothstep(0.15, -0.18, ndotv);
-        wake_t = clamp(pow(1.0 - max(ndotv, 0.0), 1.8), 0.0, 1.0);
-        float wake_wave = 0.7 + 0.3 * sin(flow_phase + u_layer * 1.9);
-        float wake_stretch = wake_t * (1.2 + 3.8 * intensity) * wake_wave * mix(0.75, 1.38, u_layer) * part_scale;
-        float radial_expand = (0.10 + 0.25 * wake_t) * mix(0.85, 1.48, u_layer) * part_scale;
-        extruded += (-u_airflow_dir * wake_stretch + extrude_n * radial_expand) * flank_blend;
-        // Small transitional lip expansion across 0.0..0.15 so bow & wake join seamlessly without pinching
-        extruded += extrude_n * (0.04 + 0.08 * billig) * layer_scale * (1.0 - flank_blend);
-    }
-
-    v_ndotv = ndotv;
-    v_wake_t = wake_t;
-    v_part_heat = part_heat;
-    v_world_pos = extruded;
-    v_world_n = extrude_n;
-
-    gl_Position = u_view_proj * vec4(extruded, 1.0);
+    mat3 normals = mat3(cross(m[1],m[2]),cross(m[2],m[0]),cross(m[0],m[1]));
+    vec3 local_radial = normalize(a_pos + vec3(0.0,0.00001,0.0));
+    vec3 smooth_dir = normalize(normals * mix(local_radial, a_normal, 0.35));
+    vec3 n = normalize(normals * a_normal);
+    float ndv = dot(n,u_airflow_dir);
+    float m2 = max(u_mach*u_mach, 2.25);
+    float radius = clamp(a_tint.g,0.04,8.0);
+    float delta = radius*clamp(0.143 * exp(3.24 / m2),0.14,0.42);
+    float facing = smoothstep(-0.2,0.85,ndv);
+    float depth = mix(0.13,0.49,u_layer)*delta*sqrt(exposure)*(0.4+0.6*u_intensity);
+    vec3 offset = (smooth_dir*0.68+u_airflow_dir*(facing-0.42))*depth;
+    v_world_pos = world_pos + offset;
+    v_relative = v_world_pos-a_model[3].xyz;
+    v_world_n = n;
+    v_ndotv = ndv;
+    v_load = sqrt(exposure)*(0.81 + 0.19*a_tint.a + 0.24*a_tint.b);
+    gl_Position = u_view_proj * vec4(v_world_pos,1.0);
 }
 "#;
 
-/// True 3D Plasma-Shell additive volumetric fragment shader.
-///
-/// Renders animated supersonic plasma streaks, view-angle Fresnel sheath wrapping,
-/// incandescent white-gold stagnation core, atmospheric-gas mid sheath (`u_plasma_color`),
-/// and fading turbulent downstream ionization wake.
 pub const PLASMA_SHELL_FRAG_SRC: &str = r#"#version 330 core
 in float v_ndotv;
-in float v_wake_t;
-in float v_part_heat;
+in float v_load;
 in vec3 v_world_pos;
 in vec3 v_world_n;
-
+in vec3 v_relative;
 uniform vec3 u_camera_pos;
 uniform vec3 u_airflow_dir;
 uniform float u_intensity;
@@ -1482,7 +1429,6 @@ uniform vec3 u_plasma_color;
 uniform float u_time_s;
 uniform float u_layer;
 uniform float u_hdr_enabled;
-
 out vec4 frag_color;
 
 float plasma_hash21(vec2 p) {
@@ -1502,84 +1448,24 @@ float plasma_noise(vec2 p) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-float plasma_fbm(vec2 p) {
-    float v = 0.0;
-    float amp = 0.55;
-    for (int i = 0; i < 3; ++i) {
-        v += amp * plasma_noise(p);
-        p = p * 2.07 + vec2(11.3, 7.1);
-        amp *= 0.48;
-    }
-    return v;
-}
-
 void main() {
-    float intensity = clamp(u_intensity, 0.0, 1.0);
-    if (intensity <= 0.005) {
-        discard;
-    }
-
+    // Surface heat and the ionised gas are distinct. Hot protected material
+    // remains incandescent in the solid pass, but cannot create fresh plasma.
+    if (v_ndotv < -0.26 || v_load <= 0.001) discard;
     vec3 n = normalize(v_world_n);
-    vec3 v = normalize(u_camera_pos - v_world_pos);
-    float ndotv_view = abs(dot(n, v));
-
-    // Luminous volumetric Fresnel sheath around silhouettes without washing out the solid craft underneath
-    float fresnel = pow(1.0 - clamp(ndotv_view, 0.0, 1.0), 1.35);
-
-    // Build orthonormal basis around incoming airflow for consistent 3D supersonic streak coordinates
-    vec3 ref_axis = abs(u_airflow_dir.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 flow_u = normalize(cross(ref_axis, u_airflow_dir));
-    vec3 flow_w = cross(u_airflow_dir, flow_u);
-
-    float flow_coord = dot(v_world_pos, u_airflow_dir) + u_time_s * (18.0 + u_mach * 4.5);
-    float radial_u = dot(v_world_pos, flow_u);
-    float radial_w = dot(v_world_pos, flow_w);
-    float azimuth = atan(radial_w, radial_u);
-
-    // Animated supersonic plasma streaks streaming downstream
-    vec2 uv_primary = vec2(azimuth * 3.8 + u_layer * 2.1, flow_coord * 0.42);
-    vec2 uv_fine = vec2((radial_u + radial_w) * 1.45 - azimuth * 2.2, flow_coord * 0.88 - u_time_s * 6.5);
-    float streak_a = plasma_fbm(uv_primary);
-    float streak_b = plasma_noise(uv_fine);
-    float streaks = clamp(streak_a * 0.68 + streak_b * 0.42, 0.0, 1.0);
-    float tendril = smoothstep(0.24, 0.88, streaks);
-
-    // Zone weights: stagnation bow core -> mid atmospheric sheath -> turbulent trailing ionization wake
-    float stag_core = smoothstep(0.55, 0.92, v_ndotv);
-    float wind_zone = smoothstep(-0.08, 0.58, v_ndotv);
-    float wake_zone = smoothstep(0.15, -0.35, v_ndotv);
-
-    // Color ramp:
-    // - Stagnation core (ndotv > 0.55): HDR incandescent white-gold blended with atmospheric gas color
-    // - Mid sheath: rich atmospheric gas u_plasma_color * 1.65
-    // - Trailing ionization wake: fading turbulent plasma tendrils
-    vec3 core_col = mix(u_plasma_color * 1.85, vec3(2.2, 1.85, 1.25), 0.72);
-    vec3 mid_col = u_plasma_color * 1.65;
-    vec3 wake_col = mix(u_plasma_color * 0.95, u_plasma_color * vec3(1.15, 0.72, 0.55), 0.35) * (0.45 + 0.95 * tendril);
-
-    vec3 col = mix(wake_col, mid_col, wind_zone);
-    col = mix(col, core_col, stag_core * mix(1.0, 0.45, u_layer));
-
-    // Inner bow layer (u_layer == 0.0): crisp, bright, tight core + Fresnel edge
-    // Outer ionization layer (u_layer == 1.0): wider, softer, more turbulent halo & trailing wake
-    float inner_profile = mix(0.24, 1.0, fresnel) * (0.35 + 0.65 * wind_zone)
-        + stag_core * (0.45 + 0.40 * ndotv_view)
-        + wake_zone * tendril * (1.0 - v_wake_t * 0.55) * 0.55;
-    float outer_profile = pow(fresnel, 0.85) * (0.42 + 0.78 * tendril) * (0.45 + 0.55 * wind_zone)
-        + wake_zone * tendril * (1.0 - v_wake_t * 0.42) * 0.78;
-    float layer_profile = mix(inner_profile, outer_profile * 0.68, clamp(u_layer, 0.0, 1.0));
-
-    // Modulate by per-part heat exposure so leeward shielded parts don't emit a bright bow shock
-    float part_mask = mix(0.32, 1.0, v_part_heat);
-    float bow_flicker = 0.90 + 0.14 * sin(flow_coord * 1.3 + streak_b * 6.2831);
-    float alpha = clamp(layer_profile * intensity * part_mask * bow_flicker * mix(0.88, 0.62, u_layer), 0.0, 0.95);
-
-    if (alpha <= 0.004) {
-        discard;
-    }
-
-    float hdr_scale = mix(0.82, 1.38, u_hdr_enabled);
-    frag_color = vec4(max(col * hdr_scale, vec3(0.0)), alpha);
+    vec3 view_dir = normalize(u_camera_pos-v_world_pos);
+    float rim = pow(1.0-clamp(abs(dot(n,view_dir)),0.0,1.0),1.6);
+    float incidence = max(0.0,v_ndotv);
+    float compression = incidence*incidence;
+    float front = smoothstep(-0.26,0.18,v_ndotv);
+    float axial = dot(v_relative,u_airflow_dir);
+    vec3 side = v_relative - axial*u_airflow_dir;
+    float noise = plasma_noise(vec2(dot(side,vec3(11.0,17.0,8.0)),
+        axial*2.7 + u_time_s*(8.0+1.4*u_mach)));
+    float strength = v_load*u_intensity*front*(0.78+0.35*noise);
+    float alpha = strength*(0.06+0.38*rim+0.37*compression)*mix(1.0,0.57,u_layer);
+    vec3 gas = mix(u_plasma_color*vec3(1.48,0.67,0.37),vec3(1.7,1.36,0.93),compression);
+    frag_color=vec4(gas*mix(0.92,1.7,u_hdr_enabled),clamp(alpha,0.0,0.92));
 }
 "#;
 

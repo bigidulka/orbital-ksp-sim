@@ -1,132 +1,243 @@
-use super::{FlightEventKind, SimWorld};
-use crate::aero::{step_heatshield_ablation, step_part_temperature, AeroForces, ABLATION_THRESHOLD_W_M2};
+use super::{contact::part_copies, FlightEventKind, SimWorld};
+use crate::aero::{step_heatshield_ablation, step_part_temperature, AeroForces};
 use crate::atmosphere::AtmoSample;
-use glam::DVec3;
+use glam::{DMat3, DVec3};
 use sim_data::{PartModule, ShapeKind};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
-/// Analytical lateral aerodynamic bending stress threshold (Pa) for structural breakup.
 const STRUCTURAL_BREAK_STRESS_PA: f64 = 52_000.0;
-/// Sustained overload duration (seconds) required above `STRUCTURAL_BREAK_STRESS_PA` before snapping.
 const STRUCTURAL_BREAK_SUSTAIN_S: f64 = 0.35;
-/// Stack-allocated scratch capacity for zero-alloc per-part aerothermodynamics on normal craft.
 const STACK_PART_CAP: usize = 64;
 
-/// Per-part geometry projected onto the 3D incoming airflow frame `(u_perp, w_perp, s_axial)`.
+/// Coordinates in the flow frame. +Z points upstream, X/Y span its cross-section.
+/// Circular bodies use exact end radii; slender fins use oriented span/chord boxes.
 #[derive(Clone, Copy, Default)]
-struct PartFlowProj {
-    /// Coordinate along `u_perp` perpendicular to incoming airflow (m).
-    u: f64,
-    /// Coordinate along `w_perp` perpendicular to incoming airflow (m).
-    w: f64,
-    /// Axial coordinate along incoming airflow `pos · v_hat_body` (m; higher = more windward).
-    s: f64,
-    /// Effective projected cross-section radius perpendicular to airflow (m).
-    radius: f64,
-    /// Local bluntness radius used for Sutton-Graves `sqrt(R_nose / R_local)` scaling (m).
-    local_r: f64,
-    /// Thermal emissivity of the part's outer surface.
+struct FlowBody {
+    center: DVec3,
+    axes: DMat3,
+    half: DVec3,
+    bottom: f64,
+    top: f64,
+    fin: bool,
+    shield: bool,
     emissivity: f64,
-    /// True if the part carries a `PartModule::HeatShield`.
-    is_shield: bool,
-    /// Expanded detached bow-shock wake radius when this shield is actively ablating (0.0 otherwise).
-    active_shield_wake_r: f64,
-    /// Fraction of incoming heat flux absorbed by active ablation on this shield `[0..0.75]`.
-    shield_absorbed_frac: f64,
+    local_r: f64,
+    bounds: DVec3,
+    absorbed: f64,
 }
 
-/// Exact analytical area of intersection of two circles of radii `r1`, `r2` whose centers are
-/// separated by Euclidean distance `dist`.
-#[inline]
-fn circle_overlap_area(r1: f64, r2: f64, dist: f64) -> f64 {
-    if r1 <= 1e-9 || r2 <= 1e-9 || dist >= r1 + r2 {
-        return 0.0;
-    }
-    let r_min = r1.min(r2);
-    let r_max = r1.max(r2);
-    if dist <= r_max - r_min {
-        return PI * r_min * r_min;
-    }
-    let d2 = dist * dist;
-    let r1_2 = r1 * r1;
-    let r2_2 = r2 * r2;
-    let cos1 = ((d2 + r1_2 - r2_2) / (2.0 * dist * r1)).clamp(-1.0, 1.0);
-    let cos2 = ((d2 + r2_2 - r1_2) / (2.0 * dist * r2)).clamp(-1.0, 1.0);
-    let tri = 0.5 * ((-dist + r1 + r2) * (dist + r1 - r2) * (dist - r1 + r2) * (dist + r1 + r2)).max(0.0).sqrt();
-    r1_2 * cos1.acos() + r2_2 * cos2.acos() - tri
-}
-
-/// Build an orthonormal basis `(u_perp, w_perp)` perpendicular to unit vector `v_hat`.
-#[inline]
-fn orthonormal_flow_plane(v_hat: DVec3) -> (DVec3, DVec3) {
-    let ref_axis = if v_hat.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
-    let u = v_hat.cross(ref_axis).normalize();
-    let w = v_hat.cross(u).normalize();
-    (u, w)
-}
-
-/// Choose the representative 3D body-frame position for a part (or radial symmetry group):
-/// for `sym >= 2`, analytically select the clone angle around the vessel +Y axis that maximizes
-/// `pos_clone · v_hat_body` (windward-most clone in broadside airflow).
-#[inline]
-fn representative_windward_pos(pos: DVec3, sym: u8, v_hat_body: DVec3) -> DVec3 {
-    if sym <= 1 {
-        return pos;
-    }
-    let radial_r = (pos.x * pos.x + pos.z * pos.z).sqrt();
-    if radial_r <= 1e-5 {
-        return pos;
-    }
-    let v_lat_sq = v_hat_body.x * v_hat_body.x + v_hat_body.z * v_hat_body.z;
-    if v_lat_sq <= 1e-10 {
-        return pos;
-    }
-    let base_phi = pos.z.atan2(pos.x);
-    let target_phi = v_hat_body.z.atan2(v_hat_body.x);
-    let step = TAU / (sym as f64);
-    let k = ((target_phi - base_phi) / step).round();
-    let best_phi = base_phi + k * step;
-    DVec3::new(radial_r * best_phi.cos(), pos.y, radial_r * best_phi.sin())
-}
-
-/// Compute fractional shadow coverage `[0..1]` cast onto part `idx` by all parts strictly windward
-/// of it (`s_j > s_i + 0.08`), plus fractional coverage from actively ablating heatshield wakes.
-#[inline]
-fn compute_part_occlusion(projs: &[PartFlowProj], idx: usize) -> (f64, f64) {
-    let pi = projs[idx];
-    let area_i = PI * pi.radius * pi.radius;
-    if area_i <= 1e-9 {
-        return (0.0, 0.0);
-    }
-    let mut occ_area = 0.0_f64;
-    let mut shield_area = 0.0_f64;
-
-    for (j, pj) in projs.iter().enumerate() {
-        if j == idx || pj.s <= pi.s + 0.08 || pj.radius <= 1e-6 {
-            continue;
+impl FlowBody {
+    /// Does the half-ray from an actual surface sample towards the air hit this
+    /// solid? Clip to end planes first. Over the remaining segment the squared
+    /// radius margin of a cone is quadratic; its maximum gives the union test
+    /// without subtracting nearly equal roots at grazing incidence.
+    #[inline]
+    fn blocks(&self, sample: DVec3, expansion: f64) -> bool {
+        let delta = sample - self.center;
+        if delta.z >= self.bounds.z
+            || delta.x.abs() > self.bounds.x
+            || delta.y.abs() > self.bounds.y
+        {
+            return false;
         }
-        let du = pj.u - pi.u;
-        let dw = pj.w - pi.w;
-        let dist = (du * du + dw * dw).sqrt();
+        let inverse = self.axes.transpose();
+        let p = inverse * delta;
+        let v = inverse.z_axis;
+        let mut lo = 1e-6;
+        let mut hi = self.bounds.z - delta.z;
+        let mut clip = |x: f64, dx: f64, r: f64| {
+            if dx.abs() < 1e-10 {
+                return x.abs() <= r;
+            }
+            let a = (-r - x) / dx;
+            let b = (r - x) / dx;
+            lo = f64::max(lo, a.min(b));
+            hi = hi.min(a.max(b));
+            lo <= hi
+        };
+        if !clip(p.y, v.y, self.half.y) {
+            return false;
+        }
+        if self.fin {
+            return clip(p.x, v.x, self.half.x) && clip(p.z, v.z, self.half.z);
+        }
+        let slope = (self.top - self.bottom) * expansion / (2.0 * self.half.y);
+        let r = self.bottom * expansion + slope * (p.y + self.half.y);
+        let dr = slope * v.y;
+        let a = dr * dr - v.x * v.x - v.z * v.z;
+        let b = r * dr - p.x * v.x - p.z * v.z;
+        let c = r * r - p.x * p.x - p.z * p.z;
+        let margin = |t: f64| (a * t + 2.0 * b) * t + c;
+        margin(lo) >= 0.0
+            || margin(hi) >= 0.0
+            || (a < -1e-14 && -b / a > lo && -b / a < hi && margin(-b / a) >= 0.0)
+    }
 
-        let body_overlap = circle_overlap_area(pi.radius, pj.radius, dist);
-        occ_area += body_overlap;
+    /// Deterministic local quadrature. Samples move continuously with the part;
+    /// each weight is dA × max(0, normal · wind). No global raster can miss a fin.
+    fn sample(&self, coarse: bool, mut emit: impl FnMut(DVec3, f64)) {
+        let v = self.axes.transpose().z_axis;
+        let h = self.half;
+        if self.fin {
+            let n = if coarse { 3 } else { 5 };
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                let weight = v[i].abs() * h[j] * h[k];
+                if weight < 1e-12 {
+                    continue;
+                }
+                let mut p = DVec3::ZERO;
+                p[i] = v[i].signum() * h[i];
+                for a in 0..n {
+                    p[j] = h[j] * ((2 * a + 1) as f64 / n as f64 - 1.0);
+                    for b in 0..n {
+                        p[k] = h[k] * ((2 * b + 1) as f64 / n as f64 - 1.0);
+                        emit(self.center + self.axes * p, weight);
+                    }
+                }
+            }
+            return;
+        }
+        let layers = if coarse { 2 } else { 4 };
+        let spokes = if coarse { 8 } else { 12 };
+        let end = if v.y >= 0.0 { self.top } else { self.bottom };
+        let cap = 0.5 * end * end * v.y.abs();
+        for j in 0..spokes {
+            let (z, x) = (TAU * (j as f64 + 0.5) / spokes as f64).sin_cos();
+            let radial = self.axes.x_axis * x + self.axes.z_axis * z;
+            let side = (v.x * x + v.z * z) * 2.0 * h.y - v.y * (self.top - self.bottom);
+            for k in 0..layers {
+                let t = (k as f64 + 0.5) / layers as f64;
+                if cap > 1e-12 {
+                    let p = self.center
+                        + self.axes.y_axis * (v.y.signum() * h.y)
+                        + radial * (end * t.sqrt());
+                    emit(p, cap);
+                }
+                if side > 1e-12 {
+                    let r = self.bottom + t * (self.top - self.bottom);
+                    let p = self.center + self.axes.y_axis * ((2.0 * t - 1.0) * h.y) + radial * r;
+                    emit(p, r * side);
+                }
+            }
+        }
+    }
+}
 
-        if pj.active_shield_wake_r > 0.0 {
-            let wake_overlap = circle_overlap_area(pi.radius, pj.active_shield_wake_r, dist);
-            shield_area += wake_overlap;
+/// A flow-aligned bounding volume hierarchy for large craft. Prune entire
+/// branches in the wake or outside the current projected ray. Small craft
+/// instead use a stack slice, avoiding all tree allocation on normal launches.
+struct FlowTree {
+    low: DVec3,
+    high: DVec3,
+    children: Option<Box<[FlowTree; 2]>>,
+    start: usize,
+    end: usize,
+}
+
+impl FlowTree {
+    fn build(bodies: &[FlowBody], indices: &mut [usize], start: usize) -> Self {
+        let mut low = DVec3::splat(f64::INFINITY);
+        let mut high = DVec3::splat(f64::NEG_INFINITY);
+        for &idx in indices.iter() {
+            low = low.min(bodies[idx].center - bodies[idx].bounds);
+            high = high.max(bodies[idx].center + bodies[idx].bounds);
+        }
+        let end = start + indices.len();
+        let children = if indices.len() > 6 {
+            let d = high - low;
+            let axis = if d.z >= d.x.max(d.y) {
+                2
+            } else {
+                usize::from(d.y > d.x)
+            };
+            let mid = indices.len() / 2;
+            indices.select_nth_unstable_by(mid, |&i, &j| {
+                bodies[j].center[axis].total_cmp(&bodies[i].center[axis])
+            });
+            let (left, right) = indices.split_at_mut(mid);
+            Some(Box::new([
+                Self::build(bodies, left, start),
+                Self::build(bodies, right, start + mid),
+            ]))
+        } else {
+            None
+        };
+        Self {
+            low,
+            high,
+            children,
+            start,
+            end,
         }
     }
 
-    (
-        (occ_area / area_i).clamp(0.0, 1.0),
-        (shield_area / area_i).clamp(0.0, 1.0),
-    )
+    fn hit(&self, p: DVec3, order: &[usize], test: &impl Fn(usize) -> bool) -> bool {
+        if p.z >= self.high.z
+            || p.x < self.low.x
+            || p.x > self.high.x
+            || p.y < self.low.y
+            || p.y > self.high.y
+        {
+            return false;
+        }
+        if let Some(children) = &self.children {
+            children.iter().any(|c| c.hit(p, order, test))
+        } else {
+            order[self.start..self.end].iter().copied().any(test)
+        }
+    }
+}
+
+struct FlowIndex {
+    order: Vec<usize>,
+    tree: Option<FlowTree>,
+}
+
+impl FlowIndex {
+    fn new(bodies: &[FlowBody]) -> Self {
+        let mut order = Vec::new();
+        let tree = if bodies.len() > STACK_PART_CAP {
+            order.extend(0..bodies.len());
+            Some(FlowTree::build(bodies, &mut order, 0))
+        } else {
+            None
+        };
+        Self { order, tree }
+    }
+
+    /// Each point counts once, even when multiple upstream silhouettes coincide.
+    /// The wake of an ablating shield extends beyond its physical outline.
+    fn exposure(&self, bodies: &[FlowBody], idx: usize, wake: bool) -> f64 {
+        let mut open = 0.0;
+        let mut total = 0.0;
+        bodies[idx].sample(self.tree.is_some(), |p, w| {
+            let test = |j: usize| {
+                j != idx
+                    && (!wake || bodies[j].absorbed > 0.0)
+                    && bodies[j].blocks(p, if wake { 1.18 } else { 1.0 })
+            };
+            let blocked = if let Some(tree) = &self.tree {
+                tree.hit(p, &self.order, &test)
+            } else {
+                (0..bodies.len()).any(test)
+            };
+            total += w;
+            if !blocked {
+                open += w;
+            }
+        });
+        if total > 1e-12 {
+            open / total
+        } else {
+            0.0
+        }
+    }
 }
 
 impl SimWorld {
-    /// Step 3D airflow-aligned heat-shield ablation, per-part circle-circle shadow occlusion,
-    /// local-radius Sutton-Graves thermal integration, and overheat destruction.
+    /// Per-copy silhouette visibility, ablation and group-mean convective heating.
     /// Returns the maximum part temperature observed this tick.
     pub(super) fn step_thermal_and_overheat(
         &mut self,
@@ -142,12 +253,17 @@ impl SimWorld {
             return max_temp;
         }
 
-        // Fast zero-alloc path when aeroheating is negligible (subsonic / vacuum / launchpad):
-        // cleanly zero live windward exposure & ablation rate, and cool down only if still hot.
-        if aero.heat_flux_w_m2 <= 1.0 {
+        // Subsonic flow can be visible even when stagnation heating is negligible.
+        // In still air or vacuum clear both live telemetry channels.
+        if atmo.density_kg_m3 <= 1e-12
+            || v_surface.length_squared() < 1e-6
+            || (aero.heat_flux_w_m2 <= 1.0 && aero.dynamic_pressure_pa <= 0.0)
+        {
             let still_hot = self.aero_state.max_part_temp_k > 310.0;
             for p in &mut self.vessel.parts {
                 p.windward_exposure = 0.0;
+                p.flow_exposure = [0.0; 8];
+                p.flow_ablation = [0.; 8];
                 p.ablation_rate_kg_s = 0.0;
                 if still_hot {
                     if let Some(def) = self.catalog.part(&p.part_id) {
@@ -182,163 +298,208 @@ impl SimWorld {
             return max_temp;
         }
 
-        // Active aeroheating (`aero.heat_flux_w_m2 > 1.0`):
-        // Compute true 3D incoming airflow direction in body frame (+v_hat_body points into the air).
-        let v_air_len = v_surface.length();
-        let v_hat_body = if v_air_len > 1e-3 {
-            (self.vessel.rot.conjugate() * (v_surface / v_air_len)).normalize()
-        } else {
+        let wind = (self.vessel.rot.conjugate() * v_surface).normalize();
+        let reference = if wind.y.abs() < 0.9 {
             DVec3::Y
-        };
-        let (u_perp, w_perp) = orthonormal_flow_plane(v_hat_body);
-        // sin(theta) where theta is angle between vessel +Y axis and v_hat_body (0 axial, 1 broadside)
-        let sin_theta = (1.0 - v_hat_body.y * v_hat_body.y).max(0.0).sqrt();
-        let cos_theta = v_hat_body.y.abs();
-
-        let n_parts = self.vessel.parts.len();
-        let mut stack_buf = [PartFlowProj::default(); STACK_PART_CAP];
-        let mut heap_buf: Vec<PartFlowProj> = Vec::new();
-        let projs: &mut [PartFlowProj] = if n_parts <= STACK_PART_CAP {
-            &mut stack_buf[..n_parts]
         } else {
-            heap_buf.resize(n_parts, PartFlowProj::default());
-            &mut heap_buf[..]
+            DVec3::X
         };
-
-        // 1. Project every part into the 3D airflow frame `(u_perp, w_perp, s_axial)`
-        for (i, p) in self.vessel.parts.iter_mut().enumerate() {
+        let u = wind.cross(reference).normalize();
+        let frame = DMat3::from_cols(u, wind.cross(u), wind).transpose();
+        let count = self
+            .vessel
+            .parts
+            .iter()
+            .map(|p| p.symmetry_count.clamp(1, 8) as usize)
+            .sum::<usize>();
+        let mut stack = [FlowBody::default(); STACK_PART_CAP];
+        let mut heap;
+        let bodies = if count <= STACK_PART_CAP {
+            &mut stack[..count]
+        } else {
+            heap = vec![FlowBody::default(); count];
+            heap.as_mut_slice()
+        };
+        let mut n = 0;
+        // The shroud encloses the payload until separation. Its two panels in
+        // axial section use the same dimensions as the procedural fairing mesh.
+        let mut shrouds = Vec::new();
+        for p in &mut self.vessel.parts {
+            p.flow_exposure = [0.0; 8];
+            p.flow_ablation = [0.; 8];
+            p.windward_exposure = 0.0;
             p.ablation_rate_kg_s = 0.0;
             let Some(def) = self.catalog.part(&p.part_id) else {
                 continue;
             };
-            let mut emiss = 0.65;
-            let mut is_shield = false;
-            for m in &def.modules {
-                if let PartModule::HeatShield { emissivity, .. } = m {
-                    emiss = *emissivity;
-                    is_shield = true;
-                }
-            }
-
-            let rep_pos = representative_windward_pos(p.vessel_pos, p.symmetry_count, v_hat_body);
+            let emiss = def.modules.iter().find_map(|m| match m {
+                PartModule::HeatShield { emissivity, .. } => Some(*emissivity),
+                _ => None,
+            });
             let dims = p.dimensions(def);
-            let is_fin = dims.kind == ShapeKind::Fin;
-            let r_max = dims.max_radius().max(0.06);
-            let h = dims.height.max(0.05);
-
-            // Effective cross-section radius perpendicular to incoming airflow:
-            // axial bodies project `r_max` nose-on and `r_max + 0.5*h*sin(theta)` broadside;
-            // radial fins stay slim in chord/span so they cannot falsely shadow the core stack.
-            let r_proj = if is_fin {
-                (r_max * 0.35 + 0.25 * h * sin_theta).max(0.10)
+            let fin = dims.kind == ShapeKind::Fin;
+            let r = dims.max_radius().max(0.01);
+            let h = dims.height.max(0.01);
+            let half = if fin {
+                DVec3::new(r * 0.5, h * 0.5, (h * 0.046).clamp(0.034, 0.095))
             } else {
-                r_max + 0.5 * h * sin_theta
+                DVec3::new(r, h * 0.5, r)
             };
-
-            // Local nose/leading-edge radius for Sutton-Graves `sqrt(R_nose / R_local)` scaling:
-            // thin fins & small probes have small `local_r` (intense stagnation edge heating),
-            // while blunt wide shields have large `local_r` (detached bow shock, lower flux).
-            let local_r = if is_fin {
-                (r_max * 0.22).clamp(0.10, 0.35)
-            } else if is_shield {
-                r_max.max(0.55)
-            } else {
-                (r_max * cos_theta + (r_max + 0.25 * h) * sin_theta).max(0.18)
-            };
-
-            // For radial fins, place their representative point slightly outward along their span
-            // so protruding fins extend cleanly outside the parent body / heatshield wake!
-            let effective_pos = if is_fin {
-                let lat = DVec3::new(rep_pos.x, 0.0, rep_pos.z);
-                let lat_len = lat.length();
-                if lat_len > 1e-4 {
-                    rep_pos + (lat / lat_len) * (r_max * 0.55)
+            for (pos, rot) in part_copies(p).take(8) {
+                let axes = frame * DMat3::from_quat(rot);
+                let center = frame * pos
+                    + if fin {
+                        axes.x_axis * half.x
+                    } else {
+                        DVec3::ZERO
+                    };
+                let cos = axes.y_axis.z.abs().min(1.0);
+                let sin = (1.0 - cos * cos).sqrt();
+                let local_r = if fin {
+                    (r * 0.22).clamp(0.10, 0.35)
+                } else if emiss.is_some() {
+                    r.max(0.55)
                 } else {
-                    rep_pos
+                    (r * cos + (r + 0.25 * h) * sin).max(0.18)
+                };
+                let expansion = if emiss.is_some() { 1.18 } else { 1.0 };
+                let bounds = axes.x_axis.abs() * (half.x * expansion)
+                    + axes.y_axis.abs() * half.y
+                    + axes.z_axis.abs() * (half.z * expansion);
+                bodies[n] = FlowBody {
+                    center,
+                    axes,
+                    half,
+                    fin,
+                    local_r,
+                    bounds,
+                    top: dims.outer_radius_at(half.y),
+                    bottom: dims.outer_radius_at(-half.y),
+                    emissivity: emiss.unwrap_or(0.65),
+                    shield: emiss.is_some(),
+                    absorbed: 0.0,
+                };
+                if !p.fairing_jettisoned {
+                    for module in &def.modules {
+                        if let PartModule::Fairing {
+                            fairing_radius_m: fr,
+                            fairing_height_m: fh,
+                            ..
+                        } = module
+                        {
+                            for (start, fraction, tip) in [(0., 0.62, *fr), (0.62, 0.38, 0.08)] {
+                                let hh = 0.5 * fh * fraction;
+                                let radius = fr.max(tip);
+                                shrouds.push((
+                                    n,
+                                    FlowBody {
+                                        axes,
+                                        center: center + axes.y_axis * (half.y + start * fh + hh),
+                                        bottom: *fr,
+                                        top: tip,
+                                        half: DVec3::new(radius, hh, radius),
+                                        bounds: (axes.x_axis.abs() + axes.z_axis.abs()) * radius
+                                            + axes.y_axis.abs() * hh,
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        }
+                    }
                 }
-            } else {
-                rep_pos
-            };
-
-            projs[i] = PartFlowProj {
-                u: effective_pos.dot(u_perp),
-                w: effective_pos.dot(w_perp),
-                s: effective_pos.dot(v_hat_body),
-                radius: r_proj,
-                local_r,
-                emissivity: emiss,
-                is_shield,
-                active_shield_wake_r: 0.0,
-                shield_absorbed_frac: 0.0,
-            };
+                n += 1;
+            }
         }
-
-        // 2. Step A — Active Heat-Shield Ablation:
-        //    Any heat shield with remaining ablator whose geometric occlusion is `< 0.85` ablates
-        //    proportionally to `(1.0 - occlusion)`, records live `ablation_rate_kg_s`, and creates
-        //    an expanded detached bow-shock wake shadow (`wake_radius = r_shield * 1.18`) behind it.
-        for i in 0..n_parts {
-            if !projs[i].is_shield || self.vessel.parts[i].ablator_kg <= 1e-6 {
-                continue;
-            }
-            let (occ_frac, _) = compute_part_occlusion(projs, i);
-            if occ_frac >= 0.85 {
-                continue;
-            }
-            let exposed_frac = (1.0 - occ_frac).clamp(0.0, 1.0);
-            let effective_flux = aero.heat_flux_w_m2 * exposed_frac;
-            if effective_flux <= ABLATION_THRESHOLD_W_M2 {
-                continue;
-            }
-            let p = &mut self.vessel.parts[i];
+        let mut extended;
+        let bodies = if shrouds.is_empty() {
+            &mut bodies[..n]
+        } else {
+            extended = bodies[..n].to_vec();
+            extended.extend(shrouds.iter().map(|(_, b)| *b));
+            extended.as_mut_slice()
+        };
+        let index = FlowIndex::new(bodies);
+        let mut shroud_idx = 0;
+        let mut active_wake = false;
+        let mut start = 0;
+        for p in &mut self.vessel.parts {
             let Some(def) = self.catalog.part(&p.part_id) else {
                 continue;
             };
-            let sym = p.symmetry_count.max(1) as f64;
-            let shield_area = def.cross_section_m2 * sym;
-            let (burned_kg, net_flux) =
-                step_heatshield_ablation(p.ablator_kg, effective_flux, shield_area, dt);
-            if burned_kg > 0.0 {
-                p.ablator_kg = (p.ablator_kg - burned_kg).max(0.0);
-                p.ablation_rate_kg_s = if dt > 1e-9 {
-                    (burned_kg / dt) as f32
+            let copies = p.symmetry_count.clamp(1, 8) as usize;
+            let mut burned = 0.0;
+            for k in 0..copies {
+                let i = start + k;
+                let mut visible = index.exposure(bodies, i, false);
+                while shrouds
+                    .get(shroud_idx)
+                    .is_some_and(|(owner, _)| *owner == i)
+                {
+                    visible = visible.max(index.exposure(bodies, n + shroud_idx, false));
+                    shroud_idx += 1;
+                }
+                p.flow_exposure[k] = visible as f32;
+                // Divide the shared reservoir by physical copies. A hidden shield
+                // cannot activate a detached wake just because its twin did.
+                if bodies[i].shield && p.ablator_kg > 1e-6 {
+                    let flux = aero.heat_flux_w_m2 * visible;
+                    let (loss, net) = step_heatshield_ablation(
+                        p.ablator_kg / copies as f64,
+                        flux,
+                        p.cross_section_m2(def),
+                        dt,
+                    );
+                    if loss > 0.0 {
+                        bodies[i].absorbed = (1.0 - net / flux).clamp(0.0, 0.75);
+                        active_wake = true;
+                        if dt > 1e-9 {
+                            p.flow_ablation[k] = (loss / dt) as f32;
+                        }
+                        burned += loss;
+                    }
+                }
+            }
+            p.windward_exposure = p.flow_exposure[..copies].iter().sum::<f32>() / copies as f32;
+            p.ablator_kg = (p.ablator_kg - burned).max(0.0);
+            if dt > 1e-9 {
+                p.ablation_rate_kg_s = (burned / dt) as f32;
+            }
+            start += copies;
+        }
+
+        let vessel_nose_r = self.vessel.mass_props.nose_radius_m.max(0.30);
+        let mut start = 0;
+        for p in &mut self.vessel.parts {
+            let Some(def) = self.catalog.part(&p.part_id) else {
+                continue;
+            };
+            let copies = p.symmetry_count.clamp(1, 8) as usize;
+            let mut flux_factor = 0.0;
+            for k in 0..copies {
+                let i = start + k;
+                let body = &bodies[i];
+                let sg_scale = (vessel_nose_r / body.local_r.max(0.08))
+                    .sqrt()
+                    .clamp(0.70, 2.15);
+                let wake = if active_wake && body.absorbed == 0.0 {
+                    1.0 - index.exposure(bodies, i, true)
                 } else {
                     0.0
                 };
-                projs[i].active_shield_wake_r = projs[i].radius * 1.18;
-                projs[i].shield_absorbed_frac =
-                    (1.0 - net_flux / effective_flux.max(1.0)).clamp(0.0, 0.75);
+                // The old residual heating floor represents recirculation. Keep
+                // it out of the geometric exposure and out of ablation.
+                let visible = (p.flow_exposure[k] as f64).max(0.08);
+                flux_factor += visible * sg_scale * (1.0 - body.absorbed) * (1.0 - 0.72 * wake);
             }
-        }
-
-        // 3. Step B — Exact Circle-Circle Shadow Occlusion + Local-Radius Sutton-Graves Heating
-        let vessel_nose_r = self.vessel.mass_props.nose_radius_m.max(0.30);
-
-        for i in 0..n_parts {
-            let p = &mut self.vessel.parts[i];
-            let Some(def) = self.catalog.part(&p.part_id) else {
+            flux_factor /= copies as f64;
+            let pi = bodies[start];
+            start += copies;
+            // The environment integrator already handles cold skin radiation.
+            if aero.heat_flux_w_m2 <= 1.0 && self.aero_state.max_part_temp_k <= 310.0 {
+                max_temp = max_temp.max(p.temperature_k);
                 continue;
-            };
-            let pi = projs[i];
-            let (occ_frac, shield_shadow_frac) = compute_part_occlusion(projs, i);
-            let exposure_i = (1.0 - occ_frac).clamp(0.08, 1.0);
-            p.windward_exposure = exposure_i as f32;
-
-            // Local-radius Sutton-Graves scaling: sharper parts heat faster, blunt shields slower
-            let sg_scale = (vessel_nose_r / pi.local_r.max(0.08)).sqrt().clamp(0.70, 2.15);
-
-            // Effective thermal flux reaching this part's skin:
-            // - Actively ablating heat shield absorbs `shield_absorbed_frac` of its incoming flux.
-            // - Parts inside an actively ablating heatshield's detached bow-shock wake receive
-            //   additional thermal wake protection `(1.0 - 0.72 * shield_shadow_frac)`.
-            let mut flux_factor = exposure_i * sg_scale;
-            if pi.is_shield && pi.shield_absorbed_frac > 0.0 {
-                flux_factor *= 1.0 - pi.shield_absorbed_frac;
-            } else if shield_shadow_frac > 0.0 {
-                flux_factor *= 1.0 - 0.72 * shield_shadow_frac;
             }
-
-            let thermal_mass = if pi.is_shield {
+            let thermal_mass = if pi.shield {
                 (def.dry_mass_kg * 120.0).max(12_000.0)
             } else {
                 (def.dry_mass_kg * p.scale().dry_mass() * 22.0).max(2_200.0)
@@ -347,7 +508,11 @@ impl SimWorld {
             p.temperature_k = step_part_temperature(
                 p.temperature_k,
                 atmo.temperature_k,
-                aero.heat_flux_w_m2 * flux_factor,
+                if aero.heat_flux_w_m2 > 1.0 {
+                    aero.heat_flux_w_m2 * flux_factor
+                } else {
+                    0.0
+                },
                 pi.emissivity,
                 thermal_mass,
                 p.cross_section_m2(def),
@@ -356,12 +521,7 @@ impl SimWorld {
             max_temp = max_temp.max(p.temperature_k);
 
             if p.temperature_k > def.max_temp_k {
-                overheated_uids.push((
-                    p.uid,
-                    def.name.clone(),
-                    p.temperature_k,
-                    def.max_temp_k,
-                ));
+                overheated_uids.push((p.uid, def.name.clone(), p.temperature_k, def.max_temp_k));
             }
         }
 
@@ -375,12 +535,16 @@ impl SimWorld {
                     .iter()
                     .find(|p| p.uid == uid)
                     .and_then(|p| catalog.part(&p.part_id))
-                    .map(|d| (d.dimensions.max_radius().max(d.dimensions.height * 0.5) * 2.2) as f32)
+                    .map(|d| {
+                        (d.dimensions.max_radius().max(d.dimensions.height * 0.5) * 2.2) as f32
+                    })
                     .unwrap_or(2.2);
                 let removed = self.vessel.destroy_part(uid, &catalog);
                 if !removed.is_empty() {
-                    self.mission_stats.parts_lost =
-                        self.mission_stats.parts_lost.saturating_add(removed.len() as u32);
+                    self.mission_stats.parts_lost = self
+                        .mission_stats
+                        .parts_lost
+                        .saturating_add(removed.len() as u32);
                     self.record_explosion(exp_pos, exp_radius);
                     self.record_event(
                         FlightEventKind::Overheat,
@@ -411,9 +575,10 @@ impl SimWorld {
     pub(super) fn step_aerodynamic_breakup(&mut self, aero: &AeroForces, dt: f64) {
         if !self.vessel.destroyed && !self.vessel.landed && aero.dynamic_pressure_pa > 12_000.0 {
             let lateral_q = aero.dynamic_pressure_pa * aero.aoa_rad.sin().abs();
-            let slenderness =
-                ((self.vessel.mass_props.top_extent_m - self.vessel.mass_props.bottom_extent_m) / 3.0)
-                    .clamp(1.0, 8.0);
+            let slenderness = ((self.vessel.mass_props.top_extent_m
+                - self.vessel.mass_props.bottom_extent_m)
+                / 3.0)
+                .clamp(1.0, 8.0);
             let bend_stress_pa = lateral_q * slenderness;
             let stress_ratio = bend_stress_pa / STRUCTURAL_BREAK_STRESS_PA;
             self.last_aero_stress_ratio = stress_ratio;
@@ -573,7 +738,12 @@ mod tests {
         }
 
         let pod = world.vessel.parts.iter().find(|p| p.uid == 1).expect("pod");
-        let shield = world.vessel.parts.iter().find(|p| p.uid == 2).expect("shield");
+        let shield = world
+            .vessel
+            .parts
+            .iter()
+            .find(|p| p.uid == 2)
+            .expect("shield");
         let fin = world.vessel.parts.iter().find(|p| p.uid == 3).expect("fin");
 
         assert!(
@@ -685,8 +855,18 @@ mod tests {
             world.step_thermal_and_overheat(atmo, v_surface, &aero, dt);
         }
 
-        let windward = world.vessel.parts.iter().find(|p| p.uid == 2).expect("windward probe");
-        let leeward = world.vessel.parts.iter().find(|p| p.uid == 3).expect("leeward probe");
+        let windward = world
+            .vessel
+            .parts
+            .iter()
+            .find(|p| p.uid == 2)
+            .expect("windward probe");
+        let leeward = world
+            .vessel
+            .parts
+            .iter()
+            .find(|p| p.uid == 3)
+            .expect("leeward probe");
 
         assert!(
             windward.windward_exposure > 0.95,
@@ -704,5 +884,174 @@ mod tests {
             windward.temperature_k,
             leeward.temperature_k
         );
+    }
+    fn flow_world(parts: &[(&str, [f64; 3], u8)]) -> SimWorld {
+        let bp = VesselBlueprint {
+            name: "Flow fixture".into(),
+            description: String::new(),
+            target_body_id: "terran".into(),
+            parts: parts
+                .iter()
+                .enumerate()
+                .map(|(i, &(id, pos, count))| PartInstance {
+                    uid: i as u64 + 1,
+                    part_id: id.into(),
+                    parent_uid: (i != 0).then_some(1),
+                    attach_mode: if i == 0 {
+                        AttachMode::Root
+                    } else {
+                        AttachMode::Radial
+                    },
+                    local_offset: pos,
+                    symmetry_count: count,
+                    stage_index: 0,
+                    fuel_fill_ratio: 1.0,
+                    radius_scale: 1.0,
+                    height_scale: 1.0,
+                    local_rotation_deg: [0.0; 3],
+                })
+                .collect(),
+        };
+        let mut world = SimWorld::new_on_launchpad(test_catalog(), &bp).unwrap();
+        world.vessel.rot = DQuat::IDENTITY;
+        world.vessel.landed = false;
+        world
+    }
+
+    fn heat(world: &mut SimWorld, axis: DVec3) {
+        let aero = AeroForces {
+            heat_flux_w_m2: 320_000.0,
+            dynamic_pressure_pa: 50_000.0,
+            ..Default::default()
+        };
+        world.step_thermal_and_overheat(hot_atmo_sample(), axis * 2500.0, &aero, 1.0 / 60.0);
+    }
+
+    #[test]
+    fn copy_order_tracks_airflow_reversal_and_vacuum() {
+        let mut world = flow_world(&[
+            ("tank_methalox_heavy", [0.0; 3], 1),
+            ("probe_octo", [0.0, 0.0, 2.0], 4),
+        ]);
+        heat(&mut world, DVec3::Z);
+        let side = &world.vessel.parts[1];
+        assert_eq!(side.flow_exposure, [1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(side.windward_exposure, 0.75);
+        world.vessel.rot = DQuat::from_rotation_y(std::f64::consts::PI);
+        heat(&mut world, DVec3::Z);
+        assert_eq!(
+            world.vessel.parts[1].flow_exposure[..4],
+            [0.0, 1.0, 1.0, 1.0]
+        );
+        let vacuum = AtmoSample {
+            density_kg_m3: 0.0,
+            ..hot_atmo_sample()
+        };
+        world.step_thermal_and_overheat(vacuum, DVec3::X * 2000.0, &AeroForces::default(), 0.01);
+        assert_eq!(world.vessel.parts[1].flow_exposure, [0.0; 8]);
+    }
+
+    #[test]
+    fn repeated_shadow_does_not_double_count_and_rotation_changes_outline() {
+        let mut world = flow_world(&[
+            ("probe_octo", [0.0; 3], 1),
+            ("probe_octo", [0.55, 1.0, 0.0], 1),
+            ("probe_octo", [0.55, 2.0, 0.0], 1),
+        ]);
+        heat(&mut world, DVec3::Y);
+        let partial = world.vessel.parts[0].windward_exposure;
+        assert!(partial > 0.1 && partial < 0.95);
+        world.vessel.parts.pop();
+        heat(&mut world, DVec3::Y);
+        assert_eq!(world.vessel.parts[0].windward_exposure, partial);
+        world.vessel.parts[1].local_rotation_deg[2] = 90.0;
+        heat(&mut world, DVec3::Y);
+        assert!(world.vessel.parts[0].windward_exposure > partial);
+    }
+
+    #[test]
+    fn shadowed_twin_does_not_burn_and_active_wake_reduces_heating() {
+        let mut world = flow_world(&[
+            ("probe_octo", [0.0; 3], 1),
+            ("heat_shield_125", [1.5, 0.0, 0.0], 2),
+        ]);
+        world.vessel.parts[1].local_rotation_deg[2] = 90.0;
+        let mut single = flow_world(&[
+            ("probe_octo", [0.0; 3], 1),
+            ("heat_shield_125", [1.5, 0.0, 0.0], 1),
+        ]);
+        single.vessel.parts[1].local_rotation_deg[2] = 90.0;
+        heat(&mut world, DVec3::X);
+        heat(&mut single, DVec3::X);
+        let pair = &world.vessel.parts[1];
+        assert_eq!(pair.flow_exposure[..2], [1.0, 0.0]);
+        assert!(pair.ablation_rate_kg_s > 0.0);
+        assert_eq!(pair.flow_ablation[..2], [pair.ablation_rate_kg_s, 0.]);
+        assert_eq!(
+            pair.ablation_rate_kg_s,
+            single.vessel.parts[1].ablation_rate_kg_s
+        );
+        let protected = single.vessel.parts[0].temperature_k;
+        single.vessel.parts[1].ablator_kg = 0.0;
+        single.vessel.parts[0].temperature_k = 288.15;
+        heat(&mut single, DVec3::X);
+        assert_eq!(single.vessel.parts[1].ablation_rate_kg_s, 0.0);
+        assert!(single.vessel.parts[0].temperature_k > protected);
+    }
+    #[test]
+    fn fairing_protects_payload_until_jettison() {
+        let mut w = flow_world(&[
+            ("fairing_125", [0.; 3], 1),
+            ("probe_octo", [0., 1.2, 0.], 1),
+        ]);
+        heat(&mut w, DVec3::Y);
+        assert!(w.vessel.parts[0].windward_exposure > 0.95);
+        assert_eq!(w.vessel.parts[1].flow_exposure[0], 0.);
+        w.vessel.parts[0].fairing_jettisoned = true;
+        heat(&mut w, DVec3::Y);
+        assert!(w.vessel.parts[1].flow_exposure[0] > 0.95);
+    }
+
+    #[test]
+    fn large_craft_tree_finds_cover_in_either_half() {
+        let cylinder = |center| FlowBody {
+            center,
+            axes: DMat3::IDENTITY,
+            half: DVec3::ONE,
+            bounds: DVec3::ONE,
+            bottom: 1.0,
+            top: 1.0,
+            ..FlowBody::default()
+        };
+        let mut bodies: Vec<_> = (0..100)
+            .map(|i| cylinder(DVec3::X * (i as f64 * 3.0)))
+            .collect();
+        for i in [0, 99] {
+            bodies.push(cylinder(bodies[i].center + DVec3::Z * 3.0));
+        }
+        let index = FlowIndex::new(&bodies);
+        assert!(index.tree.is_some());
+        assert_eq!(index.exposure(&bodies, 0, false), 0.0);
+        assert_eq!(index.exposure(&bodies, 99, false), 0.0);
+        assert_eq!(index.exposure(&bodies, 50, false), 1.0);
+        assert_eq!(index.exposure(&bodies, 100, false), 1.0);
+    }
+
+    #[test]
+    fn cold_airflow_updates_visibility_without_extra_skin_cooling() {
+        let mut world = flow_world(&[("probe_octo", [0.0; 3], 1)]);
+        let aero = AeroForces {
+            dynamic_pressure_pa: 100.0,
+            ..Default::default()
+        };
+        world.aero_state.max_part_temp_k = 288.15;
+        let temp = world.vessel.parts[0].temperature_k;
+        world.step_thermal_and_overheat(hot_atmo_sample(), DVec3::Y * 40.0, &aero, 0.01);
+        assert_eq!(world.vessel.parts[0].windward_exposure, 1.0);
+        assert_eq!(world.vessel.parts[0].temperature_k, temp);
+        world.vessel.landed = true;
+        world.step_on_rails(1.0);
+        assert_eq!(world.vessel.parts[0].flow_exposure, [0.0; 8]);
+        assert_eq!(world.vessel.parts[0].windward_exposure, 0.0);
     }
 }

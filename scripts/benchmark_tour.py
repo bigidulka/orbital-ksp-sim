@@ -11,7 +11,13 @@ import time
 parser = argparse.ArgumentParser(
     description="Measure Orbital in a clean working directory"
 )
-parser.add_argument(
+modes = parser.add_mutually_exclusive_group()
+modes.add_argument(
+    "--reentry",
+    action="store_true",
+    help="Measure entry and capture wind, vapor and vacuum comparisons",
+)
+modes.add_argument(
     "--steady",
     action="store_true",
     help="Run the hangar, pad and orbit for 60 s each instead of three tours",
@@ -71,7 +77,85 @@ try:
         if pathlib.Path(sock).exists():
             break
         time.sleep(0.1)
-    if args.steady:
+    if args.reentry:
+        time.sleep(2)
+        results = []
+        for k in range(3):
+            send("start_scene reentry")
+            send("cam 1.571 0.1 22 0")
+            time.sleep(1.0)
+            live = send("state")
+            assert not live["paused"]
+            first = live["flight"]
+            send("benchmark start")
+            time.sleep(6)
+            report = send("benchmark stop")
+            last = send("state")["flight"]
+            for key in [
+                "mach",
+                "q_pa",
+                "alt_m",
+                "heat_flux_w_m2",
+                "part_count",
+                "destroyed",
+                "met_s",
+            ]:
+                report[key] = [first[key], last[key]]
+            print("measurement", k, report)
+            assert (
+                report["frames"] > 0
+                and first["mach"] > 4.0
+                and first["heat_flux_w_m2"] > 22000
+            )
+            assert last["met_s"] > first["met_s"]
+            results.append(report)
+            (D / "results.json").write_text(json.dumps(results, indent=2))
+        send("start_scene hangar")
+        send("quality balanced")
+
+        def frame(name):
+            state = send("state")["flight"]
+            print(
+                name,
+                {
+                    k: state[k]
+                    for k in [
+                        "met_s",
+                        "alt_m",
+                        "mach",
+                        "q_pa",
+                        "heat_flux_w_m2",
+                        "part_count",
+                        "destroyed",
+                    ]
+                },
+            )
+            if name == "vacuum":
+                assert state["heat_flux_w_m2"] == 0 and state["q_pa"] == 0
+            if name == "vapour":
+                assert 0.85 < state["mach"] < 1.3
+            shot(name)
+
+        send("demo seek 80.4")
+        time.sleep(0.65)
+        frame("pod")
+        send("demo stop")
+        send("start_scene reentry")
+        send("pause on")
+        send("cam 1.571 0.1 22 0")
+        time.sleep(0.2)
+        frame("full")
+        send("cam 2.75 0.3 20 0")
+        time.sleep(0.12)
+        frame("aft")
+        send("teleport_reentry terran 3 510")
+        send("cam 1.571 0.1 25 0")
+        send("step 0.1")
+        frame("vapour")
+        send("teleport_orbit selene 80")
+        send("step 0.15")
+        frame("vacuum")
+    elif args.steady:
         results = []
         for scene in ["hangar", "pad", "orbit"]:
             if scene != "hangar":

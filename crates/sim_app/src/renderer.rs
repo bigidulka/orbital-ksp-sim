@@ -66,7 +66,9 @@ void main() {
     v_normal = a_normal;
     v_albedo = a_color.rgb;
     int mid = clamp(int(floor(a_color.a * 0.5 + 0.0001)), 0, 15);
-    v_mat_id = mid;
+    // Negative alpha is reserved for wind-space trajectories. The normal
+    // attribute carries azimuth, distance along the path and convection phase.
+    v_mat_id = a_color.a < 0.0 ? -1 : mid;
     v_emissive = clamp(a_color.a - 2.0 * float(mid), 0.0, 1.0);
     v_view_dir = u_camera_pos - a_pos;
     v_light_space_pos = u_light_vp * vec4(a_pos, 1.0);
@@ -284,6 +286,20 @@ float sample_shadow_pcf(vec4 light_space_pos, vec3 n, vec3 l) {
 }
 
 void main() {
+    if (u_additive_mode > 0.5 && v_mat_id == -1) {
+        float a = v_normal.x;
+        float d = v_normal.y;
+        float phase = v_normal.z;
+        float eddy = sin(6.0*a + d*14.0 - phase*0.78) * 0.7
+                   + sin(3.0*a - d*23.0 + phase*0.86);
+        float lane = sin(17.0*a + eddy + d*6.0);
+        float streak = sin(39.0*a + 3.0*eddy - d*11.0 + phase*0.57);
+        float coherent = 0.5 + 0.5*sin(9.0*a + d*28.0 - phase*1.9 + eddy);
+        float density = mix(1.0,0.14 + 0.84*coherent*coherent + 0.4*max(0.0,lane)
+                        + 0.24*max(0.0,streak),smoothstep(0.06,0.42,d));
+        frag_color = vec4(v_albedo * density * mix(0.9,1.6,u_hdr_enabled), 0.85);
+        return;
+    }
     vec3 n = normalize(v_normal);
     vec3 view_vec = v_view_dir;
     float cam_dist = length(view_vec);

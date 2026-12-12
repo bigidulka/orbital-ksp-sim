@@ -109,6 +109,7 @@ pub const MAX_PART_TRIS: usize = 3_200;
 #[derive(Debug, Clone)]
 pub struct CachedPartMesh {
     pub vertices: Vec<MeshVertex>,
+    pub(super) flow_points: OnceLock<Vec<Vec3>>,
 }
 
 /// Optional per-instance visual override applied when stamping a cached mesh into a frame buffer.
@@ -310,7 +311,7 @@ pub fn build_part_mesh_local(def: &PartDef) -> CachedPartMesh {
             def.mesh_scale.max(0.01),
         ) {
             if !glb_verts.is_empty() {
-                return CachedPartMesh { vertices: glb_verts };
+                return CachedPartMesh { vertices: glb_verts, flow_points: OnceLock::new() };
             }
         }
     }
@@ -326,7 +327,7 @@ pub fn build_part_mesh_local(def: &PartDef) -> CachedPartMesh {
     }
     bake_mesh_cavity_ao(&mut verts);
     verts.shrink_to_fit();
-    CachedPartMesh { vertices: verts }
+    CachedPartMesh { vertices: verts, flow_points: OnceLock::new() }
 }
 
 // ============================================================================

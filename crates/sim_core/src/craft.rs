@@ -148,6 +148,13 @@ pub struct RuntimePart {
     /// Instantaneous 3D airflow windward exposure [0.0 = shadowed in wake, 1.0 = fully exposed].
     #[serde(default)]
     pub windward_exposure: f32,
+    /// Direct geometric visibility of the air for each copy in part_copies order.
+    /// Unused slots, vacuum and legacy snapshots default to zero.
+    #[serde(default)]
+    pub flow_exposure: [f32; 8],
+    /// Local mass loss in kg/s. Symmetric copies can ablate at different rates.
+    #[serde(default)]
+    pub flow_ablation: [f32; 8],
     /// Live ablator burn rate on this tick (kg/s) for GPU ablation sparks & plume coupling.
     #[serde(default)]
     pub ablation_rate_kg_s: f32,
@@ -305,6 +312,8 @@ impl Vessel {
                 ablator_kg,
                 current_throttle: 0.0,
                 windward_exposure: 0.0,
+                flow_exposure: [0.0; 8],
+                flow_ablation: [0.0; 8],
                 ablation_rate_kg_s: 0.0,
                 radius_scale: scale.radius,
                 height_scale: scale.height,

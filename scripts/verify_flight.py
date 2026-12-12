@@ -178,6 +178,42 @@ with tempfile.TemporaryDirectory(dir=args.work) as folder:
     r = play("load_slot rocks", "board", "analyze_samples", "state")
     assert r[-1]["career"]["flags_count"] == 1 and r[-1]["career"]["science"] > 0
     print("Surface expedition and analysis after restart OK")
+    # Keep the contour, numerical shading and saved copy order in sync.
+    play(
+        "save_slot incoming",
+        "step 2",
+        "save_slot turning",
+        "teleport_orbit selene 80",
+        "step 0.1",
+        "save_slot vacuum",
+        scene="reentry",
+    )
+
+    def saved_loads(slot):
+        contents = tomllib.loads((data / "saves" / f"flight_{slot}.toml").read_text())
+        return {
+            p["uid"]: p["flow_exposure"][: max(1, p["symmetry_count"])]
+            for p in contents["vessel"]["parts"]
+        }
+
+    before, after = saved_loads("incoming"), saved_loads("turning")
+    fin = next(uid for uid, values in before.items() if len(values) == 4)
+    assert (
+        max(before[fin]) - min(before[fin]) > 0.05
+        and max(after[fin]) - min(after[fin]) > 0.05
+    )
+    assert min(range(4), key=before[fin].__getitem__) != min(
+        range(4), key=after[fin].__getitem__
+    )
+    assert all(v == 0 for values in saved_loads("vacuum").values() for v in values)
+    play("load_slot turning", "save_slot continued")
+    assert saved_loads("continued") == after
+    print(
+        "Exposure for four fins at +0 s and +2 s, and vacuum reload checks",
+        before[fin],
+        after[fin],
+    )
+
     if args.stress:
         import time
 

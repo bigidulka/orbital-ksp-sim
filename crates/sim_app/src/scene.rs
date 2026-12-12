@@ -1,3 +1,6 @@
+#[path = "airflow.rs"]
+mod airflow;
+
 #[path = "part_meshes.rs"]
 #[allow(dead_code)]
 pub mod part_meshes;
@@ -9,7 +12,7 @@ use self::part_meshes::{
     MAT_WHITE_PAINT,
 };
 use crate::fx_solver::{
-    append_mach_shock_cones, compute_plume_expansion, emit_physical_mach_cone, MachShoulderInput,
+    compute_plume_expansion,
     NozzleInput, StatefulFxSolver, SurfaceContext,
 };
 use crate::instanced_gfx::{
@@ -1107,7 +1110,7 @@ pub fn build_flight_scene(
     geo
 }
 
-/// Zero-allocation Flight scene builder writing into a reusable `SceneGeometry` buffer,
+/// Flight scene builder writing into a reusable `SceneGeometry` buffer,
 /// routing all active vessel parts, debris parts, and background vessels through GPU instancing.
 pub fn build_flight_scene_into(
     world: &SimWorld,
@@ -1132,7 +1135,7 @@ pub fn build_flight_scene_with_fx_into(
     camera: &OrbitCamera,
     aspect: f32,
     anim_time_s: f32,
-    fx_solver: Option<&mut StatefulFxSolver>,
+    mut fx_solver: Option<&mut StatefulFxSolver>,
     dt_fx_s: f32,
     geo: &mut SceneGeometry,
 ) {
@@ -1176,7 +1179,7 @@ pub fn build_flight_scene_with_fx_into(
         * 0.12;
     let shake_amp = (pad_acoustic + q_shake + mach_buffet) * (cam_frame.distance / 24.0).clamp(0.45, 1.5);
     if shake_amp > 0.002 && !world.vessel.landed {
-        let t = anim_time_s;
+        let t = (world.mission_time_s%4096.) as f32;
         let sx = (t * 47.3).sin() * 0.52 + (t * 91.7 + 1.3).cos() * 0.34 + (t * 23.1).sin() * 0.14;
         let sy = (t * 53.9 + 0.7).cos() * 0.50 + (t * 83.3 + 2.1).sin() * 0.36 + (t * 19.7).cos() * 0.14;
         let sz = (t * 41.1 + 2.4).sin() * 0.55 + (t * 77.9).cos() * 0.45;
@@ -1317,13 +1320,13 @@ pub fn build_flight_scene_with_fx_into(
         );
     }
 
-    // Surface-relative airflow vector in local vessel-centered frame
+    // Same rotating atmosphere and optional wind as physics_step.
     let omega_vec = glam::DVec3::new(0.0, body.angular_velocity_rad_s(), 0.0);
-    let v_surface_w = world.vessel.vel - omega_vec.cross(world.vessel.pos);
+    let v_surface_w = world.vessel.vel - omega_vec.cross(world.vessel.pos)
+        - world.wind_velocity(world.last_atmo);
     let v_surface_l = (world_to_local * v_surface_w).as_vec3();
     let ambient_pressure_pa = world.last_atmo.pressure_pa;
     let atmo_density = world.last_atmo.density_kg_m3 as f32;
-    let humidity = body.atmosphere.as_ref().map(|a| a.humidity as f32).unwrap_or(0.0);
     let plasma_color = body
         .atmosphere
         .as_ref()
@@ -1337,43 +1340,18 @@ pub fn build_flight_scene_with_fx_into(
     let nose_dir_l = (vessel_rot_local * Vec3::Y).normalize_or(Vec3::Y);
     let rev = world.catalog.revision;
 
-    // 2a. Real Geometry-Driven Prandtl-Glauert Vapor Skirt + Supersonic Mach Shock Cones
-    let mut shoulders = [MachShoulderInput {
-        pos_local: Vec3::ZERO,
-        radius_m: 0.0,
-        step_strength: 0.0,
-    }; 4];
-    let shoulder_count = (world.vessel.mass_props.mach_shoulder_count as usize).min(4);
-    for (dst, src) in shoulders
-        .iter_mut()
-        .zip(world.vessel.mass_props.mach_shoulders.iter())
-        .take(shoulder_count)
-    {
-        *dst = MachShoulderInput {
-            pos_local: vessel_mat.transform_point3(Vec3::new(0.0, src.y_body_m, 0.0)),
-            radius_m: src.radius_m,
-            step_strength: src.step_strength,
-        };
-    }
-    let active_shoulders = &shoulders[..shoulder_count];
+    let dt_fx = if dt_fx_s.is_finite() {dt_fx_s.clamp(0.,0.1)} else {0.};
     let mach_f32 = world.aero_state.mach as f32;
-    emit_physical_mach_cone(
-        active_shoulders,
-        v_surface_l,
-        mach_f32,
-        atmo_density,
-        humidity,
-        anim_time_s,
-        &mut geo.particles,
-    );
-    append_mach_shock_cones(
-        &mut geo.additive_vertices,
-        active_shoulders,
-        v_surface_l,
-        mach_f32,
-        world.aero_state.dynamic_pressure_pa as f32,
-        anim_time_s,
-    );
+    let in_air = body.atmosphere.is_some() && atmo_density > 1e-8
+        && alt < atmo_max && v_surface_l.length_squared() > 1.0 && !world.vessel.destroyed
+        && v_surface_l.is_finite() && world.vessel.ang_vel.is_finite() && mach_f32.is_finite()
+        && atmo_density.is_finite() && world.mission_time_s.is_finite()
+        && world.aero_state.dynamic_pressure_pa.is_finite() && world.aero_state.heat_flux_w_m2.is_finite();
+    let wind_dir = v_surface_l.normalize_or(nose_dir_l);
+    let spin = vessel_rot_local * world.vessel.ang_vel.as_vec3()
+        - (world_to_local * omega_vec).as_vec3();
+    let lag = fx_solver.as_deref_mut().map_or(wind_dir, |fx|
+        fx.advect_wind(wind_dir, world.universe.active_vessel_id, in_air, dt_fx));
 
     // 2b. Dynamic Rocket Exhaust Orange-Amber Point Light
     if world.vessel.current_thrust_n > 2_000.0 {
@@ -1392,14 +1370,15 @@ pub fn build_flight_scene_with_fx_into(
 
     // Active reentry intensity drives windward thermal boost & 3D GPU Plasma-Shell pass
     let heat_flux = world.aero_state.heat_flux_w_m2 as f32;
-    let reentry_intensity = if heat_flux > 22_000.0 {
-        ((heat_flux - 22_000.0) / 260_000.0).clamp(0.0, 1.0)
+    let reentry_intensity = if in_air && mach_f32>2.0 && heat_flux > 22_000.0 {
+        ((heat_flux - 22_000.0) / 260_000.0).clamp(0.0, 1.0) * ((mach_f32-2.0)/1.8).clamp(0.,1.)
     } else {
         0.0
     };
 
     let mut active_nozzles: Vec<NozzleInput> = Vec::with_capacity(8);
-    let mut ablation_sources: Vec<(Vec3, f32, f32)> = Vec::new();
+    let mut flow = airflow::Flow::new(world, v_surface_l, spin, lag, reentry_intensity, plasma_color);
+    let flowing = in_air && flow.active();
     let atmo_frac = world.last_atmo.pressure_ratio.clamp(0.0, 1.0);
     let active_is_eva = is_eva_astronaut(&world.vessel);
     let pose = deployment_pose(world.universe.active_vessel_id, world.mission_time_s,
@@ -1409,7 +1388,7 @@ pub fn build_flight_scene_with_fx_into(
         let Some(def) = world.catalog.part(&p.part_id) else {
             continue;
         };
-        let part_heat = compute_part_thermal_glow(p, def, reentry_intensity);
+        let part_heat = compute_part_thermal_glow(p, def);
         let part_tint = PartInstanceGpu::pack_heat_tint(part_heat);
         if active_is_eva {
             inst_items.push(eva_astronaut_instance(&world.vessel, vessel_mat, part_tint));
@@ -1422,7 +1401,7 @@ pub fn build_flight_scene_with_fx_into(
             Some(&mut geo.additive_vertices),
             Some(&mut geo.line_vertices),
             Some(&mut active_nozzles),
-            Some(&mut ablation_sources),
+            flowing.then_some(&mut flow),
             p,
             def,
             rev,
@@ -1436,16 +1415,13 @@ pub fn build_flight_scene_with_fx_into(
         );
     }
     if !active_is_eva {
+        let start = geo.solid_vertices.len();
         append_integrated_solar(&mut geo.solid_vertices, &world.vessel, vessel_mat, pose.solar);
+        if flowing { flow.accessory(&geo.solid_vertices[start..], true); }
     }
 
     // 2c. Stateful 1024-Particle Physics Solver (Nozzle Trails, Universal Surface/Lunar Impingement, Ablation Sparks)
-    if let Some(solver) = fx_solver {
-        let dt_fx = if dt_fx_s.is_finite() {
-            dt_fx_s.clamp(0.0, 0.1)
-        } else {
-            0.0
-        };
+    if let Some(solver) = fx_solver.as_deref_mut() {
         let local_g = (body.mu_m3_s2 / (vessel_r * vessel_r)).clamp(0.0, 100.0) as f32;
         if dt_fx > 0.0 {
             solver.step(
@@ -1500,18 +1476,10 @@ pub fn build_flight_scene_with_fx_into(
                     solver.emit_surface_impingement(&active_nozzles, &surface_ctx, dt_fx);
                 }
             }
-            for &(part_pos_local, part_radius_m, ablation_rate) in &ablation_sources {
-                solver.emit_ablation_sparks(
-                    part_pos_local,
-                    part_radius_m,
-                    ablation_rate,
-                    v_surface_l,
-                    dt_fx,
-                );
-            }
         }
-        solver.append_to_soft_particles(&mut geo.particles);
     }
+    if flowing { flow.draw(geo, fx_solver.as_deref_mut(), dt_fx); }
+    if let Some(solver) = fx_solver { solver.append_to_soft_particles(&mut geo.particles); }
 
     // 2d. Active Explosion Fireballs, Soot Clouds & Ballistic Sparks
     for exp in &world.explosions {
@@ -1558,28 +1526,13 @@ pub fn build_flight_scene_with_fx_into(
         }
     }
 
-    // 3. True 3D GPU Plasma-Shell Params (wraps EVERY instanced part via Billig bow shock + wake!)
+    // A compact contact layer follows the triangle meshes. Longer wakes are
+    // generated only at exposed edges, before unrelated vessels enter the batch.
     if reentry_intensity > 0.0 {
-        let airflow_dir = v_surface_l.try_normalize().unwrap_or(nose_dir_l);
         geo.plasma_params = PlasmaRenderParams {
-            airflow_dir,
-            intensity: reentry_intensity,
-            mach: mach_f32.max(1.0),
-            plasma_color,
-            time_s: anim_time_s,
+            airflow_dir: wind_dir, intensity: reentry_intensity, mach: mach_f32,
+            plasma_color, time_s: (world.mission_time_s % 4096.) as f32,
         };
-        // Super-subtle distant ionized wake tail only during severe hypersonic heating (> 120 kW/m^2)
-        if heat_flux > 120_000.0 {
-            append_ionized_wake_tail(
-                &mut geo.additive_vertices,
-                vessel_mat,
-                &world.vessel,
-                airflow_dir,
-                heat_flux,
-                plasma_color,
-                anim_time_s,
-            );
-        }
     }
 
     // 4. Detached spent stage debris routed through GPU instancing!
@@ -1618,7 +1571,7 @@ pub fn build_flight_scene_with_fx_into(
             append_runtime_part_instanced_with_fx(
                 &mut inst_items, &mut geo.solid_vertices, Some(&mut geo.additive_vertices),
                 Some(&mut geo.line_vertices), None, None, p, def, rev, bg_mat,
-                PartInstanceGpu::pack_heat_tint(compute_part_thermal_glow(p, def, 0.0)),
+                PartInstanceGpu::pack_heat_tint(compute_part_thermal_glow(p, def)),
                 ambient_pressure_pa, atmo_frac, bg_air, anim_time_s, pose,
             );
         }
@@ -2156,28 +2109,13 @@ fn append_debris_body_instanced<'a>(
     }
 }
 
-/// Compute normalized `[0.0..=1.0]` blackbody thermal glow for one `RuntimePart` from its own
-/// real `temperature_k`, material `def.max_temp_k`, and windward reentry exposure.
+/// Retained skin temperature survives loss of airflow. The instantaneous
+/// windward contribution is added separately for each individual copy.
 #[inline]
-fn compute_part_thermal_glow(
-    part: &RuntimePart,
-    def: &PartDef,
-    reentry_intensity: f32,
-) -> f32 {
+fn compute_part_thermal_glow(part: &RuntimePart, def: &PartDef) -> f32 {
     let onset_k = 520.0_f64;
     let white_hot_k = (def.max_temp_k * 0.92).max(onset_k + 220.0);
-    let temp_norm = ((part.temperature_k - onset_k) / (white_hot_k - onset_k)).clamp(0.0, 1.0) as f32;
-    let wind_exp = if part.windward_exposure.is_finite() {
-        part.windward_exposure.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let reentry_boost = if reentry_intensity > 0.01 && wind_exp > 0.05 {
-        reentry_intensity * wind_exp * 0.22
-    } else {
-        0.0
-    };
-    (temp_norm + reentry_boost).clamp(0.0, 1.0)
+    ((part.temperature_k - onset_k) / (white_hot_k - onset_k)).clamp(0.0, 1.0) as f32
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2334,7 +2272,7 @@ fn append_runtime_part_instanced_with_fx<'a>(
     mut additive: Option<&mut Vec<MeshVertex>>,
     mut lines: Option<&mut Vec<LineVertex>>,
     mut active_nozzles: Option<&mut Vec<NozzleInput>>,
-    mut ablation_sources: Option<&mut Vec<(Vec3, f32, f32)>>,
+    mut flow: Option<&mut airflow::Flow>,
     part: &'a RuntimePart,
     def: &PartDef,
     catalog_rev: u64,
@@ -2357,7 +2295,6 @@ fn append_runtime_part_instanced_with_fx<'a>(
         None
     };
     let dims = part.dimensions(def);
-    let part_r = (dims.max_radius() as f32).clamp(0.18, 6.0);
     let r_nozzle = (dims.radius_bottom as f32).max(0.28);
     let y_nozzle = -(dims.height as f32) * 0.5;
     let mesh_key = part_mesh_key(part);
@@ -2387,11 +2324,10 @@ fn append_runtime_part_instanced_with_fx<'a>(
             * user_rot
             * leg_fold;
 
-        inst_items.push((
-            mesh_key.clone(),
-            catalog_rev,
-            PartInstanceGpu::with_tint(part_mat, tint_rgba),
-        ));
+        let mut instance = PartInstanceGpu::with_tint(part_mat,tint_rgba);
+        if let Some(f)=flow.as_deref_mut(){f.part(part,def,catalog_rev,k,part_mat,&mut instance);}
+        inst_items.push((mesh_key.clone(),catalog_rev,instance));
+        let accessory_start=solid.len();
 
         if def.id.starts_with("solar_") {
             let mount_radius = dims.max_radius() as f32;
@@ -2448,12 +2384,8 @@ fn append_runtime_part_instanced_with_fx<'a>(
             }
         }
 
-        // Record active ablating parts for GPU heat-shield spark emission
-        if part.ablation_rate_kg_s > 1e-4 {
-            if let Some(ref mut abls) = ablation_sources {
-                let part_center_local = part_mat.transform_point3(Vec3::ZERO);
-                abls.push((part_center_local, part_r, part.ablation_rate_kg_s / (sym as f32)));
-            }
+        if let Some(f)=flow.as_deref_mut(){
+            f.accessory(&solid[accessory_start..], def.id.starts_with("solar_"));
         }
 
         // 3D Deployed Parachute Canopy + 8 taut shroud lines trailing opposite airflow (-v_air)
@@ -3459,63 +3391,6 @@ fn append_parachute_canopy(
         let rim_pt = canopy_mat.transform_point3(Vec3::new(canopy_r * a.cos(), 0.0, canopy_r * a.sin()));
         push_line(lines, riser_junction, rim_pt, shroud_col);
     }
-}
-
-/// Subtle distant hypersonic ionized wake tail (`heat_flux > 120 kW/m^2`) complementing the
-/// true 3D per-part GPU Plasma-Shell pass (`geo.plasma_params` -> `draw_plasma_shell_pass`).
-fn append_ionized_wake_tail(
-    add_verts: &mut Vec<MeshVertex>,
-    vessel_mat: Mat4,
-    vessel: &Vessel,
-    airflow_dir: Vec3,
-    heat_flux_w_m2: f32,
-    plasma_color: [f32; 3],
-    anim_time_s: f32,
-) {
-    let intensity = ((heat_flux_w_m2 - 120_000.0) / 360_000.0).clamp(0.0, 1.0);
-    if intensity <= 0.01 {
-        return;
-    }
-    let flicker = 0.92 + 0.08 * (anim_time_s * 29.0).sin();
-    let glow = intensity * flicker * 0.36;
-
-    let vessel_up = (glam::Mat3::from_mat4(vessel_mat) * Vec3::Y).normalize_or(Vec3::Y);
-    let v_air_hat = airflow_dir.try_normalize().unwrap_or(vessel_up);
-
-    let top_y = (vessel.mass_props.top_extent_m - vessel.mass_props.com_body.y) as f32;
-    let bot_y = (vessel.mass_props.bottom_extent_m - vessel.mass_props.com_body.y) as f32;
-    let alignment = vessel_up.dot(v_air_hat);
-    let trailing_dist = if alignment >= 0.0 {
-        bot_y.abs() * alignment
-    } else {
-        top_y.abs() * (-alignment)
-    }
-    .clamp(0.6, 8.0);
-    let craft_r = (vessel.mass_props.max_radius_m as f32).clamp(0.85, 4.2);
-
-    let q = glam::Quat::from_rotation_arc(Vec3::Y, v_air_hat);
-    let wake_start = -v_air_hat * (trailing_dist + 0.35);
-    let wake_mat = Mat4::from_translation(wake_start) * Mat4::from_quat(q);
-    let wake_len = craft_r * (4.5 + 5.5 * intensity) * (0.94 + 0.06 * (anim_time_s * 21.0).cos());
-
-    let head_col = [
-        plasma_color[0] * glow * 0.65,
-        plasma_color[1] * glow * 0.55,
-        plasma_color[2] * glow * 0.55,
-        1.0,
-    ];
-    let tail_col = [0.0, 0.0, 0.0, 1.0];
-
-    push_open_frustum(
-        add_verts,
-        wake_mat * Mat4::from_translation(Vec3::new(0.0, -wake_len * 0.5, 0.0)),
-        craft_r * 0.95,
-        craft_r * (1.75 + 0.55 * intensity),
-        wake_len,
-        14,
-        head_col,
-        tail_col,
-    );
 }
 
 // ============================================================================

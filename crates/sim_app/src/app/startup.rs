@@ -177,13 +177,15 @@ impl OrbitalSimApp {
                     }
                 }
                 world.step_frame(dt);
-                self.flight_cam.yaw = 0.65;
-                self.flight_cam.pitch = 0.24;
-                self.flight_cam.distance = 17.5;
+                // Start broadside so both the heat shield and the separated streams
+                // at the fins remain visible. P freezes the actual flow for inspection.
+                self.flight_cam.yaw = 1.57;
+                self.flight_cam.pitch = 0.1;
+                self.flight_cam.distance = 22.0;
                 self.scene = AppScene::Flight;
-                self.flight_paused = true;
+                self.flight_paused = false;
                 self.toast_message = format!(
-                    "Hypersonic Reentry Mach {:.1} · Q {:.1} kW/m² [Paused — press P]",
+                    "Atmospheric entry · Mach {:.1} · {:.1} kW/m² · P to pause",
                     world.aero_state.mach,
                     world.aero_state.heat_flux_w_m2 / 1000.0
                 );
