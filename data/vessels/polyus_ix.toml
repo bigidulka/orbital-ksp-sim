@@ -1,0 +1,771 @@
+name = "Polyus IX"
+description = "Orbital survey carrier / 8 side modules / 3 powered stages / 418 pieces"
+target_body_id = "terran"
+
+[[parts]]
+uid = 1
+part_id = "pod_starship_nose"
+attach_mode = "Root"
+local_offset = [0.0, 0.0, 0.0]
+stage_index = 0
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+
+[[parts]]
+uid = 2
+part_id = "pod_habitat"
+attach_mode = "Bottom"
+local_offset = [0.0, -2.65, 0.0]
+stage_index = 0
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 1
+
+[[parts]]
+uid = 3
+part_id = "sci_camera"
+attach_mode = "Radial"
+local_offset = [1.3, 0.5, 0.0]
+stage_index = 0
+symmetry_count = 2
+fuel_fill_ratio = 1.0
+parent_uid = 2
+
+[[parts]]
+uid = 4
+part_id = "sci_magnetometer"
+attach_mode = "Radial"
+local_offset = [0.9192388, 0.5, 0.9192388]
+stage_index = 0
+symmetry_count = 2
+fuel_fill_ratio = 1.0
+parent_uid = 2
+
+[[parts]]
+uid = 5
+part_id = "sci_spectrometer"
+attach_mode = "Radial"
+local_offset = [0.0, 0.5, 1.3]
+stage_index = 0
+symmetry_count = 2
+fuel_fill_ratio = 1.0
+parent_uid = 2
+
+[[parts]]
+uid = 6
+part_id = "sci_gravimeter"
+attach_mode = "Radial"
+local_offset = [-0.9192388, 0.5, 0.9192388]
+stage_index = 0
+symmetry_count = 2
+fuel_fill_ratio = 1.0
+parent_uid = 2
+
+[[parts]]
+uid = 7
+part_id = "parachute_radial"
+attach_mode = "Radial"
+local_offset = [1.31, -0.42, 0.0]
+stage_index = 0
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 2
+
+[[parts]]
+uid = 8
+part_id = "reaction_wheel_large"
+attach_mode = "Bottom"
+local_offset = [0.0, -1.27, 0.0]
+stage_index = 0
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 2
+
+[[parts]]
+uid = 9
+part_id = "heat_shield_250"
+attach_mode = "Bottom"
+local_offset = [0.0, -0.39, 0.0]
+stage_index = 0
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 8
+
+[[parts]]
+uid = 10
+part_id = "decoupler_250"
+attach_mode = "Bottom"
+local_offset = [0.0, -0.445, 0.0]
+stage_index = 0
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 9
+
+[[parts]]
+uid = 11
+part_id = "tank_methalox_heavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -4.85, 0.0]
+stage_index = 1
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 10
+height_scale = 1.22
+
+[[parts]]
+uid = 12
+part_id = "fin_grid_heavy"
+attach_mode = "Radial"
+local_offset = [1.25, 2.1, 0.0]
+stage_index = 1
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 11
+
+[[parts]]
+uid = 13
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [1.32, -3.0, 0.0]
+stage_index = 1
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 11
+
+[[parts]]
+uid = 14
+part_id = "antenna_whip"
+attach_mode = "Radial"
+local_offset = [0.9263099, 3.8, 0.9263099]
+stage_index = 1
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 11
+
+[[parts]]
+uid = 15
+part_id = "eng_raptor_vac_heavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -5.4, 0.0]
+stage_index = 1
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 11
+
+[[parts]]
+uid = 16
+part_id = "decoupler_375"
+attach_mode = "Bottom"
+local_offset = [0.0, -1.25, 0.0]
+stage_index = 1
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 15
+
+[[parts]]
+uid = 17
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -7.775, 0.0]
+stage_index = 2
+symmetry_count = 1
+fuel_fill_ratio = 0.72
+parent_uid = 16
+height_scale = 1.4
+
+[[parts]]
+uid = 18
+part_id = "radiator_large"
+attach_mode = "Radial"
+local_offset = [1.87, 4.0, 0.0]
+stage_index = 2
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 17
+
+[[parts]]
+uid = 19
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [1.91, -5.7, 0.0]
+stage_index = 2
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 17
+
+[[parts]]
+uid = 20
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -13.545, 0.0]
+stage_index = 2
+symmetry_count = 1
+fuel_fill_ratio = 0.72
+parent_uid = 17
+height_scale = 1.18
+
+[[parts]]
+uid = 21
+part_id = "fin_grid_heavy"
+attach_mode = "Radial"
+local_offset = [1.3258252, -3.3, 1.3258252]
+stage_index = 2
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 20
+
+[[parts]]
+uid = 22
+part_id = "eng_raptor_sl_heavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -7.245, 0.0]
+stage_index = 2
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 20
+
+[[parts]]
+uid = 23
+part_id = "decoupler_375"
+attach_mode = "Bottom"
+local_offset = [0.0, -1.475, 0.0]
+stage_index = 2
+symmetry_count = 1
+fuel_fill_ratio = 1.0
+parent_uid = 22
+
+[[parts]]
+uid = 24
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -3.155, 0.0]
+stage_index = 3
+symmetry_count = 1
+fuel_fill_ratio = 0.34
+parent_uid = 23
+height_scale = 0.52
+radius_scale = 1.46
+
+[[parts]]
+uid = 25
+part_id = "sci_dust"
+attach_mode = "Radial"
+local_offset = [2.76, 1.4, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 24
+
+[[parts]]
+uid = 26
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -8.505, 0.0]
+stage_index = 3
+symmetry_count = 1
+fuel_fill_ratio = 0.34
+parent_uid = 24
+height_scale = 1.1
+radius_scale = 2.0
+
+[[parts]]
+uid = 27
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -11.55, 0.0]
+stage_index = 3
+symmetry_count = 1
+fuel_fill_ratio = 0.34
+parent_uid = 26
+height_scale = 1.1
+radius_scale = 2.0
+
+[[parts]]
+uid = 28
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -11.55, 0.0]
+stage_index = 3
+symmetry_count = 1
+fuel_fill_ratio = 0.34
+parent_uid = 27
+height_scale = 1.1
+radius_scale = 2.0
+
+[[parts]]
+uid = 29
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -11.55, 0.0]
+stage_index = 3
+symmetry_count = 1
+fuel_fill_ratio = 0.34
+parent_uid = 28
+height_scale = 1.1
+radius_scale = 2.0
+
+[[parts]]
+uid = 30
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -11.55, 0.0]
+stage_index = 3
+symmetry_count = 1
+fuel_fill_ratio = 0.34
+parent_uid = 29
+height_scale = 1.1
+radius_scale = 2.0
+
+[[parts]]
+uid = 31
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [3.79, 4.2, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 26
+
+[[parts]]
+uid = 32
+part_id = "fin_grid_heavy"
+attach_mode = "Radial"
+local_offset = [2.6516504, 1.0, 2.6516504]
+stage_index = 3
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 26
+
+[[parts]]
+uid = 33
+part_id = "eng_raptor_sl_heavy"
+attach_mode = "Radial"
+local_offset = [1.7889802, -6.825, 1.7889802]
+stage_index = 3
+symmetry_count = 4
+fuel_fill_ratio = 1.0
+parent_uid = 30
+
+[[parts]]
+uid = 34
+part_id = "tank_methalox_superheavy"
+attach_mode = "Radial"
+local_offset = [5.2476357, -0.4, 2.1736419]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 0.34
+parent_uid = 27
+
+[[parts]]
+uid = 35
+part_id = "tank_methalox_superheavy_short"
+attach_mode = "Top"
+local_offset = [0.0, 7.07, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 0.34
+parent_uid = 34
+height_scale = 0.7
+
+[[parts]]
+uid = 36
+part_id = "fairing_nose_250"
+attach_mode = "Top"
+local_offset = [0.0, 3.12, 0.0]
+stage_index = 0
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 35
+
+[[parts]]
+uid = 37
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [1.219521, 0.4, 0.5051421]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 35
+
+[[parts]]
+uid = 38
+part_id = "radiator_compact"
+attach_mode = "Radial"
+local_offset = [1.7923263, 3.6, 0.7424059]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 34
+
+[[parts]]
+uid = 39
+part_id = "sci_thermometer"
+attach_mode = "Radial"
+local_offset = [1.8108039, 2.85, 0.7500595]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 34
+
+[[parts]]
+uid = 40
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [1.7830875, -3.45, 0.738579]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 34
+
+[[parts]]
+uid = 41
+part_id = "fin_grid_heavy"
+attach_mode = "Radial"
+local_offset = [1.7322741, -2.05, 0.7175314]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 34
+
+[[parts]]
+uid = 42
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -10.29, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 0.34
+parent_uid = 34
+height_scale = 0.96
+
+[[parts]]
+uid = 43
+part_id = "radiator_compact"
+attach_mode = "Radial"
+local_offset = [1.7923263, 3.6, 0.7424059]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 42
+
+[[parts]]
+uid = 44
+part_id = "sci_thermometer"
+attach_mode = "Radial"
+local_offset = [1.8108039, 2.85, 0.7500595]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 42
+
+[[parts]]
+uid = 45
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [1.7830875, -3.45, 0.738579]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 42
+
+[[parts]]
+uid = 46
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -10.08, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 0.34
+parent_uid = 42
+height_scale = 0.96
+
+[[parts]]
+uid = 47
+part_id = "radiator_compact"
+attach_mode = "Radial"
+local_offset = [1.7923263, 3.6, 0.7424059]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 46
+
+[[parts]]
+uid = 48
+part_id = "sci_thermometer"
+attach_mode = "Radial"
+local_offset = [1.8108039, 2.85, 0.7500595]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 46
+
+[[parts]]
+uid = 49
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [1.7830875, -3.45, 0.738579]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 46
+
+[[parts]]
+uid = 50
+part_id = "tank_methalox_superheavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -10.08, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 0.34
+parent_uid = 46
+height_scale = 0.96
+
+[[parts]]
+uid = 51
+part_id = "radiator_compact"
+attach_mode = "Radial"
+local_offset = [1.7923263, 3.6, 0.7424059]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 50
+
+[[parts]]
+uid = 52
+part_id = "sci_thermometer"
+attach_mode = "Radial"
+local_offset = [1.8108039, 2.85, 0.7500595]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 50
+
+[[parts]]
+uid = 53
+part_id = "rcs_block"
+attach_mode = "Radial"
+local_offset = [1.7830875, -3.45, 0.738579]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 50
+
+[[parts]]
+uid = 54
+part_id = "wing_delta_heavy"
+attach_mode = "Radial"
+local_offset = [1.7322741, -1.62, 0.7175314]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 50
+
+[[parts]]
+uid = 55
+part_id = "eng_raptor_sl_heavy"
+attach_mode = "Bottom"
+local_offset = [0.0, -6.09, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 50
+
+[[parts]]
+uid = 56
+part_id = "tank_mono_micro"
+attach_mode = "Radial"
+local_offset = [3.99, 2.2, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 26
+
+[[parts]]
+uid = 57
+part_id = "battery_250"
+attach_mode = "Radial"
+local_offset = [3.99, 1.86, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 26
+
+[[parts]]
+uid = 58
+part_id = "radiator_large"
+attach_mode = "Radial"
+local_offset = [3.99, 0.98, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 26
+
+[[parts]]
+uid = 59
+part_id = "sci_camera"
+attach_mode = "Radial"
+local_offset = [3.94, -2.4, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 26
+
+[[parts]]
+uid = 60
+part_id = "tank_mono_micro"
+attach_mode = "Radial"
+local_offset = [3.99, 2.2, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 27
+
+[[parts]]
+uid = 61
+part_id = "battery_250"
+attach_mode = "Radial"
+local_offset = [3.99, 1.86, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 27
+
+[[parts]]
+uid = 62
+part_id = "radiator_large"
+attach_mode = "Radial"
+local_offset = [3.99, 0.98, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 27
+
+[[parts]]
+uid = 63
+part_id = "sci_camera"
+attach_mode = "Radial"
+local_offset = [3.94, -2.4, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 27
+
+[[parts]]
+uid = 64
+part_id = "tank_mono_micro"
+attach_mode = "Radial"
+local_offset = [3.99, 2.2, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 28
+
+[[parts]]
+uid = 65
+part_id = "battery_250"
+attach_mode = "Radial"
+local_offset = [3.99, 1.86, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 28
+
+[[parts]]
+uid = 66
+part_id = "radiator_large"
+attach_mode = "Radial"
+local_offset = [3.99, 0.98, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 28
+
+[[parts]]
+uid = 67
+part_id = "sci_camera"
+attach_mode = "Radial"
+local_offset = [3.94, -2.4, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 28
+
+[[parts]]
+uid = 68
+part_id = "tank_mono_micro"
+attach_mode = "Radial"
+local_offset = [3.99, 2.2, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 29
+
+[[parts]]
+uid = 69
+part_id = "battery_250"
+attach_mode = "Radial"
+local_offset = [3.99, 1.86, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 29
+
+[[parts]]
+uid = 70
+part_id = "radiator_large"
+attach_mode = "Radial"
+local_offset = [3.99, 0.98, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 29
+
+[[parts]]
+uid = 71
+part_id = "sci_camera"
+attach_mode = "Radial"
+local_offset = [3.94, -2.4, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 29
+
+[[parts]]
+uid = 72
+part_id = "tank_mono_micro"
+attach_mode = "Radial"
+local_offset = [3.99, 2.2, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 30
+
+[[parts]]
+uid = 73
+part_id = "battery_250"
+attach_mode = "Radial"
+local_offset = [3.99, 1.86, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 30
+
+[[parts]]
+uid = 74
+part_id = "radiator_large"
+attach_mode = "Radial"
+local_offset = [3.99, 0.98, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 30
+
+[[parts]]
+uid = 75
+part_id = "sci_camera"
+attach_mode = "Radial"
+local_offset = [3.94, -2.4, 0.0]
+stage_index = 3
+symmetry_count = 8
+fuel_fill_ratio = 1.0
+parent_uid = 30

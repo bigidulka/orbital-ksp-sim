@@ -2585,9 +2585,12 @@ fn append_exhaust_plume(
     if dyn_p.mach_diamond_count > 0 {
         let diamond_vis = (0.35 + 0.65 * alpha_k) * thr;
         let first_offset = (dyn_p.mach_diamond_spacing * 0.55).max(r_nozzle * 0.68);
+        // At ignition the visible jet can be shorter than a full shock cell.
+        // Cap the minimum spacing as well and draw only cells that fit.
+        let max_spacing = plume_len * 0.32;
         let spacing = dyn_p
             .mach_diamond_spacing
-            .clamp(r_nozzle * 0.72, plume_len * 0.32);
+            .clamp((r_nozzle * 0.72).min(max_spacing), max_spacing);
 
         for i in 0..dyn_p.mach_diamond_count {
             let fi = i as f32;
@@ -2597,6 +2600,9 @@ fn append_exhaust_plume(
                 - first_offset
                 - fi * spacing * (0.94 + 0.08 * (anim_time_s * 31.0 + fi).cos());
             let d_half_h = spacing * 0.42 * decay;
+            if y_center - d_half_h < y_nozzle - plume_len {
+                break;
+            }
             let d_rad = r_nozzle * (0.42 - fi * 0.045).max(0.14) * (0.92 + 0.10 * shimmer);
 
             let intensity = diamond_vis * decay * shimmer;
@@ -3738,6 +3744,26 @@ mod tests {
         );
         let (_, min_d, max_d, def_d_check) = map_scale_for_body(sol);
         assert!(min_d >= 1_100.0 && def_d_check == 95_000.0 && max_d == 320_000.0);
+    }
+
+    #[test]
+    fn broad_exhaust_stays_finite_during_ignition_at_any_flicker_phase() {
+        let catalog = test_catalog();
+        let def = catalog.part("eng_raptor_sl_heavy").unwrap();
+        let mut vertices = Vec::new();
+        for throttle in [0.001, 0.01, 0.03, 0.1, 0.5, 1.0] {
+            for i in 0..32 {
+                vertices.clear();
+                append_exhaust_plume(
+                    &mut vertices, Mat4::IDENTITY, def, throttle,
+                    95_000., 101_325., 2_380_000. * throttle,
+                    [0.46, 0.76, 1.0], [0.96, 0.98, 1.0],
+                    i as f32 * TAU / (46. * 32.), 0,
+                );
+                assert!(!vertices.is_empty());
+                assert!(vertices.iter().all(|v| Vec3::from_array(v.pos).is_finite()));
+            }
+        }
     }
 
     #[test]

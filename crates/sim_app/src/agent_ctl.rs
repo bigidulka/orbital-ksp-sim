@@ -255,6 +255,15 @@ impl OrbitalSimApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 Ok(ok_msg("Capture queued"))
             })(),
+            "hud" => {
+                match args.first().map(String::as_str) {
+                    Some(mode @ ("full" | "minimal" | "cinematic")) if args.len() == 1 => {
+                        self.hud_mode = match mode { "full" => 0, "minimal" => 1, _ => 2 };
+                        Ok(ok_msg(mode))
+                    }
+                    _ => Err("Usage: hud <full|minimal|cinematic>".into()),
+                }
+            }
             "quality" => self.perf.quality(args.first().map(String::as_str).unwrap_or("auto")).map(|()| {self.update_quality();self.perf.report()}),
             "benchmark" => {
                 match args.first().map(String::as_str).unwrap_or("report"){
@@ -802,6 +811,20 @@ mod tests {
     use std::thread;
 
     fn test_data_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("data") }
+
+    #[test]
+    fn camera_scripts_can_choose_a_hud_without_synthetic_keypresses() {
+        let mut app = OrbitalSimApp::new_headless(test_data_dir(), StartupScene::Pad).unwrap();
+        for (command, expected) in [("hud cinematic", 2), ("hud minimal", 1), ("hud full", 0)] {
+            let (response, _) = app.execute_ctl_command(command, None);
+            assert!(reply_is_ok(&response));
+            assert_eq!(app.hud_mode, expected);
+        }
+        for command in ["hud", "hud cinematic full", "hud unknown"] {
+            assert!(!reply_is_ok(&app.execute_ctl_command(command, None).0));
+            assert_eq!(app.hud_mode, 0);
+        }
+    }
 
     #[test]
     fn headless_end_to_end_command_pipeline() {
