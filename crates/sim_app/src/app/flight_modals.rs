@@ -77,7 +77,7 @@ pub(super) fn draw_flight_alerts_and_modals(
                                 FlightEventKind::LandingGear
                                 | FlightEventKind::Liftoff
                                 | FlightEventKind::SoiTransition
-                                | FlightEventKind::ManeuverComplete => KSP_CYAN,
+                                | FlightEventKind::ManeuverComplete | FlightEventKind::ManeuverHandover => KSP_CYAN,
                                 FlightEventKind::Stage => TEXT_MUTED,
                             };
                             let t_s = ev.time_s.max(0.0) as u64;

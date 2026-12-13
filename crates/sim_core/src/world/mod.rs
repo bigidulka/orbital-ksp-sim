@@ -47,6 +47,7 @@ pub enum FlightEventKind {
     LandingGear,
     SoiTransition,
     ManeuverComplete,
+    ManeuverHandover,
     StructuralFailure,
     PartDestroyed,
     Overheat,
@@ -82,6 +83,8 @@ pub struct ExplosionRecord {
 /// Timestamped flight event recorded by the physics kernel.
 #[derive(Debug, Clone)]
 pub struct FlightEvent {
+    pub vessel_id: u64,
+    pub sequence: u64,
     pub time_s: f64,
     pub kind: FlightEventKind,
     pub message: String,
@@ -379,6 +382,8 @@ impl SimWorld {
         }
         self.event_seq = self.event_seq.saturating_add(1);
         self.events.push(FlightEvent {
+            vessel_id: self.universe.active_vessel_id,
+            sequence: self.event_seq,
             time_s: self.mission_time_s,
             kind,
             message: message.into(),

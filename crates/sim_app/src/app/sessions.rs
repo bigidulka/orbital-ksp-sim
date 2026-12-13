@@ -220,6 +220,7 @@ impl OrbitalSimApp {
     }
 
     pub(super) fn reset_flight_view(&mut self) {
+        self.clock = Default::default();
         self.flight_paused = false;
         self.map_focus_body_id = None;
         self.map_bg_orbit_cache = MapBgOrbitCache::default();
@@ -267,8 +268,10 @@ impl OrbitalSimApp {
         self.map_cam = OrbitCamera::map_default(world.body().radius_m);
         self.world = Some(world);
         self.checkpoint = checkpoint;
+        let paused = self.flight_paused;
         self.scene = AppScene::Flight;
         self.reset_flight_view();
+        self.flight_paused = paused;
         Ok(())
     }
 

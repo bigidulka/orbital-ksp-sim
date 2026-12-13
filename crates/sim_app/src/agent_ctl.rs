@@ -324,7 +324,7 @@ impl OrbitalSimApp {
                 j_str(t.sas_mode.to_tag()), t.autopilot_enabled, j_str(t.autopilot_phase.label()),
                 j_f64(t.warp_factor), j_str(warp_mode), j_opt_f64(w.warp_target_met_s),
                 t.landed, t.splashed, t.vessel_destroyed, t.landing_legs_deployed, w.solar_deployed,
-                t.rcs_enabled, w.use_nbody_integrator, w.suicide_burn_enabled, j_f64(t.remaining_dv_vac_m_s),
+                t.rcs_enabled, w.use_nbody_integrator, w.suicide_burn_enabled, j_f64(w.remaining_vessel_dv_vac()),
                 w.vessel.parts.len(), t.debris_count, t.tracked_vessel_count,
                 j_opt_f64(t.maneuver_remaining_dv_m_s), j_opt_str(enc), j_f64(batt), j_f64(t.pitch_deg), j_f64(t.heading_deg),
             );
@@ -357,12 +357,14 @@ impl OrbitalSimApp {
             }
             "start_scene" => {
                 let preset = parse_startup_scene_name(args.first().ok_or("Usage: start_scene <hangar|pad|liftoff|ascent|orbit|reentry|map|sol>")?)?;
+                self.clock = Default::default();
                 self.flight_paused = false; self.pause_menu_open = false;
                 if preset == StartupScene::Hangar { self.scene = AppScene::Hangar; self.world = None; self.toast_message = "VAB ready".into(); }
                 else { self.apply_startup_scene_pub(preset)?; }
                 Ok(ok_msg(&format!("Loaded startup scene {preset:?}")))
             }
             "pause" => {
+                self.clock = Default::default();
                 self.flight_paused = parse_bool(args.first().map(String::as_str).unwrap_or("toggle"), Some(self.flight_paused))?;
                 Ok(format!("{{\"ok\":true,\"paused\":{}}}", self.flight_paused))
             }
@@ -634,40 +636,30 @@ impl OrbitalSimApp {
             "warp_to_ap" => { world.warp_to_apoapsis()?; Ok(ok_msg("Warping to apoapsis")) }
             "warp_to_node" => { world.warp_to_maneuver_node()?; Ok(ok_msg("Warping to maneuver node")) }
             "warp_reset" => { world.reset_warp(); Ok(ok_msg("Warp reset to 1x")) }
-            "step" => {
+            "step" | "play_for" => {
                 let secs = parse_f64(args, 0, "seconds")?;
-                if !(0.0..=10_000_000.0).contains(&secs) { return Err("step <seconds> must be in 0..=10_000_000".into()); }
-                let (start_met, target_met, dt, mut steps) = (world.mission_time_s, world.mission_time_s + secs, world.fixed_dt.clamp(1.0 / 240.0, 1.0 / 30.0), 0usize);
-                let mut mnv_refresh_accum = 0.0_f64;
-                if world.warp_target_met_s.is_some() {
-                    while world.warp_target_met_s.is_some() && world.mission_time_s + 1e-6 < target_met && steps < 1_000_000 {
-                        let prev_met = world.mission_time_s;
-                        world.step_frame(0.05);
-                        steps += 1;
-                        if (world.mission_time_s - prev_met).abs() <= 1e-12 { break; }
+                if !(0.0..=10_000_000.0).contains(&secs) {return Err("Seconds out of range".into());}
+                let start = world.mission_time_s;
+                let end = start + secs;
+                self.clock = Default::default();
+                if cmd == "play_for" {
+                    if self.ctl_server.is_none() || self.scene == AppScene::Hangar || secs == 0. {
+                        return Err("play_for needs a live flight window and positive duration".into());
                     }
-                } else {
-                    while world.mission_time_s + 1e-6 < target_met && steps < 1_000_000 {
-                        let prev_met = world.mission_time_s;
-                        let rem = target_met - prev_met;
-                        if world.effective_warp_mode() == WarpMode::OnRails {
-                            world.step_on_rails(rem.min(world.effective_warp_factor().max(10.0) * 0.5).max(dt));
-                        } else {
-                            world.step_physics_tick(rem.min(dt));
-                        }
-                        if world.maneuver_auto_execute {
-                            mnv_refresh_accum += (world.mission_time_s - prev_met).max(0.0);
-                            if mnv_refresh_accum >= 1.0 { mnv_refresh_accum = 0.0; world.refresh_maneuver_prediction(); }
-                        }
-                        steps += 1;
-                    }
+                    self.clock.stop_at = Some(end);
+                    self.flight_paused = false;
+                    return Ok(ok_msg("Running to MET deadline"));
                 }
-                world.orbit_points = world.orbit.sample_trajectory(192);
-                world.refresh_maneuver_prediction();
-                let final_met = world.mission_time_s;
-                let done = if self.career.mode==CareerMode::Career && self.demo.is_none(){self.career.evaluate_flight(world)}else{Vec::new()};
-                if !done.is_empty() { self.toast_message = format!("Contract Completed: {}", done.join(", ")); self.save_career_pub(); }
-                Ok(format!("{{\"ok\":true,\"advanced_s\":{},\"met_s\":{},\"steps\":{}}}", j_f64(final_met - start_met), j_f64(final_met), steps))
+                let steps = self.advance_flight(None, Some(end))?;
+                let met = self.world.as_ref().unwrap().mission_time_s;
+                Ok(format!("{{\"ok\":true,\"advanced_s\":{},\"met_s\":{},\"steps\":{}}}", j_f64(met-start), j_f64(met), steps))
+            }
+            "events" => {
+                let rows = world.events.iter().map(|e|format!(
+                    r#"{{"seq":{},"vessel":{},"met":{},"kind":"{:?}","reason":{}}}"#,
+                    e.sequence,e.vessel_id,e.time_s,e.kind,j_str(&e.message)
+                )).collect::<Vec<_>>().join(",");
+                Ok(format!(r#"{{"ok":true,"events":[{rows}]}}"#))
             }
             "plan_moon" => {
                 let target = args.first().ok_or("Usage: plan_moon <body_id>")?;
@@ -810,6 +802,12 @@ mod tests {
     use super::*;
     use std::thread;
 
+    fn test_scratch(name: &str) -> PathBuf {
+        let root = std::env::var_os("ORBITAL_TEST_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join("Projects/_tmp"));
+        std::fs::create_dir_all(&root).unwrap();
+        root.join(format!("orbital-{}-{name}", std::process::id()))
+    }
     fn test_data_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("data") }
 
     #[test]
@@ -829,7 +827,7 @@ mod tests {
     #[test]
     fn headless_end_to_end_command_pipeline() {
         let mut app = OrbitalSimApp::new_headless(test_data_dir(), StartupScene::Hangar).expect("headless app");
-        let tmp_dir = PathBuf::from("/home/fsdf1234/Projects/_tmp/v12-ctl-unit");
+        let tmp_dir = test_scratch("ctl-unit");
         let _ = std::fs::create_dir_all(&tmp_dir);
         app.data_dir = tmp_dir.clone(); app.quicksave_path = tmp_dir.join("quicksave.toml");
         let mut last_state = String::new();
@@ -855,7 +853,7 @@ mod tests {
 
     #[test]
     fn unix_socket_ctl_client_server_roundtrip() {
-        let sock_path = PathBuf::from("/home/fsdf1234/Projects/_tmp/v12-ctl-test.sock");
+        let sock_path = test_scratch("ctl-test.sock");
         let _ = std::fs::remove_file(&sock_path);
         let server = CtlServer::bind(sock_path.clone()).expect("bind unix socket");
         let mut app = OrbitalSimApp::new_headless(test_data_dir(), StartupScene::Pad).expect("headless pad app");

@@ -14,13 +14,31 @@ use sim_data::BodyDef;
 impl SimWorld {
     /// Advance the world by one real-time frame `real_dt_s` respecting current time warp.
     pub fn step_frame(&mut self, real_dt_s: f64) {
-        // A player-armed automatic burn needs the full attitude, fuel and thrust solver.
-        // Return control 25 s early instead of silently flying through its execution window.
-        if self.universe.vessels.len()>1 && !self.maneuver_auto_execute {
-            let due=self.universe.vessels.iter().filter(|v|v.id!=self.universe.active_vessel_id && v.runtime.auto_burn && !v.vessel.destroyed)
-                .filter_map(|v|v.runtime.node.as_ref().map(|n|(n.burn_time_s,v.id)))
-                .filter(|(t,_)|*t<=self.mission_time_s+25.00001).min_by(|a,b|a.0.total_cmp(&b.0));
-            if let Some((_,id))=due {let _=self.switch_to_vessel(id);}
+        self.advance_quantum(real_dt_s, f64::INFINITY, |_| {});
+    }
+
+    /// The scheduler selects the craft which needs the full solver. A user
+    /// selecting another craft does not itself execute or cancel a burn.
+    fn armed_handover(&self) -> Option<(u64, u64)> {
+        if self.maneuver_auto_execute { return None; }
+        self.universe.vessels.iter()
+            .filter(|v| v.id != self.universe.active_vessel_id && v.runtime.auto_burn && !v.vessel.destroyed)
+            .filter_map(|v| v.runtime.node.as_ref().filter(|n| n.body_id == v.body_id)
+                .map(|n| (n.burn_time_s, v.id, n.id)))
+            .filter(|(t,_,_)| *t <= self.mission_time_s + 25.00001)
+            .min_by(|a,b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_,id,node)| (id,node))
+    }
+
+    /// Advance at most max_met seconds. Emit observations at each physical tick,
+    /// including transient milestones between rendered frames.
+    pub fn advance_quantum(&mut self, real_dt_s:f64, max_met:f64, mut observe:impl FnMut(&Self)) {
+        if real_dt_s <= 0. || max_met <= 0. {return;}
+        if let Some((id,node)) = self.armed_handover() {
+            if self.switch_to_vessel(id).is_ok() {
+                self.record_event(FlightEventKind::ManeuverHandover,
+                    format!("Automatic burn #{node}: vessel #{id} needs the flight solver"));
+            }
         }
         let clamped_dt = real_dt_s.clamp(0.0, 0.05);
         let mut warp_clamp_rem = None;
@@ -50,18 +68,21 @@ impl SimWorld {
         let mode = self.effective_warp_mode();
         let warp = self.effective_warp_factor();
         let mut total_sim_dt = clamped_dt * warp;
+        if max_met + 1e-8 < total_sim_dt {total_sim_dt = max_met;}
         if let Some(rem) = warp_clamp_rem {
             total_sim_dt = total_sim_dt.min(rem);
         }
 
         if mode == WarpMode::OnRails {
             self.step_on_rails(total_sim_dt);
+            observe(self);
         } else {
             // Substep at fixed_dt for rock-solid RK4 + PID stability
             let substeps = ((total_sim_dt / self.fixed_dt).ceil() as usize).clamp(1, 32);
             let dt = total_sim_dt / (substeps as f64);
             for _ in 0..substeps {
                 self.step_physics_tick(dt);
+                observe(self);
             }
         }
 
@@ -158,7 +179,7 @@ impl SimWorld {
         if let Some(enc) = &self.current_encounter {
             let t_to_soi = enc.enter_time_s - self.mission_time_s;
             if t_to_soi > 2.0 && dt > t_to_soi {
-                dt = t_to_soi + 1.0;
+                dt = dt.min(t_to_soi + 1.0);
                 self.warp_index = 0;
             }
         }

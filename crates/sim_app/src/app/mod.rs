@@ -7,6 +7,7 @@ mod input;
 mod pause_settings;
 mod startup;
 mod sessions;
+mod clock;
 mod showcase;
 mod top_bar;
 mod vab_ui;
@@ -160,6 +161,7 @@ pub struct OrbitalSimApp {
     pub(super) last_real_dt_s: f32,
 
     // Flight & Map KSP 1 HUD toggles + cached staging / solar-system focus / mission summary
+    pub(crate) clock: clock::FlightClock,
     pub(crate) flight_paused: bool,
     pub(super) show_ascent_helper: bool,
     pub(super) ascent_helper_user_toggled: bool,
@@ -248,7 +250,7 @@ impl OrbitalSimApp {
             show_fleet_docking: false, target_orbit_alt_m: 135_000.0, map_focus_body_id: None,
             ordered_solar_bodies, cached_flight_dv: None, map_bg_orbit_cache: MapBgOrbitCache::default(),
             last_event_seq: 0, mission_summary_open: false, mission_summary_dismissed: false,
-            was_airborne: false, quicksave_path, ctl_server, audio, audio_volume: 0.65, audio_muted: false,
+            clock: clock::FlightClock::default(), was_airborne: false, quicksave_path, ctl_server, audio, audio_volume: 0.65, audio_muted: false,
             prev_active_engines: 0, prev_orbit_achieved: false, prev_stage_count: 0, hud_mode: 0, show_ground_track: false,
         };
         app.apply_startup_scene(startup)?;
@@ -394,6 +396,7 @@ impl OrbitalSimApp {
                 self.refresh_flight_dv_cache();
                 self.scene = AppScene::Flight;
                 self.audio.trigger(SoundEvent::UiClick);
+                self.clock = Default::default();
                 self.toast_message = format!(
                     "On Launchpad: {} — Space to stage, Z full throttle, G Auto-Orbit",
                     self.hangar.blueprint.name
@@ -630,16 +633,13 @@ impl eframe::App for OrbitalSimApp {
         self.poll_ctl_commands(ctx);
 
         if matches!(self.scene, AppScene::Flight | AppScene::Map) && !self.flight_paused && !self.pause_menu_open {
-            let completed = if let Some(world) = &mut self.world {
-                let t0 = Instant::now();
-                world.step_frame(real_dt);
+            let t0 = Instant::now();
+            if let Err(e) = self.advance_flight(Some(real_dt), None) {
+                self.flight_paused = true;
+                self.toast_message = e;
+            }
+            if let Some(world) = &mut self.world {
                 world.last_step_us = t0.elapsed().as_secs_f64() * 1e6;
-                if self.career.mode == CareerMode::Career && self.demo.is_none() {self.career.evaluate_flight(world)} else {Vec::new()}
-            } else { Vec::new() };
-            if !completed.is_empty() {
-                self.toast_message = format!("Contract Completed: {}", completed.join(", "));
-                self.audio.trigger(SoundEvent::OrbitAchieved);
-                self.save_career();
             }
         }
 
