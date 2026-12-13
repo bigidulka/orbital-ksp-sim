@@ -52,6 +52,8 @@ pub struct SurfaceSample {
 
 impl SimWorld {
     /// Resolve the actual ground point, not the suit's centre of mass.
+    pub fn can_plant_flag(&self) -> bool { self.expedition_site().is_ok() }
+
     fn expedition_site(&self) -> Result<SurfaceSample, String> {
         let v = self
             .universe
@@ -134,6 +136,7 @@ impl SimWorld {
     /// Log field samples at their original collection body and situation. Analysis
     /// consumes the samples but repeated reports never produce duplicate science.
     pub fn analyze_surface_samples(&mut self, career: &mut CareerState) -> Result<String, String> {
+        if career.mode == crate::CareerMode::Career && !self.can_credit() {return Err("Training cannot modify the campaign".into());}
         if self.vessel.destroyed {
             return Err("No intact cabin".into());
         }

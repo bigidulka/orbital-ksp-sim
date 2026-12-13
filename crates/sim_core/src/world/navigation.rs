@@ -17,6 +17,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) fn eva_propellant_volume(catalog: &GameCatalog) -> f64 {
+    let mono_density = catalog
+        .resource("monoprop")
+        .map(|r| r.density_kg_per_m3)
+        .filter(|&d| d > 0.0)
+        .unwrap_or(1004.0);
+    let target_prop_kg = 115.0 * (1.0 - (-400.0 / (crate::craft::RCS_ISP_S * crate::G0)).exp());
+    target_prop_kg / mono_density
+}
+
 impl SimWorld {
     /// Create or replace the active maneuver node and immediately refresh its Patched Conics forecast.
     pub fn set_maneuver_node(
@@ -191,6 +201,7 @@ impl SimWorld {
             None => (None, [0.0, 0.0, 0.0], None),
         };
         WorldSnapshot {
+            practice: self.practice,
             format_version: crate::persistence::SNAPSHOT_FORMAT_VERSION,
             checkpoint:None,
             fleet: Some(self.fleet_snapshot()),
@@ -227,7 +238,7 @@ impl SimWorld {
 
     /// Restore a live `SimWorld` from a `WorldSnapshot` (`F9` Quickload).
     pub fn from_snapshot(catalog: Arc<GameCatalog>, snap: WorldSnapshot) -> Result<Self, String> {
-        snap.validate()?;
+        snap.validate_catalog(&catalog)?;
         let body = catalog
             .body(&snap.body_id)
             .ok_or_else(|| format!("Saved body '{}' not found in catalog", snap.body_id))?
@@ -249,7 +260,7 @@ impl SimWorld {
 
         let mut autopilot = GravityTurnAutopilot::default();
         autopilot.enabled = snap.autopilot_enabled;
-        autopilot.target_orbit_alt_m = snap.target_orbit_alt_m.max(80_000.0);
+        autopilot.target_orbit_alt_m = snap.target_orbit_alt_m;
 
         let maneuver_node = snap.maneuver_burn_time_s.map(|t| ManeuverNode {
             id: 1,
@@ -262,10 +273,12 @@ impl SimWorld {
 
         let universe = UniverseState::new_with_active(snap.body_id.clone(), vessel.clone());
         let mut world = Self {
+            practice: snap.practice,
             physics: super::PhysicsOptions::default(),
             catalog,
             body_id: snap.body_id,
             vessel,
+            next_debris_id: snap.debris.iter().map(|d| d.id).max().unwrap_or(0).max(100),
             debris: snap.debris,
             events: Vec::new(),
             event_seq: 0,
@@ -316,7 +329,6 @@ impl SimWorld {
             orbit_points: Vec::new(),
             launchpad_pos_body_fixed: snap.launchpad_pos_body_fixed,
             launchpad_up_body_fixed: snap.launchpad_up_body_fixed,
-            next_debris_id: 100,
             next_explosion_id: 0,
             aero_overstress_timer_s: 0.0,
             orbit_sample_accum_s: 0.0,
@@ -328,6 +340,7 @@ impl SimWorld {
         };
         if let Some(av) = world.universe.active_vessel_mut() {
             av.solar_deployed = world.solar_deployed;
+            av.runtime.practice = world.practice;
         }
         if let Some(fleet) = snap.fleet {
             world.restore_fleet(fleet)?;
@@ -353,7 +366,8 @@ impl SimWorld {
 
     /// Convenience helper: load world state from `path` (`F9`).
     pub fn quickload_from_path(catalog: Arc<GameCatalog>, path: &Path) -> Result<Self, String> {
-        let snap = WorldSnapshot::load_from_path(path)?;
+        let renames = WorldSnapshot::load_part_renames(&catalog)?;
+        let (snap, _) = WorldSnapshot::load_for_catalog(path, &catalog, &renames)?;
         Self::from_snapshot(catalog, snap)
     }
 
@@ -583,14 +597,7 @@ impl SimWorld {
             }],
         };
         let mut eva = crate::craft::Vessel::from_blueprint(&bp, &self.catalog)?;
-        let mono_density = self
-            .catalog
-            .resource("monoprop")
-            .map(|r| r.density_kg_per_m3)
-            .filter(|&d| d > 0.0)
-            .unwrap_or(1004.0);
-        let target_prop_kg = 115.0 * (1.0 - (-400.0 / (crate::craft::RCS_ISP_S * crate::G0)).exp());
-        let mono_vol_m3 = target_prop_kg / mono_density;
+        let mono_vol_m3 = eva_propellant_volume(&self.catalog);
         if let Some(root) = eva.parts.first_mut() {
             root.capacities_m3.insert("monoprop".to_string(), mono_vol_m3);
             root.resources_m3.insert("monoprop".to_string(), mono_vol_m3);

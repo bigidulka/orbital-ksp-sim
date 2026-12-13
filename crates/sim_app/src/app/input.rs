@@ -85,6 +85,7 @@ impl OrbitalSimApp {
         }
 
         if self.scene == AppScene::Hangar {
+            if ctx.input(|i|i.key_pressed(egui::Key::F9)) { self.trigger_quickload(); return; }
             if esc_pressed && self.settings_open {
                 self.settings_open = false;
                 self.audio.trigger(SoundEvent::UiClick);
@@ -330,7 +331,6 @@ impl OrbitalSimApp {
 
                 if i.key_pressed(egui::Key::G) {
                     world.autopilot.enabled = !world.autopilot.enabled;
-                    world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
                     if world.autopilot.enabled && world.vessel.landed {
                         world.autopilot.reset();
                     }

@@ -12,6 +12,7 @@ pub struct PhysicsOptions {
     pub burn_warp: bool,
 }
 mod navigation;
+pub(crate) use navigation::eva_propellant_volume;
 mod physics_step;
 mod telemetry;
 mod thermal_breakup;
@@ -154,6 +155,8 @@ pub struct FlightTelemetry {
 
 /// Complete deterministic `f64` orbital + atmospheric simulation world.
 pub struct SimWorld {
+    /// Once a flight is marked as practice, switching craft cannot make it a career flight.
+    pub practice: bool,
     pub physics: PhysicsOptions,
     pub catalog: Arc<GameCatalog>,
     pub body_id: String,
@@ -293,6 +296,7 @@ impl SimWorld {
         let universe = UniverseState::new_with_active(body_id.clone(), vessel.clone());
 
         let mut world = Self {
+            practice: false,
             catalog,
             body_id,
             vessel,
@@ -470,6 +474,13 @@ impl SimWorld {
             ),
         );
         Ok(id)
+    }
+
+    /// Rewards are owned by the flight that produced them, including docked components.
+    pub fn can_credit(&self) -> bool {
+        !self.practice && self.universe.active_vessel().is_some_and(|v|
+            !v.runtime.practice && !v.runtime.service &&
+            v.runtime.docked.iter().all(|m| !m.runtime.service && !m.runtime.practice))
     }
 
     /// Switch active player control to another tracked vessel (station or detached booster!).

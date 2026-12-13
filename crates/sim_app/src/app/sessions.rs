@@ -48,34 +48,11 @@ impl OrbitalSimApp {
         state.mode = mode;
         Ok(state)
     }
-    pub(crate) fn set_mode(&mut self, mode: CareerMode) {
-        if self.tour_return.is_some() || self.demo.is_some() {
-            self.ui_settings.career_mode = false;
-            return;
-        }
-        if self.career.mode != mode {
-            self.save_career();
-            let mut next = match Self::load_profile(&self.data_dir, Some(mode)) {
-                Ok(profile) => profile,
-                Err(e) => {
-                    self.toast_message = e;
-                    self.ui_settings.career_mode = self.career.mode == CareerMode::Career;
-                    return;
-                }
-            };
-            self.checkpoint = None;
-            if let Err(e) = next.sync_catalog(&self.catalog) {
-                self.toast_message = e;
-                return;
-            }
-            self.career = next;
-            self.career.mode = mode;
-            self.ui_settings.career_mode = mode == CareerMode::Career;
-            self.save_career();
-        }
-    }
-
     pub(crate) fn launch_checked(&mut self) -> Result<(), String> {
+        if self.career.mode == CareerMode::Career && self.world.as_ref().is_some_and(|w| w.practice)
+        {
+            return Err("Exit practice before a paid launch".into());
+        }
         let bp = &self.hangar.blueprint;
         self.catalog
             .validate_vessel(bp)
@@ -154,7 +131,7 @@ impl OrbitalSimApp {
             })
             .sum::<f64>()
             * 0.65;
-        let refund = if self.career.mode == CareerMode::Career {
+        let refund = if self.career.mode == CareerMode::Career && w.can_credit() {
             salvage.min(w.universe.active_vessel().unwrap().runtime.paid_launch_cost * 0.65)
         } else {
             0.
@@ -168,6 +145,9 @@ impl OrbitalSimApp {
             }
         } else {
             self.world = None;
+        }
+        if self.world.is_none() {
+            self.forget_resume();
         }
         self.career.funds += refund;
         self.checkpoint = None;
@@ -195,6 +175,7 @@ impl OrbitalSimApp {
             Ok(world) => {
                 self.world = world;
                 self.hangar.blueprint = cp.design.clone();
+                self.hangar.detach_blueprint();
                 self.hangar.revision = self.hangar.revision.wrapping_add(1);
                 self.career = cp.career.clone();
                 if pad {
@@ -213,6 +194,9 @@ impl OrbitalSimApp {
                 };
                 self.reset_flight_view();
                 if !pad {
+                    if self.world.is_none() {
+                        self.forget_resume();
+                    }
                     self.checkpoint = None;
                 }
             }
@@ -237,42 +221,32 @@ impl OrbitalSimApp {
         if self.demo.is_some() || self.tour_return.is_some() {
             return Err("Return from the tour (F6) to save your mission".into());
         }
+        if self.career.mode == CareerMode::Career && self.world.as_ref().is_some_and(|w| w.practice)
+        {
+            return Err("Cannot write a practice flight into a career".into());
+        }
+        if path.try_exists().map_err(|e| e.to_string())? {
+            // Do not rotate a foreign or unreadable slot over its last known good backup.
+            let aliases = WorldSnapshot::load_part_renames(&self.catalog)?;
+            let (old, notes) = WorldSnapshot::load_for_catalog(path, &self.catalog, &aliases)?;
+            if old
+                .career
+                .as_ref()
+                .is_some_and(|c| c.mode != self.career.mode)
+                || old.format_version == 1
+                || !notes.is_empty()
+            {
+                return Err("Preserving the original slot. Use a new name".into());
+            }
+        }
         let mut s = self
             .world
             .as_ref()
             .ok_or("No flight to save")?
             .campaign_snapshot(&self.career);
         s.checkpoint = self.checkpoint.clone().map(Box::new);
+        s.validate_catalog(&self.catalog)?;
         s.save_to_path(path)
-    }
-
-    pub(crate) fn load_slot(&mut self, path: &std::path::Path) -> Result<(), String> {
-        if self.demo.is_some() || self.tour_return.is_some() {
-            return Err("Exit demo before loading".into());
-        }
-        let mut snap = WorldSnapshot::load_from_path(path)?;
-        let career = snap.career.take();
-        let mut checkpoint = snap.checkpoint.take().map(|cp| *cp);
-        if let Some(cp) = &mut checkpoint {
-            cp.career.sync_catalog(&self.catalog)?;
-            self.catalog
-                .validate_vessel(&cp.design)
-                .map_err(|e| e.to_string())?;
-        }
-        let world = SimWorld::from_snapshot(self.catalog.clone(), snap)?;
-        if let Some(mut c) = career {
-            c.sync_catalog(&self.catalog)?;
-            self.ui_settings.career_mode = c.mode == CareerMode::Career;
-            self.career = c;
-        }
-        self.map_cam = OrbitCamera::map_default(world.body().radius_m);
-        self.world = Some(world);
-        self.checkpoint = checkpoint;
-        let paused = self.flight_paused;
-        self.scene = AppScene::Flight;
-        self.reset_flight_view();
-        self.flight_paused = paused;
-        Ok(())
     }
 
     pub(super) fn flight_options(&mut self, ctx: &egui::Context) {

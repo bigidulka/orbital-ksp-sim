@@ -514,7 +514,7 @@ impl HangarState {
             self.blueprint = original; // swap was refused
             return;
         }
-        if let Some((snapshot, _)) = self.undo_stack.last_mut() {
+        if let Some((snapshot, _, _)) = self.undo_stack.last_mut() {
             *snapshot = original;
         }
         for (uid, radius_scale, height_scale) in scaled {

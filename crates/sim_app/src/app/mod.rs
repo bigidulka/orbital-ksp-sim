@@ -7,6 +7,8 @@ mod input;
 mod pause_settings;
 mod startup;
 mod sessions;
+mod profiles;
+mod slot_menu;
 mod clock;
 mod showcase;
 mod top_bar;
@@ -110,6 +112,7 @@ pub(crate) struct MapBgOrbitCache {
 }
 
 pub struct OrbitalSimApp {
+    pub(crate) session_ui: slot_menu::SessionUi,
     pub(crate) checkpoint: Option<sessions::Checkpoint>,
     pub(crate) demo: Option<showcase::Demo>,
     pub(crate) tour_return: Option<showcase::Demo>,
@@ -231,9 +234,9 @@ impl OrbitalSimApp {
         career.sync_catalog(&catalog)?;
         let mut ui_settings = pause_settings::UiSettingsState::default();
         ui_settings.career_mode = career.mode == CareerMode::Career;
-        let quicksave_path = sim_core::WorldSnapshot::quicksave_path(&data_dir);
+        let quicksave_path = profiles::quick(&data_dir,career.mode);
         let mut app = Self {
-            checkpoint: None, demo:None, tour_return:None, perf:Default::default(), show_controls:false,
+            session_ui: Default::default(), checkpoint: None, demo:None, tour_return:None, perf:Default::default(), show_controls:false,
             catalog, data_dir, career, career_tab: career_ui::CareerTab::Science,
             show_career_drawer: false, show_subassemblies: false, subassembly_name_input: "Booster Stage".into(),
             pause_menu_open: false, settings_open: false, ui_settings, interplanetary_plan: None,
@@ -568,14 +571,14 @@ impl OrbitalSimApp {
     }
 
     pub(crate) fn trigger_quicksave(&mut self) {
-        self.toast_message=match self.save_slot(&self.quicksave_path){
+        self.toast_message=match self.quick_save(){
             Ok(())=>"Quicksaved [F5]".into(),Err(e)=>format!("Quicksave failed: {e}")
         };
     }
 
     pub(crate) fn trigger_quickload(&mut self) {
         self.toast_message=match self.load_slot(&self.quicksave_path.clone()){
-            Ok(())=>"Quickloaded [F9]".into(),Err(e)=>format!("Quickload failed: {e}")
+            Ok(())=>self.load_summary(),Err(e)=>format!("Quickload failed: {e}")
         };
     }
 
@@ -585,8 +588,7 @@ impl OrbitalSimApp {
         self.audio_muted = self.ui_settings.audio_muted;
         let new_mode = if self.ui_settings.career_mode { CareerMode::Career } else { CareerMode::Sandbox };
         if self.career.mode != new_mode {
-            self.set_mode(new_mode);
-            self.save_career();
+            self.request_mode(new_mode);
         }
     }
 
@@ -607,7 +609,7 @@ impl OrbitalSimApp {
                     self.settings_open = true;
                     self.audio.trigger(SoundEvent::UiClick);
                 }
-                pause_settings::PauseAction::QuitApp => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                pause_settings::PauseAction::QuitApp => self.session_ui.quitting=true,
             }
         }
         if self.settings_open {
@@ -629,10 +631,16 @@ impl eframe::App for OrbitalSimApp {
         self.anim_time_s += real_dt as f32;
         self.fps_smooth = self.fps_smooth * 0.92 + (1.0 / raw.max(1e-6)) as f32 * 0.08;
 
-        if !was_tour && self.demo.is_none(){self.handle_keyboard(ctx, real_dt);}
+        if ctx.input(|i|i.viewport().close_requested()) && !self.session_ui.confirmed
+            && (self.world.is_some() || self.demo.is_some() || self.tour_return.is_some()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.end_demo(false);
+            self.session_ui.quitting = true;
+        }
+        if !was_tour && self.demo.is_none() && !self.session_ui.modal(){self.handle_keyboard(ctx, real_dt);}
         self.poll_ctl_commands(ctx);
 
-        if matches!(self.scene, AppScene::Flight | AppScene::Map) && !self.flight_paused && !self.pause_menu_open {
+        if matches!(self.scene, AppScene::Flight | AppScene::Map) && !self.flight_paused && !self.pause_menu_open && !self.session_ui.modal() {
             let t0 = Instant::now();
             if let Err(e) = self.advance_flight(Some(real_dt), None) {
                 self.flight_paused = true;
@@ -658,6 +666,7 @@ impl eframe::App for OrbitalSimApp {
         if self.show_career_drawer && (self.hud_mode == 0 || self.scene == AppScene::Hangar) { self.draw_career_window(ctx); }
         self.flight_options(ctx);
         self.draw_pause_and_settings_modals(ctx);
+        self.session_dialogs(ctx);
         self.draw_showcase(ctx);
         self.perf.gui_us=gui_start.elapsed().as_secs_f64()*1e6-self.perf.preparation_us;
 

@@ -119,6 +119,19 @@ impl SubassemblyFile {
     }
 }
 
+/// Only a loaded or successfully saved user design can be replaced.
+#[derive(Clone, Debug, Default, Hash, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum BlueprintSource {
+    #[default]
+    Unsaved,
+    Preset(String),
+    User { id: String, name: String },
+}
+
+// Only document switches carry a source. Undoing geometry after Save As
+// must keep the new copy active even when the previous design has the same name.
+type HistoryEntry = (VesselBlueprint, Vec<ParkedSubtree>, Option<BlueprintSource>);
+
 struct HangarAnalysisCache {
     fingerprint: u64,
     catalog_rev: u64,
@@ -141,7 +154,7 @@ pub struct HangarState {
     /// Active WASD/QE Euler rotation in degrees `[pitch_x, roll_y, yaw_z]` applied to held parts/subtrees.
     pub held_rotation_deg: [f32; 3],
     pub show_com_cop: bool,
-    pub save_slug: String,
+    pub source: BlueprintSource,
     pub status_message: String,
     pub search_query: String,
     pub dirty: bool,
@@ -149,23 +162,23 @@ pub struct HangarState {
     /// Semi-transparent detached subtrees hovering in mid-air inside the VAB sandbox.
     pub parked_subtrees: Vec<ParkedSubtree>,
     pub(super) next_parked_id: u64,
-    pub(super) undo_stack: Vec<(VesselBlueprint, Vec<ParkedSubtree>)>,
-    pub(super) redo_stack: Vec<(VesselBlueprint, Vec<ParkedSubtree>)>,
+    pub(super) undo_stack: Vec<HistoryEntry>,
+    pub(super) redo_stack: Vec<HistoryEntry>,
     pub(super) last_nudge_uid: Option<u64>,
     analysis_cache: Option<HangarAnalysisCache>,
 }
 
 impl HangarState {
     pub fn new(catalog: &GameCatalog) -> Self {
-        let blueprint = catalog
+        let (source, blueprint) = catalog
             .vessels
-            .get("orbital_starter")
-            .or_else(|| catalog.vessels.values().next())
-            .cloned()
-            .unwrap_or_else(|| blank_blueprint_for_pod("pod_mk1", catalog));
+            .get_key_value("orbital_starter")
+            .or_else(|| catalog.vessels.first_key_value())
+            .map(|(key, bp)| (BlueprintSource::Preset(key.clone()), bp.clone()))
+            .unwrap_or_else(|| (BlueprintSource::Unsaved, blank_blueprint_for_pod("pod_mk1", catalog)));
         let selected_uid = blueprint.parts.last().map(|p| p.uid);
         Self {
-            save_slug: "custom_launcher".into(),
+            source,
             blueprint,
             selected_category: PartCategory::Tank,
             workshop: Workshop::load(&catalog.data_root),
@@ -193,6 +206,8 @@ impl HangarState {
     pub fn blueprint_fingerprint(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.revision.hash(&mut h);
+        self.source.hash(&mut h);
+        self.blueprint.name.hash(&mut h);
         self.blueprint.target_body_id.hash(&mut h);
         self.blueprint.parts.len().hash(&mut h);
         for p in &self.blueprint.parts {
@@ -317,7 +332,7 @@ impl HangarState {
         snapshot: VesselBlueprint,
         parked: Vec<ParkedSubtree>,
     ) {
-        self.undo_stack.push((snapshot, parked));
+        self.undo_stack.push((snapshot, parked, None));
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             let overflow = self.undo_stack.len() - MAX_UNDO_HISTORY;
             self.undo_stack.drain(0..overflow);
@@ -337,12 +352,13 @@ impl HangarState {
     }
 
     pub fn undo(&mut self) {
-        let Some((prev_bp, prev_parked)) = self.undo_stack.pop() else {
+        let Some((prev_bp, prev_parked, source)) = self.undo_stack.pop() else {
             self.status_message = "Nothing to undo.".into();
             return;
         };
+        let source = source.map(|s| std::mem::replace(&mut self.source, s));
         self.redo_stack
-            .push((self.blueprint.clone(), self.parked_subtrees.clone()));
+            .push((self.blueprint.clone(), self.parked_subtrees.clone(), source));
         self.blueprint = prev_bp;
         self.parked_subtrees = prev_parked;
         self.dirty = true;
@@ -356,12 +372,13 @@ impl HangarState {
     }
 
     pub fn redo(&mut self) {
-        let Some((next_bp, next_parked)) = self.redo_stack.pop() else {
+        let Some((next_bp, next_parked, source)) = self.redo_stack.pop() else {
             self.status_message = "Nothing to redo.".into();
             return;
         };
+        let source = source.map(|s| std::mem::replace(&mut self.source, s));
         self.undo_stack
-            .push((self.blueprint.clone(), self.parked_subtrees.clone()));
+            .push((self.blueprint.clone(), self.parked_subtrees.clone(), source));
         if self.undo_stack.len() > MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
@@ -390,14 +407,36 @@ impl HangarState {
     // Presets, blank vessel & saving
     // -------------------------------------------------------------------------
 
+    fn switch_blueprint(&mut self, source: BlueprintSource, bp: VesselBlueprint) {
+        self.push_undo();
+        let previous = std::mem::replace(&mut self.source, source);
+        self.undo_stack.last_mut().unwrap().2 = Some(previous);
+        self.blueprint = bp;
+        self.parked_subtrees.clear();
+        self.selected_uid = self.blueprint.parts.last().map(|p| p.uid);
+        self.dirty = false;
+    }
+
+    /// Checkpoint and other external restores have no authority over a user file.
+    pub fn detach_blueprint(&mut self) {
+        self.source = BlueprintSource::Unsaved;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_nudge_uid = None;
+        self.ensure_valid_selection();
+    }
+
     pub fn load_preset(&mut self, key: &str, catalog: &GameCatalog) {
         if let Some(bp) = catalog.vessels.get(key) {
-            self.push_undo();
-            self.blueprint = bp.clone();
-            self.parked_subtrees.clear();
-            self.selected_uid = self.blueprint.parts.last().map(|p| p.uid);
+            self.switch_blueprint(BlueprintSource::Preset(key.into()), bp.clone());
             self.status_message = format!("Loaded preset '{}'", self.blueprint.name);
         }
+    }
+
+    pub fn open_user_blueprint(&mut self, id: &str, bp: VesselBlueprint) {
+        let source = BlueprintSource::User { id: id.into(), name: bp.name.clone() };
+        self.switch_blueprint(source, bp);
+        self.status_message = format!("Loaded '{}' · {}", self.blueprint.name, id);
     }
 
     /// Start a clean blank rocket with a single Command Pod (uses the currently selected pod if
@@ -419,24 +458,26 @@ impl HangarState {
             })
             .unwrap_or("pod_mk1");
 
-        self.push_undo();
-        self.blueprint = blank_blueprint_for_pod(preferred_pod, catalog);
-        self.parked_subtrees.clear();
-        self.selected_uid = Some(1);
+        self.switch_blueprint(BlueprintSource::Unsaved, blank_blueprint_for_pod(preferred_pod, catalog));
         self.status_message = format!("Started new blank rocket with '{}'.", preferred_pod);
     }
 
-    /// Save the current blueprint to `data/vessels/<save_slug>.toml`.
-    pub fn save_current(&mut self, catalog: &GameCatalog) -> Result<PathBuf, String> {
-        match catalog.save_vessel_blueprint(&self.save_slug, &self.blueprint) {
-            Ok(path) => {
-                self.status_message = format!("Saved blueprint to {}", path.display());
-                Ok(path)
+    /// Editing the title starts a new copy. Save As always starts a new copy.
+    pub fn save_current(&mut self, catalog: &GameCatalog, save_as: bool) -> Result<String, String> {
+        let replace_id = match &self.source {
+            BlueprintSource::User { id, name } if !save_as && *name == self.blueprint.name => Some(id.as_str()),
+            _ => None,
+        };
+        match catalog.save_user_blueprint(replace_id, &self.blueprint) {
+            Ok(id) => {
+                self.source = BlueprintSource::User { id: id.clone(), name: self.blueprint.name.clone() };
+                self.dirty = false;
+                self.status_message = format!("Saved '{}' · {}", self.blueprint.name, id);
+                Ok(id)
             }
             Err(e) => {
-                let msg = format!("Save failed: {e}");
-                self.status_message = msg.clone();
-                Err(msg)
+                self.status_message = format!("Save failed: {e}");
+                Err(self.status_message.clone())
             }
         }
     }

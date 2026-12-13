@@ -294,7 +294,7 @@ pub struct GravityTurnAutopilot {
     pub target_orbit_alt_m: f64,
     pub phase: AscentPhase,
     pub heading_deg: f64, // 90 deg = due East (prograde equatorial launch bonus!)
-    stage_cooldown_s: f64,
+    pub(crate) stage_cooldown_s: f64,
 }
 
 impl Default for GravityTurnAutopilot {

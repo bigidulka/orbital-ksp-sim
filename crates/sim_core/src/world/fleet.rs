@@ -5,6 +5,14 @@ use crate::{
 };
 
 impl SimWorld {
+    /// Practice is a property of the whole universe, including later launches.
+    pub fn set_practice(&mut self) {
+        self.practice = true;
+        for tv in &mut self.universe.vessels {
+            tv.runtime.practice = true;
+        }
+    }
+
     /// Background vessels use the same ephemeris for SOI boundaries, lighting and charge.
     pub(super) fn step_fleet(&mut self, dt: f64) {
         if self.universe.vessels.len() < 2 {
@@ -66,6 +74,12 @@ impl SimWorld {
             .expect("active vessel")
             .runtime
             .clone();
+        r.practice |= self.practice;
+        r.aero_overstress_timer_s = self.aero_overstress_timer_s;
+        r.last_aero_stress_ratio = self.last_aero_stress_ratio;
+        r.aero_state = self.aero_state;
+        r.encounter_check_accum_s = self.encounter_check_accum_s;
+        r.orbit_sample_accum_s = self.orbit_sample_accum_s;
         r.node = self.maneuver_node.clone();
         r.sas = self.sas.clone();
         r.autopilot = self.autopilot.clone();
@@ -78,6 +92,12 @@ impl SimWorld {
     }
 
     pub(super) fn set_runtime(&mut self, r: VesselRuntimeState) {
+        self.practice |= r.practice;
+        self.aero_overstress_timer_s = r.aero_overstress_timer_s;
+        self.last_aero_stress_ratio = r.last_aero_stress_ratio;
+        self.aero_state = r.aero_state;
+        self.encounter_check_accum_s = r.encounter_check_accum_s;
+        self.orbit_sample_accum_s = r.orbit_sample_accum_s;
         self.maneuver_node = r.node;
         self.sas = r.sas;
         self.autopilot = r.autopilot;
@@ -95,6 +115,7 @@ impl SimWorld {
         let u = &self.universe;
         FleetSave {
             active: u.active_vessel_id,
+            active_is_booster: u.active_vessel().is_some_and(|v| v.is_booster),
             next: u.next_vessel_id,
             target: u.target_vessel_id,
             runtime: self.runtime(),
@@ -118,6 +139,7 @@ impl SimWorld {
         self.physics = f.physics;
         let u = &mut self.universe;
         u.vessels[0].id = f.active;
+        u.vessels[0].is_booster = f.active_is_booster;
         u.vessels[0].runtime = f.runtime.clone();
         u.vessels[0].solar_deployed = self.solar_deployed;
         u.active_vessel_id = f.active;
@@ -143,6 +165,9 @@ impl SimWorld {
             v.vessel.recompute_mass_properties(&self.catalog);
         }
         self.set_runtime(f.runtime);
+        if self.practice || self.universe.vessels.iter().any(|tv| tv.runtime.practice) {
+            self.set_practice();
+        }
         self.refresh_rendezvous();
         Ok(())
     }
@@ -158,7 +183,9 @@ impl SimWorld {
         let id = self
             .universe
             .spawn_background_vessel(craft.body_id, craft.vessel, false);
-        self.universe.vessels.last_mut().unwrap().solar_deployed = false;
+        let launched = self.universe.vessels.last_mut().unwrap();
+        launched.solar_deployed = false;
+        launched.runtime.practice = self.practice;
         self.switch_to_vessel(id)?;
         self.universe.target_vessel_id = None;
         self.rendezvous = None;

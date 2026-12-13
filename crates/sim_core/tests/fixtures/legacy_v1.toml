@@ -1,0 +1,23 @@
+# Small anonymized V1 compatibility specimen. A V1 file has a single active craft.
+format_version = 1
+body_id = "terran"
+mission_time_s = 412.5
+target_orbit_alt_m = 70000.0
+maneuver_burn_time_s = 980.0
+maneuver_dv_rtn = [21.0, 0.0, 0.0]
+maneuver_body_id = "terran"
+
+[vessel]
+name = "Legacy Capsule"
+pos = [6521000.0, 0.0, 0.0]
+vel = [0.0, 0.0, -7815.0]
+rot = [0.0, 0.0, 0.0, 1.0]
+ang_vel = [0.0, 0.0, 0.0]
+
+[[vessel.parts]]
+uid = 1
+part_id = "pod_mk1"
+attach_mode = "Root"
+vessel_pos = [0.0, 0.0, 0.0]
+resources_m3 = { ec = 75.0, monoprop = 0.0075 }
+capacities_m3 = { ec = 150.0, monoprop = 0.015 }

@@ -3,7 +3,8 @@ use crate::STEFAN_BOLTZMANN;
 use glam::DVec3;
 
 /// Summary of aerodynamic flight conditions for HUD telemetry & aeroheating.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AeroState {
     pub dynamic_pressure_pa: f64,
     pub mach: f64,

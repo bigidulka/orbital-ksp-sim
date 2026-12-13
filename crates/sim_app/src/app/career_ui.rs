@@ -48,18 +48,12 @@ fn collect_onboard_experiments(world: &SimWorld) -> Vec<(String, String, f64)> {
 impl OrbitalSimApp {
     /// Save to the active campaign or sandbox profile.
     pub(super) fn save_career(&mut self) {
-        if self.tour_return.is_some() || self.demo.is_some(){ return; }
-        let dir=self.data_dir.join("saves");
-        let (file,name)=if self.career.mode==CareerMode::Career {("campaign.toml","career")}else{("sandbox.toml","sandbox")};
-        let result=self.career.save_atomic(&dir.join(file)).and_then(|()|{
-            let temp=dir.join(format!(".active-profile.{}",std::process::id()));
-            std::fs::write(&temp,name).and_then(|_|std::fs::rename(temp,dir.join("active-profile"))).map_err(|e|e.to_string())
-        });
-        if let Err(e)=result {self.toast_message=format!("Save error: {e}");}
+        if let Err(e) = self.persist_profile() {self.toast_message=format!("Save error: {e}");}
     }
 
     /// Run all onboard science experiments + Crew Report at the active vessel's location.
     pub(super) fn run_all_onboard_science(&mut self) -> (usize, f64) {
+        if !self.can_credit() { return (0,0.0); }
         let Some(world) = &self.world else { return (0, 0.0); };
         let body = world.body().clone();
         let alt_m = world.telemetry().altitude_m;
@@ -86,34 +80,22 @@ impl OrbitalSimApp {
         (count, earned)
     }
 
-    /// Plant a surface flag at the vessel's current landed position on `world.body_id`.
-    pub(super) fn plant_surface_flag_now(&mut self) -> bool {
-        let Some(world) = &mut self.world else { return false; };
-        if !world.vessel.landed || world.vessel.destroyed {
-            self.toast_message = "Must be landed intact to plant a surface flag!".into();
-            self.audio.trigger(SoundEvent::WarningBeep);
-            return false;
-        }
-        let body = world.body().clone();
-        let inv_rot = glam::DQuat::from_rotation_y(-world.planet_rotation_rad());
-        let dir_bf = (inv_rot * world.vessel.pos.normalize_or(glam::DVec3::X))
-            .normalize_or(glam::DVec3::X);
-        let alt_m = (world.vessel.pos.length() - body.radius_m).max(0.0);
-        let title = format!("{} Site #{}", body.name, self.career.next_flag_id);
-        let flag = self.career.plant_flag(
-            &body.id, dir_bf.to_array(), alt_m, &title, world.mission_time_s,
-        );
-        world.record_event(
-            FlightEventKind::Touchdown,
-            format!("Flag planted on {}: '{}'", body.name, flag.title),
-        );
+    pub(crate) fn place_flag(&mut self, title:&str) -> Result<u64,String> {
+        if !self.can_credit() {return Err("Training cannot modify the campaign".into());}
+        let world=self.world.as_mut().ok_or("No active flight")?;
+        let flag=world.plant_eva_flag(&mut self.career,title)?;
+        world.record_event(FlightEventKind::Touchdown,format!("Flag planted: {}",flag.title));
         self.save_career();
-        self.audio.trigger(SoundEvent::OrbitAchieved);
-        self.toast_message = format!("Planted flag '{}' on {}!", flag.title, body.name);
-        true
+        Ok(flag.id)
     }
 
-    /// Draw the KSP 1 Career / Science / Contracts / Tech Tree / Flags floating window.
+    pub(super) fn plant_surface_flag_now(&mut self) -> bool {
+        match self.place_flag("") {
+            Ok(id)=>{self.toast_message=format!("Flag #{id} planted");true}
+            Err(e)=>{self.toast_message=e;false}
+        }
+    }
+
     pub(super) fn draw_career_window(&mut self, ctx: &egui::Context) {
         let (mut open, mut tab) = (self.show_career_drawer, self.career_tab);
         let (mut run_all, mut plant_flag_req) = (false, false);
@@ -160,7 +142,7 @@ impl OrbitalSimApp {
         self.show_career_drawer = open;
         self.career_tab = tab;
         if run_all { self.run_all_onboard_science(); }
-        if let Some((eid, ename, base_val)) = run_single {
+        if let Some((eid, ename, base_val)) = run_single.filter(|_|self.can_credit()) {
             if let Some(world) = &self.world {
                 let body = world.body().clone();
                 let alt_m = world.telemetry().altitude_m;
@@ -188,11 +170,7 @@ impl OrbitalSimApp {
             }
         }
         if let Some(new_mode) = mode_change {
-            self.set_mode(new_mode);
-            self.ui_settings.career_mode = new_mode == CareerMode::Career;
-            self.save_career();
-            self.audio.trigger(SoundEvent::UiClick);
-            self.toast_message = format!("Mode set to {:?}", new_mode);
+            self.request_mode(new_mode);
         }
         if plant_flag_req { self.plant_surface_flag_now(); }
     }
@@ -535,7 +513,7 @@ impl OrbitalSimApp {
                 egui::RichText::new(format!("Planted Surface Flags ({})", self.career.flags.len()))
                     .strong().color(KSP_CYAN),
             );
-            let can_plant = self.world.as_ref().is_some_and(|w| w.vessel.landed && !w.vessel.destroyed);
+            let can_plant = self.can_credit() && self.world.as_ref().is_some_and(SimWorld::can_plant_flag);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(can_plant, egui::Button::new("Plant Flag Here").small())

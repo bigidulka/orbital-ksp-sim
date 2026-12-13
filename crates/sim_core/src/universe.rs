@@ -30,6 +30,16 @@ pub struct CrewMember {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VesselRuntimeState {
+    /// Origin markers survive docking, undocking and switching craft.
+    #[serde(default)]
+    pub practice: bool,
+    #[serde(default)]
+    pub service: bool,
+    pub aero_overstress_timer_s: f64,
+    pub last_aero_stress_ratio: f64,
+    pub aero_state: crate::AeroState,
+    pub encounter_check_accum_s: f64,
+    pub orbit_sample_accum_s: f64,
     pub paid_launch_cost:f64,
     pub node: Option<crate::ManeuverNode>,
     pub queue: Vec<crate::ManeuverNode>,
@@ -158,10 +168,14 @@ impl UniverseState {
         vessel: Vessel,
         is_booster: bool,
     ) -> u64 {
+        let practice = self.active_vessel().is_some_and(|active| active.runtime.practice);
         let id = self.next_vessel_id;
         self.next_vessel_id = self.next_vessel_id.saturating_add(1);
         self.vessels.push(TrackedVessel {
-            runtime: VesselRuntimeState::new(&vessel,id),
+            runtime: VesselRuntimeState {
+                practice,
+                ..VesselRuntimeState::new(&vessel, id)
+            },
             id,
             body_id,
             vessel,
@@ -277,6 +291,7 @@ impl UniverseState {
         station.recompute_mass_properties(catalog);
 
         let id = self.spawn_background_vessel(body.id.clone(), station, false);
+        self.vessels.last_mut().unwrap().runtime.service = true;
         Ok(id)
     }
 

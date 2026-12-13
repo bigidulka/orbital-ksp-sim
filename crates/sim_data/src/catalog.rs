@@ -7,7 +7,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
-    #[error("I/O error reading {path}: {source}")]
+    #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,
         #[source]
@@ -123,44 +123,6 @@ impl GameCatalog {
     /// Hot-reload from the same `data_root`, incrementing `revision`.
     pub fn reload(&self) -> Result<Arc<Self>, CatalogError> {
         Self::load_with_revision(&self.data_root, self.revision + 1)
-    }
-
-    /// Save a custom or modified blueprint to `data/vessels/<slug>.toml`.
-    pub fn save_vessel_blueprint(
-        &self,
-        slug: &str,
-        vessel: &VesselBlueprint,
-    ) -> Result<PathBuf, CatalogError> {
-        self.validate_vessel(vessel)?;
-        let safe_slug: String = slug
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let safe_slug = if safe_slug.is_empty() {
-            "custom_vessel".to_string()
-        } else {
-            safe_slug
-        };
-        let dir = self.data_root.join("vessels");
-        fs::create_dir_all(&dir).map_err(|source| CatalogError::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        let path = dir.join(format!("{safe_slug}.toml"));
-        let toml_text = vessel.to_toml_string().map_err(|e| {
-            CatalogError::Validation(format!("Failed to serialize vessel '{}': {e}", vessel.name))
-        })?;
-        fs::write(&path, toml_text).map_err(|source| CatalogError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        Ok(path)
     }
 
     /// Primary launch body (first body with a `launch_site`, or first body overall).
@@ -455,7 +417,7 @@ impl GameCatalog {
     }
 }
 
-fn parse_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, CatalogError> {
+pub(crate) fn parse_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, CatalogError> {
     let text = fs::read_to_string(path).map_err(|source| CatalogError::Io {
         path: path.to_path_buf(),
         source,

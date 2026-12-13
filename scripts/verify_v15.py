@@ -49,9 +49,9 @@ class Session:
                    cwd=self.path, capture_output=True, timeout=100, text=True)
         rows = [json.loads(s) for s in p.stdout.splitlines()]
         assert len(rows) == len(commands), (p.stderr[-500:], p.returncode)
-        for cmd, row in zip(commands, rows):
+        for index, (cmd, row) in enumerate(zip(commands, rows)):
             self.record(cmd, row)
-            assert row['ok'] == (cmd not in reject), (cmd, row)
+            assert row['ok'] == (cmd not in reject and index not in reject), (cmd, row)
         assert bool(p.returncode) == bool(reject)
         return rows
 
@@ -85,8 +85,9 @@ class Session:
 
     def __exit__(self, *_):
         try:
-            self.send('quit')
-            self.child.wait(timeout=10)
+            if self.child.poll() is None:
+                self.send('quit')
+            assert self.child.wait(timeout=10) == 0
         finally:
             if self.child.poll() is None:
                 self.child.terminate()

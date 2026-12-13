@@ -8,7 +8,7 @@ use eframe::egui;
 use glam::{DQuat, DVec3, Vec3};
 use sim_core::{
     analyze_staging, plan_interplanetary_transfer, sample_atmosphere, terrain_height_at,
-    CareerMode, FlightEventKind, KeplerianElements, SasMode, SimWorld, WarpMode,
+    CareerMode, KeplerianElements, SasMode, SimWorld, WarpMode,
 };
 use sim_core::craft::rescale_attach_offset;
 use sim_data::{AttachMode, AttachNodeKind, BodyDef, GameCatalog, PartDef, PartInstance, PartScale, VesselBlueprint};
@@ -274,9 +274,10 @@ impl OrbitalSimApp {
                 }
             },
             "state" => Ok(self.build_state_json()),
-            "quit" => { quit = true; if let Some(c) = ctx { c.send_viewport_cmd(egui::ViewportCommand::Close); } Ok(ok_msg("Closing sim_app")) }
+            "quit" => { self.session_ui.confirmed=true; quit = true; if let Some(c) = ctx { c.send_viewport_cmd(egui::ViewportCommand::Close); } Ok(ok_msg("Closing sim_app")) }
             "scene" | "start_scene" | "pause" | "pause_menu" | "settings" | "cam" | "map_focus" | "graphics" => self.dispatch_ui_cmd(&cmd, args),
-            "vab_preset" | "vab_new" | "vab_attach" | "vab_grab" | "vab_park" | "vab_unpark" | "vab_rotate"
+            "vab_save" | "vab_save_as" | "vab_list" | "vab_load"
+            | "vab_preset" | "vab_new" | "vab_attach" | "vab_grab" | "vab_park" | "vab_unpark" | "vab_rotate"
             | "vab_lift_root" | "vab_reroot" | "vab_delete" | "vab_undo" | "vab_redo" | "vab_save_subasm"
             | "vab_load_subasm" | "vab_scale_tank" | "launch" => self.dispatch_vab_cmd(&cmd, args),
             _ => self.dispatch_flight_cmd(&cmd, args),
@@ -411,11 +412,31 @@ impl OrbitalSimApp {
     fn dispatch_vab_cmd(&mut self, cmd: &str, args: &[String]) -> Result<String, String> {
         match cmd {
             "vab_preset" => {
-                let slug = args.first().ok_or("Usage: vab_preset <preset_slug>")?;
-                if !self.catalog.vessels.contains_key(slug) { return Err(format!("Unknown vessel preset '{slug}'")); }
-                self.dragging_part_id = None; self.dragging_subtree = None;
-                self.hangar.load_preset(slug, &self.catalog); self.vab_pick_cache = None;
+                let key = args.first().ok_or("Usage: vab_preset <preset_slug>")?;
+                self.load_vab_design(key, false)?;
                 Ok(ok_msg(&self.hangar.status_message))
+            }
+            "vab_save" | "vab_save_as" | "vab_load" => {
+                let id = if cmd == "vab_load" {
+                    if args.len() != 1 { return Err("Usage: vab_load <blueprint_id>".into()); }
+                    self.load_vab_design(&args[0], true)?;
+                    args[0].clone()
+                } else {
+                    let title = (!args.is_empty()).then(|| args.join(" "));
+                    self.save_vab_design(title, cmd == "vab_save_as")?
+                };
+                let bp = &self.hangar.blueprint;
+                Ok(format!("{{\"ok\":true,\"id\":{},\"name\":{},\"parts\":{}}}", j_str(&id), j_str(&bp.name), bp.parts.len()))
+            }
+            "vab_list" => {
+                let mut entries = Vec::new();
+                for (id, design) in self.list_vab_designs()? {
+                    entries.push(match design {
+                        Ok(bp) => format!("{{\"id\":{},\"name\":{},\"parts\":{}}}", j_str(&id), j_str(&bp.name), bp.parts.len()),
+                        Err(e) => format!("{{\"id\":{},\"error\":{}}}", j_str(&id), j_str(&e)),
+                    });
+                }
+                Ok(format!("{{\"ok\":true,\"blueprints\":[{}]}}", entries.join(",")))
             }
             "vab_new" => {
                 let pod = args.first().ok_or("Usage: vab_new <pod_id>")?;
@@ -551,7 +572,7 @@ impl OrbitalSimApp {
                     "sandbox" => CareerMode::Sandbox, "career" => CareerMode::Career,
                     other => return Err(format!("Unknown career_mode '{other}' (expected sandbox|career)")),
                 };
-                self.set_mode(mode);
+                self.set_mode(mode)?;
                 return Ok(ok_msg(&format!("Career mode set to {:?}", self.career.mode)));
             }
             "unlock_tech" => {
@@ -564,25 +585,24 @@ impl OrbitalSimApp {
                     if slot.is_empty() || slot.len()>48 || !slot.chars().all(|c|c.is_ascii_alphanumeric()|| c=='-'||c=='_') {return Err("Invalid slot name".into());}
                     self.data_dir.join("saves").join(format!("flight_{slot}.toml"))
                 }else{self.quicksave_path.clone()};
-                if cmd=="quicksave" || cmd=="save_slot" {self.save_slot(&path)?;return Ok(ok_msg("Saved"))}
-                self.load_slot(&path)?;return Ok(ok_msg("Loaded"))
+                if cmd=="quicksave" {self.quick_save()?; return Ok(ok_msg("Saved"))}
+                if cmd=="save_slot" {self.save_slot(&path)?;return Ok(ok_msg("Saved"))}
+                self.load_slot(&path)?;return Ok(ok_msg(&self.load_summary()))
             }
             "run_science" => {
                 if self.world.is_none() { return Err("No active flight world for science".into()); }
                 let (count, earned) = self.run_all_onboard_science_pub();
                 return Ok(format!("{{\"ok\":true,\"reports\":{},\"science_earned\":{},\"total_science\":{}}}", count, j_f64(earned), j_f64(self.career.science_points)));
             }
-            "plant_flag" => {
-                let world = self.world.as_mut().ok_or("No active flight world")?;
-                if !world.vessel.landed || world.vessel.destroyed { return Err("Must be landed intact to plant a surface flag".into()); }
-                let body = world.body().clone();
-                let dir_bf = (DQuat::from_rotation_y(-world.planet_rotation_rad()) * world.vessel.pos.normalize_or(DVec3::X)).normalize_or(DVec3::X);
-                let title = if args.is_empty() { format!("{} Site #{}", body.name, self.career.next_flag_id) } else { args.join(" ") };
-                let flag = self.career.plant_flag(&body.id, dir_bf.to_array(), (world.vessel.pos.length() - body.radius_m).max(0.0), &title, world.mission_time_s);
-                world.record_event(FlightEventKind::Touchdown, format!("Flag planted on {}: '{}'", body.name, flag.title));
-                self.save_career_pub(); self.toast_message = format!("Planted flag '{}' on {}!", flag.title, body.name);
-                return Ok(format!("{{\"ok\":true,\"flag_id\":{},\"title\":{}}}", flag.id, j_str(&flag.title)));
+            "plant_flag" | "eva_flag" => {
+                let id=self.place_flag(&args.join(" "))?;
+                return Ok(format!(r#"{{"ok":true,"flag_id":{id}}}"#))
             }
+            "continue" => {
+                self.continue_last(args.first().is_some_and(|a|a=="backup"))?;
+                return Ok(ok_msg(&self.load_summary()))
+            }
+            "analyze_samples" if !self.can_credit()=>return Err("Practice flight".into()),
             "teleport_orbit" => return self.cmd_teleport_orbit(args),
             "teleport_reentry" => return self.cmd_teleport_reentry(args),
             _ => {}
@@ -722,7 +742,7 @@ impl OrbitalSimApp {
             }
             "sample" => Ok(ok_msg(&world.collect_surface_sample()?)),
             "analyze_samples" => {let text=world.analyze_surface_samples(&mut self.career)?; self.save_career_pub();Ok(ok_msg(&text))}
-            "eva_flag" => {world.plant_eva_flag(&mut self.career, &args.join(" "))?;self.save_career_pub();Ok(ok_msg("Flag planted"))}
+
             "board" => Ok(ok_msg(&format!("Boarded #{}",world.board()?))),
             "undock" => Ok(ok_msg(&format!("Released #{}",world.undock()?))),
             "transfer_crew" => Ok(ok_msg(&world.transfer_crew(match args.first().map(String::as_str){Some("out")=>true,Some("in")=>false,_=>return Err("Use transfer_crew in|out".into())})?)),
@@ -754,6 +774,7 @@ impl OrbitalSimApp {
                 if cap > 0.0 { part.resources_m3.insert("ec".to_string(), cap); }
             }
         }
+        world.set_practice();
         world.clear_maneuver_node(); world.sas.set_mode(SasMode::Hold, n);
         world.last_atmo = sample_atmosphere(body.atmosphere.as_ref(), pos.length() - body.radius_m);
         world.orbit = KeplerianElements::from_state(pos, vel, body.mu_m3_s2, body.radius_m);
@@ -822,6 +843,110 @@ mod tests {
             assert!(!reply_is_ok(&app.execute_ctl_command(command, None).0));
             assert_eq!(app.hud_mode, 0);
         }
+    }
+
+    #[test]
+    fn blueprint_q11_unicode_duplicates_and_presets_survive_reload() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn command(app: &mut OrbitalSimApp, line: &str) -> String {
+            let (response, quit) = app.execute_ctl_command(line, None);
+            assert!(!quit && reply_is_ok(&response), "{line}: {response}");
+            response
+        }
+
+        fn save(app: &mut OrbitalSimApp, line: &str) -> String {
+            let reply = command(app, line);
+            let crate::hangar::BlueprintSource::User { id, name } = &app.hangar.source else {
+                panic!("unexpected source after {line}");
+            };
+            assert!(reply.contains(&j_str(id)) && reply.contains(&j_str(name)));
+            id.clone()
+        }
+
+        let root = std::env::var_os("ORBITAL_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data = root.join(format!("sim-app-q11-{}-{stamp}", std::process::id()));
+        fs::create_dir(&data).unwrap();
+        let src = test_data_dir();
+        fs::copy(src.join("resources.toml"), data.join("resources.toml")).unwrap();
+        for dir in ["bodies", "parts", "vessels"] {
+            fs::create_dir(data.join(dir)).unwrap();
+            for entry in fs::read_dir(src.join(dir)).unwrap() {
+                let entry = entry.unwrap();
+                if entry.path().extension().is_some_and(|s| s == "toml") {
+                    fs::copy(entry.path(), data.join(dir).join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        let preset = data.join("vessels/polyus_ix.toml");
+        let original = fs::read(&preset).unwrap();
+        let mut app = OrbitalSimApp::new_headless(data.clone(), StartupScene::Hangar).unwrap();
+        app.career.mode = CareerMode::Sandbox;
+        let preset_count = app.catalog.vessels.len();
+        command(&mut app, "vab_preset polyus_ix");
+        let count = app.hangar.blueprint.parts.len();
+        let polyus = save(&mut app, "vab_save Полюс");
+        app.catalog = app.catalog.reload().unwrap();
+        let mir = save(&mut app, "vab_save Мир");
+        command(&mut app, "vab_lift_root 1.5");
+        let copy = save(&mut app, "vab_save_as Мир");
+        assert_ne!(polyus, mir);
+        assert_ne!(mir, copy);
+        assert_ne!(polyus, copy);
+        assert_eq!(app.catalog.user_blueprint_ids().unwrap().len(), 3);
+        let list = command(&mut app, "vab_list");
+        for id in [&polyus, &mir, &copy] {
+            assert!(list.contains(&j_str(id)));
+        }
+        assert_eq!(list.matches("Мир").count(), 2);
+        // Same-title copies must retain independent geometry across actual restarts.
+        let root_y = |app: &OrbitalSimApp| {
+            app.hangar
+                .blueprint
+                .parts
+                .iter()
+                .find(|p| p.parent_uid.is_none())
+                .unwrap()
+                .local_offset[1]
+        };
+        let copy_y = root_y(&app);
+        drop(app);
+        let mut app = OrbitalSimApp::new_headless(data.clone(), StartupScene::Hangar).unwrap();
+        app.career.mode = CareerMode::Sandbox;
+        assert_eq!(app.catalog.vessels.len(), preset_count);
+        for (id, name) in [(&polyus, "Полюс"), (&mir, "Мир"), (&copy, "Мир")] {
+            let response = command(&mut app, &format!("vab_load {id}"));
+            assert!(response.contains(&j_str(name)));
+            assert_eq!(app.hangar.blueprint.name, name);
+            assert_eq!(app.hangar.blueprint.parts.len(), count);
+            assert_eq!(root_y(&app) == copy_y, id == &copy);
+        }
+        command(&mut app, "vab_undo");
+        assert_eq!(save(&mut app, "vab_save"), mir);
+        command(&mut app, "vab_redo");
+        assert_eq!(save(&mut app, "vab_save"), copy);
+        assert!(!reply_is_ok(
+            &app.execute_ctl_command("vab_load ../../vessels/polyus_ix", None)
+                .0
+        ));
+        assert_eq!(save(&mut app, "vab_save"), copy);
+        let broken = data.join(format!("saves/blueprints/{copy}.toml"));
+        fs::write(&broken, "bad [toml").unwrap();
+        assert!(!reply_is_ok(&app.execute_ctl_command("vab_save", None).0));
+        assert_eq!(fs::read_to_string(&broken).unwrap(), "bad [toml");
+        assert!(command(&mut app, "vab_list").contains("\"error\""));
+        command(&mut app, &format!("vab_load {polyus}"));
+        assert_eq!(app.hangar.blueprint.name, "Полюс");
+        assert_eq!(fs::read(&preset).unwrap(), original);
+        drop(app);
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

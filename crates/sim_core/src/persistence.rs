@@ -1,3 +1,6 @@
+mod migration;
+mod validation;
+
 use crate::craft::{DebrisBody, Vessel};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -34,6 +37,8 @@ fn default_max_temp_k() -> f64 {
 /// Complete serializable snapshot of a live `SimWorld` flight state (F5 Quicksave / F9 Quickload).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldSnapshot {
+    #[serde(default)]
+    pub practice: bool,
     #[serde(default)]
     pub checkpoint:Option<Box<LaunchCheckpoint>>,
     #[serde(default)]
@@ -110,6 +115,8 @@ pub struct LaunchCheckpoint {
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct FleetSave {
+    #[serde(default)]
+    pub active_is_booster: bool,
     pub active: u64,
     pub next: u64,
     pub target: Option<u64>,
@@ -120,14 +127,6 @@ pub struct FleetSave {
     pub warp_target: Option<f64>,
     #[serde(default)]
     pub physics: crate::world::PhysicsOptions,
-}
-
-fn valid_parts(v:&Vessel)->bool {
-    let mut ids=std::collections::HashSet::new();
-    (v.destroyed||!v.parts.is_empty()) && v.parts.iter().all(|p|
-        ids.insert(p.uid) && !p.part_id.is_empty() && p.temperature_k.is_finite() &&
-        p.resources_m3.values().all(|q|q.is_finite() && *q>=0.) && p.vessel_pos.is_finite() &&
-        p.local_rotation_deg.iter().all(|a|a.is_finite()))
 }
 
 impl WorldSnapshot {
@@ -146,83 +145,6 @@ impl WorldSnapshot {
         // Always recompute derived mass/inertia/drag properties cleanly after quickload.
         snap.vessel.mark_mass_dirty();
         Ok(snap)
-    }
-
-    /// Validate structural invariants of a snapshot (version, finite kinematics, body id).
-    pub fn validate(&self) -> Result<(), String> {
-        if let Some(cp)=&self.checkpoint {
-            for snap in cp.before.iter().chain(std::iter::once(&cp.after)){
-                if snap.checkpoint.is_some(){return Err("Nested launch checkpoint".into());}
-                snap.validate()?;
-            }
-        }
-        if let Some(f) = &self.fleet {
-            let mut ids = std::collections::HashSet::from([f.active]);
-            if f.active == 0 || f.next <= f.active || f.background.iter().any(|b|
-                !ids.insert(b.id) || b.id == 0 || b.id >= f.next || !b.vessel.pos.is_finite()
-                || !b.vessel.vel.is_finite() || !b.vessel.rot.is_finite() || b.body_id.is_empty()
-                || b.vessel.rot.length_squared()<1e-12 || !b.vessel.ang_vel.is_finite()
-                || !valid_parts(&b.vessel))
-                || f.target.is_some_and(|id| id == f.active || !ids.contains(&id))
-            { return Err("Invalid fleet IDs, target or orbital state".into()); }
-        } else if self.format_version == 2 {
-            return Err("Missing fleet in format 2".into());
-        }
-        if !matches!(self.format_version, 1 | SNAPSHOT_FORMAT_VERSION) {
-            return Err(format!(
-                "Unsupported quicksave format_version {} (expected {})",
-                self.format_version, SNAPSHOT_FORMAT_VERSION
-            ));
-        }
-        if !valid_parts(&self.vessel){return Err("Invalid vessel part state".into());}
-        if self.body_id.trim().is_empty() {
-            return Err("Quicksave body_id must not be empty".to_string());
-        }
-        if !self.mission_time_s.is_finite() || self.mission_time_s < 0.0 {
-            return Err(format!(
-                "Quicksave mission_time_s must be finite and non-negative, got {}",
-                self.mission_time_s
-            ));
-        }
-        if !self.saved_at_mission_time_s.is_finite() {
-            return Err("Quicksave saved_at_mission_time_s is not finite".to_string());
-        }
-        if !self.vessel.pos.is_finite() {
-            return Err("Quicksave vessel.pos contains non-finite coordinates".to_string());
-        }
-        if !self.vessel.vel.is_finite() {
-            return Err("Quicksave vessel.vel contains non-finite components".to_string());
-        }
-        if !self.vessel.ang_vel.is_finite() {
-            return Err("Quicksave vessel.ang_vel contains non-finite components".to_string());
-        }
-        if !self.vessel.rot.is_finite() || self.vessel.rot.length_squared() < 1e-12 {
-            return Err("Quicksave vessel.rot quaternion is invalid or degenerate".to_string());
-        }
-        if !self.sas_hold_dir.is_finite() {
-            return Err("Quicksave sas_hold_dir contains non-finite components".to_string());
-        }
-        if !self.maneuver_dv_rtn.iter().all(|v| v.is_finite()) {
-            return Err("Quicksave maneuver_dv_rtn contains non-finite values".to_string());
-        }
-        if let Some(t) = self.maneuver_burn_time_s {
-            if !t.is_finite() {
-                return Err("Quicksave maneuver_burn_time_s is not finite".to_string());
-            }
-        }
-        for d in &self.debris {
-            if !d.pos.is_finite()
-                || !d.vel.is_finite()
-                || !d.rot.is_finite()
-                || d.rot.length_squared() < 1e-12
-            {
-                return Err(format!(
-                    "Quicksave debris '{}' (id={}) has non-finite or degenerate kinematics",
-                    d.name, d.id
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Atomically write the TOML quicksave to `path` via a sibling temporary file and rename,
@@ -374,8 +296,10 @@ mod tests {
         vessel.throttle = 0.25;
 
         WorldSnapshot {
+            practice: false,
             checkpoint: None,
             fleet: Some(FleetSave {
+                active_is_booster: false,
                 active: 1, next: 2, target: None, runtime: Default::default(),
                 background: vec![], next_debris: 100, next_node: 2, warp_target: None, physics: Default::default(),
             }),

@@ -74,10 +74,10 @@ impl OrbitalSimApp {
             return;
         };
         prewarm_ground_track_map(world);
-        world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+
         let telem = world.telemetry();
         // P0-4: Compute AscentGuidance ONCE per frame and reuse it for both Navball & 2D Ascent Helper!
-        let guidance = compute_ascent_guidance(world, self.target_orbit_alt_m);
+        let guidance = compute_ascent_guidance(world, world.autopilot.target_orbit_alt_m);
         let atmo_max = world
             .body()
             .atmosphere
@@ -348,7 +348,7 @@ impl OrbitalSimApp {
                                     ui.label(egui::RichText::new("Target:").small().color(TEXT_MUTED));
                                     for km in TARGET_ORBIT_PRESETS_KM {
                                         let alt_m = km * 1000.0;
-                                        let selected = (self.target_orbit_alt_m - alt_m).abs() < 500.0;
+                                        let selected = (world.autopilot.target_orbit_alt_m - alt_m).abs() < 500.0;
                                         if ui
                                             .selectable_label(
                                                 selected,
@@ -358,7 +358,7 @@ impl OrbitalSimApp {
                                             )
                                             .clicked()
                                         {
-                                            self.target_orbit_alt_m = alt_m;
+
                                             world.autopilot.target_orbit_alt_m = alt_m;
                                             ui_clicked = true;
                                         }
@@ -379,7 +379,7 @@ impl OrbitalSimApp {
                                     ui,
                                     world,
                                     &guidance,
-                                    self.target_orbit_alt_m,
+                                    world.autopilot.target_orbit_alt_m,
                                     272.0,
                                 );
                             });
@@ -641,7 +641,7 @@ impl OrbitalSimApp {
                                     .min_size(Vec2::new(91.0, 26.0));
                                     if ui.add(ap_btn).clicked() {
                                         world.autopilot.enabled = !world.autopilot.enabled;
-                                        world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+
                                         if world.autopilot.enabled && world.vessel.landed {
                                             world.autopilot.reset();
                                         }

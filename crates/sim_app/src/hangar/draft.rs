@@ -1,5 +1,5 @@
 //! Crash recovery for the interactive workshop. Never overwrite an unreadable draft.
-use super::{DetachedSubtree, HangarState, ParkedSubtree};
+use super::{BlueprintSource, DetachedSubtree, HangarState, ParkedSubtree};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use sim_data::{GameCatalog, PartInstance, VesselBlueprint};
@@ -22,7 +22,9 @@ struct Park {
 #[derive(Serialize, Deserialize)]
 struct Draft {
     version: u32,
-    slug: String,
+    // Older v1 drafts only had a slug. Treat them as unsaved, never as a path.
+    #[serde(default)]
+    source: BlueprintSource,
     selection: Option<u64>,
     blueprint: VesselBlueprint,
     parked: Vec<Park>,
@@ -55,7 +57,7 @@ impl HangarState {
             .unwrap_or(&self.blueprint);
         Draft {
             version: 1,
-            slug: self.save_slug.clone(),
+            source: self.source.clone(),
             selection: self.selected_uid,
             blueprint: blueprint.clone(),
             parked,
@@ -119,7 +121,12 @@ impl HangarState {
         self.parked_subtrees = parked;
         self.blueprint = draft.blueprint;
         self.selected_uid = draft.selection;
-        self.save_slug = draft.slug;
+        self.source = match &draft.source {
+            BlueprintSource::User { id, name } if catalog.load_user_blueprint(id)
+                .is_ok_and(|bp| bp.name == *name) => draft.source,
+            BlueprintSource::Preset(key) if catalog.vessels.contains_key(key) => draft.source,
+            _ => BlueprintSource::Unsaved,
+        };
         self.ensure_valid_selection();
         self.undo_stack.clear();
         self.redo_stack.clear();

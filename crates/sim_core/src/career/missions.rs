@@ -86,7 +86,7 @@ impl Observation<'_> {
                     && !eva
                     && w.universe.target_vessel().is_some_and(|t| {
                         t.id != w.universe.active_vessel_id
-                            && t.runtime.eva_parent.is_none()
+                            && !t.runtime.service && t.runtime.eva_parent.is_none()
                             && t.body_id == self.body
                             && !t.vessel.destroyed
                             && t.vessel.pos.distance(w.vessel.pos) < c.threshold
@@ -120,7 +120,7 @@ impl CareerState {
 
     /// Check milestones against the currently piloted craft, once per frame.
     pub fn evaluate_flight(&mut self, world: &SimWorld) -> Vec<String> {
-        if world.vessel.destroyed {
+        if world.vessel.destroyed || !world.can_credit() {
             return Vec::new();
         }
         self.award(Observation {

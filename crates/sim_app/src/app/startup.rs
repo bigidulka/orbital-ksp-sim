@@ -204,6 +204,8 @@ impl OrbitalSimApp {
         self.was_airborne = !world.vessel.landed;
         self.mission_summary_open = false;
         self.mission_summary_dismissed = false;
+        world.set_practice();
+        self.checkpoint=None;
         self.world = Some(world);
         self.refresh_flight_dv_cache();
         Ok(())
