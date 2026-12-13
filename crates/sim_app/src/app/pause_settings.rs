@@ -36,19 +36,26 @@ pub enum PauseAction {
 
 /// Graphics, audio, and gameplay toggles edited inside [`draw_settings_modal`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(default)]
 pub struct UiSettingsState {
+    pub mode: super::quality::Mode,
+    pub target_fps: u16,
+    pub cap: u16,
     pub msaa_samples: i32, // 2 or 4
     pub shadows_enabled: bool,
     pub ssao_enabled: bool,
     pub bloom_scale: f32,
     pub audio_volume: f32,
     pub audio_muted: bool,
+    #[serde(skip)]
     pub career_mode: bool, // false = Sandbox, true = Career
 }
 
 impl Default for UiSettingsState {
     fn default() -> Self {
         Self {
+            mode:Default::default(),target_fps:120,cap:0,
             msaa_samples: 4,
             shadows_enabled: true,
             ssao_enabled: true,
@@ -246,6 +253,7 @@ fn toggle_chip(ui: &mut egui::Ui, label: &str, active: bool, accent: Color32) ->
 pub fn draw_settings_modal(
     ctx: &egui::Context,
     settings: &mut UiSettingsState,
+    label:&str,
 ) -> (bool, bool) {
     draw_modal_scrim(ctx, "ksp_settings_modal_scrim");
     let before = *settings;
@@ -283,6 +291,20 @@ pub fn draw_settings_modal(
 
                     // --- Graphics Section ---
                     section_card(ui, "GRAPHICS", KSP_ORANGE, |ui| {
+                        ui.horizontal(|ui|{
+                            use super::quality::Mode;
+                            for (mode,title) in [(Mode::Auto,"Авто"),(Mode::Native,"100%"),(Mode::Balanced,"Баланс"),(Mode::Fast,"Быстро"),(Mode::Minimum,"85%")]{
+                                ui.selectable_value(&mut settings.mode,mode,title);
+                            }
+                        });
+                        ui.horizontal(|ui|{
+                            ui.label("Цель");
+                            for fps in [60,120]{ui.selectable_value(&mut settings.target_fps,fps,fps.to_string());}
+                            ui.separator();
+                            ui.label("Лимит");
+                            for cap in [0,60,120]{ui.selectable_value(&mut settings.cap,cap,if cap==0 {"Нет".into()}else{cap.to_string()});}
+                        });
+                        ui.label(egui::RichText::new(label).size(12.).color(KSP_CYAN));
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Anti-Aliasing (MSAA)").color(TEXT_BRIGHT));
                             ui.with_layout(

@@ -779,6 +779,14 @@ pub struct GraphicsSettings {
     pub bloom_scale: f32,      // 0.0..=1.5 (default 1.0)
 }
 
+#[derive(Clone,Copy)]
+pub(crate) struct PassReadback {
+    pub frame:u64,
+    pub settings:GraphicsSettings,
+    pub viewport:[i32;2],
+    pub scene:[i32;2],
+    pub hdr:bool,
+}
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
@@ -821,6 +829,7 @@ pub struct GlSceneRenderer {
     line_vbo_cap: Cell<usize>,
     engine_light_override: Cell<Option<(Vec3, Vec3)>>,
     plasma_params: Cell<PlasmaRenderParams>,
+    pub(crate) last_passes:Cell<Option<PassReadback>>,
     graphics_settings: Cell<GraphicsSettings>,
 }
 
@@ -928,7 +937,7 @@ impl GlSceneRenderer {
                 line_vbo_cap: Cell::new(0),
                 engine_light_override: Cell::new(None),
                 plasma_params: Cell::new(PlasmaRenderParams::default()),
-                timers:PassTimers::new(gl),graphics_settings: Cell::new(GraphicsSettings::default()),
+                last_passes:Cell::new(None),timers:PassTimers::new(gl),graphics_settings: Cell::new(GraphicsSettings::default()),
             })
         }
     }
@@ -1640,6 +1649,19 @@ impl GlSceneRenderer {
             0.42 // crisp contact occlusion on rocket interstages & launchpad
         };
         let (near_plane, far_plane) = (scene.near_plane.max(0.05), scene.far_plane.max(10.0));
+        let viewport=[saved_frame.prev_viewport[2],saved_frame.prev_viewport[3]];
+        let hdr=saved_frame.hdr_active;
+        let scene_size=if hdr { self.post_fx.viewport_size().map(|(w,h)|[w,h]).unwrap_or(viewport) } else { viewport };
+        self.last_passes.set(Some(PassReadback{
+            frame:self.timers.frame_id(),
+            settings: GraphicsSettings{
+                render_scale: if hdr {settings.render_scale} else {1.},
+                msaa_samples: if hdr {self.post_fx.active_samples()}else{1},
+                shadows_enabled:shadow_active,
+                ssao_enabled:hdr && ssao_strength>0.,
+                bloom_scale:if hdr {bloom_scale}else{0.},
+            },viewport,scene:scene_size,hdr
+        }));
         self.timers.next(gl, frame_stats::POST);
         self.post_fx.end_hdr_and_composite(
             gl,

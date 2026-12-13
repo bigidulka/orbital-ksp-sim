@@ -240,6 +240,7 @@ impl OrbitalSimApp {
             .stroke(Stroke::new(1.0_f32, BEZEL_DARK))
             .inner_margin(egui::Margin::symmetric(8, 3));
 
+        let old_audio=(self.audio_muted,self.audio_volume);
         egui::TopBottomPanel::top("ksp_top_bar")
             .exact_height(36.0)
             .frame(frame)
@@ -452,5 +453,10 @@ impl OrbitalSimApp {
                     });
                 });
             });
+        if old_audio!=(self.audio_muted,self.audio_volume) {
+            self.ui_settings.audio_volume=self.audio_volume;
+            self.ui_settings.audio_muted=self.audio_muted;
+            self.persist_preferences();
+        }
     }
 }

@@ -11,6 +11,7 @@ mod profiles;
 mod slot_menu;
 mod clock;
 mod showcase;
+mod quality;
 mod top_bar;
 mod vab_ui;
 mod viewport;
@@ -117,6 +118,7 @@ pub struct OrbitalSimApp {
     pub(crate) demo: Option<showcase::Demo>,
     pub(crate) tour_return: Option<showcase::Demo>,
     pub(crate) perf: showcase::Perf,
+    pub(crate) layers:(bool,bool),
     show_controls: bool,
     pub(crate) catalog: Arc<GameCatalog>,
     pub(crate) data_dir: PathBuf,
@@ -231,11 +233,11 @@ impl OrbitalSimApp {
         let audio = AudioEngine::try_start();
         let mut career = Self::load_profile(&data_dir,None)?;
         career.sync_catalog(&catalog)?;
-        let mut ui_settings = pause_settings::UiSettingsState::default();
+        let mut ui_settings = pause_settings::UiSettingsState::load(&data_dir).unwrap_or_else(|e|{eprintln!("Preferences: {e}"); Default::default()});
         ui_settings.career_mode = career.mode == CareerMode::Career;
         let quicksave_path = profiles::quick(&data_dir,career.mode);
         let mut app = Self {
-            session_ui: Default::default(), checkpoint: None, demo:None, tour_return:None, perf:Default::default(), show_controls:false,
+            session_ui: Default::default(), checkpoint: None, demo:None, tour_return:None, perf:Default::default(), layers:(true,true), show_controls:false,
             catalog, data_dir, career, career_tab: career_ui::CareerTab::Science,
             show_career_drawer: false, show_subassemblies: false, subassembly_name_input: "Booster Stage".into(),
             pause_menu_open: false, settings_open: false, ui_settings, interplanetary_plan: None,
@@ -252,13 +254,14 @@ impl OrbitalSimApp {
             show_fleet_docking: false, target_orbit_alt_m: 135_000.0, map_focus_body_id: None,
             ordered_solar_bodies, cached_flight_dv: None, map_bg_orbit_cache: MapBgOrbitCache::default(),
             last_event_seq: 0, mission_summary_open: false, mission_summary_dismissed: false,
-            clock: clock::FlightClock::default(), was_airborne: false, quicksave_path, ctl_server, audio, audio_volume: 0.65, audio_muted: false,
+            clock: clock::FlightClock::default(), was_airborne: false, quicksave_path, ctl_server, audio, audio_volume: ui_settings.audio_volume, audio_muted: ui_settings.audio_muted,
             prev_active_engines: 0, prev_orbit_achieved: false, prev_stage_count: 0, hud_mode: 0, show_ground_track: false,
         };
         app.apply_startup_scene(startup)?;
         if gl.is_some() && startup == StartupScene::Hangar {
             if let Err(e)=app.hangar.enable_autosave(&app.catalog){app.toast_message=e;}
         }
+        app.perf.configure(&app.ui_settings,true);
         app.update_quality();
         Ok(app)
     }
@@ -582,7 +585,9 @@ impl OrbitalSimApp {
     }
 
     pub(crate) fn apply_ui_settings(&mut self) {
+        self.perf.configure(&self.ui_settings,false);
         self.update_quality();
+        self.persist_preferences();
         self.audio_volume = self.ui_settings.audio_volume;
         self.audio_muted = self.ui_settings.audio_muted;
         let new_mode = if self.ui_settings.career_mode { CareerMode::Career } else { CareerMode::Sandbox };
@@ -612,7 +617,8 @@ impl OrbitalSimApp {
             }
         }
         if self.settings_open {
-            let (changed, close_req) = pause_settings::draw_settings_modal(ctx, &mut self.ui_settings);
+            let label=self.quality_label();
+            let (changed, close_req) = pause_settings::draw_settings_modal(ctx, &mut self.ui_settings, &label);
             if changed { self.apply_ui_settings(); }
             if close_req { self.settings_open = false; self.audio.trigger(SoundEvent::UiClick); }
         }
@@ -621,6 +627,11 @@ impl OrbitalSimApp {
 
 impl eframe::App for OrbitalSimApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Optional pacing. It occurs outside all measured CPU / GPU passes.
+        if self.ui_settings.cap>0 {
+            let period=std::time::Duration::from_secs_f64(1./f64::from(self.ui_settings.cap));
+            if let Some(wait)=period.checked_sub(self.last_frame_instant.elapsed()){ std::thread::sleep(wait); }
+        }
         let now = Instant::now();
         let raw=(now-self.last_frame_instant).as_secs_f64();
         let was_tour=self.demo.is_some(); self.showcase_tick(ctx,raw);

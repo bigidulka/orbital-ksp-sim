@@ -64,6 +64,9 @@ pub struct SceneGeometry {
     pub solid_vertices: Vec<MeshVertex>,
     pub instanced_batches: Vec<PartInstanceBatch>,
     pub additive_vertices: Vec<MeshVertex>,
+    /// Active nozzle geometry only. Keep lighting, hull, RCS and plasma
+    /// identical when isolating hot emission for a paired render.
+    pub nozzle_range: std::ops::Range<usize>,
     pub line_vertices: Vec<LineVertex>,
     pub particles: Vec<SoftParticle>,
     pub quadtree_surface_verts: Vec<PlanetSurfaceVertex>,
@@ -96,6 +99,7 @@ impl Default for SceneGeometry {
             solid_vertices: Vec::new(),
             instanced_batches: Vec::new(),
             additive_vertices: Vec::new(),
+            nozzle_range:0..0,
             line_vertices: Vec::new(),
             particles: Vec::new(),
             quadtree_surface_verts: Vec::new(),
@@ -131,6 +135,7 @@ impl SceneGeometry {
             batch.instances.clear();
         }
         self.additive_vertices.clear();
+        self.nozzle_range=0..0;
         self.line_vertices.clear();
         self.particles.clear();
         self.quadtree_surface_verts.clear();
@@ -1379,6 +1384,7 @@ pub fn build_flight_scene_with_fx_into(
         0.0
     };
 
+    let nozzle_start=geo.additive_vertices.len();
     let mut active_nozzles: Vec<NozzleInput> = Vec::with_capacity(16);
     let mut flow = airflow::Flow::new(world, v_surface_l, spin, lag, reentry_intensity, plasma_color);
     let flowing = in_air && flow.active();
@@ -1417,6 +1423,7 @@ pub fn build_flight_scene_with_fx_into(
             pose,
         );
     }
+    geo.nozzle_range=nozzle_start..geo.additive_vertices.len();
     if !active_is_eva {
         let start = geo.solid_vertices.len();
         append_integrated_solar(&mut geo.solid_vertices, &world.vessel, vessel_mat, pose.solar);

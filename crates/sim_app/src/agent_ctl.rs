@@ -264,7 +264,33 @@ impl OrbitalSimApp {
                     _ => Err("Usage: hud <full|minimal|cinematic>".into()),
                 }
             }
-            "quality" => self.perf.quality(args.first().map(String::as_str).unwrap_or("auto")).map(|()| {self.update_quality();self.perf.report()}),
+            "layers" => (||{
+                let layer=args.first().ok_or("Usage: layers both|hot|steam|off")?;
+                self.layers=match layer.as_str(){
+                    "both"=>(true,true), "hot"=>(true,false), "steam"=>(false,true), "off"=>(false,false),
+                    _=>return Err("Use layers both|hot|steam|off".into()),
+                };
+                Ok(ok_msg(layer))
+            })(),
+            "quality" => self.set_quality(args.first().map(String::as_str).unwrap_or("auto")),
+            "pacing" => (||{
+                let target=parse_u64(args,0,"target FPS")?;
+                let cap=parse_u64(args,1,"limit FPS")?;
+                if !(30..=360).contains(&target) || (cap!=0 && !(30..=360).contains(&cap)){return Err("Use pacing <30..360> <0|30..360>".into())}
+                self.ui_settings.target_fps=target as u16;
+                self.ui_settings.cap=cap as u16;
+                self.apply_ui_settings();
+                Ok(ok_msg("Frame pacing applied"))
+            })(),
+            "sound" => (||{
+                let muted=parse_bool(args.first().ok_or("Usage: sound <muted> <volume>")?,None)?;
+                let vol=parse_f64(args,1,"Volume")?;
+                if !(0.0..=1.0).contains(&vol){return Err("Volume must be 0..1".into())}
+                self.ui_settings.audio_muted=muted;
+                self.ui_settings.audio_volume=vol as f32;
+                self.apply_ui_settings();
+                Ok(ok_msg("Sound applied"))
+            })(),
             "benchmark" => {
                 match args.first().map(String::as_str).unwrap_or("report"){
                     "start"=>{self.perf.start_recording();Ok(self.perf.report())},
@@ -362,10 +388,10 @@ impl OrbitalSimApp {
         let done = self.career.contracts.iter().filter(|c| c.completed).count();
         let _ = write!(
             out,
-            "\"career\":{{\"mode\":{},\"science\":{},\"funds\":{},\"contracts_done\":{},\"contracts_total\":{},\"flags_count\":{}}},\"graphics\":{{\"msaa\":{},\"shadows\":{},\"ssao\":{},\"bloom\":{}}},\"toast\":{}}}",
+            "\"career\":{{\"mode\":{},\"science\":{},\"funds\":{},\"contracts_done\":{},\"contracts_total\":{},\"flags_count\":{}}},\"graphics\":{{\"msaa\":{},\"shadows\":{},\"ssao\":{},\"bloom\":{}}},\"display\":{},\"toast\":{}}}",
             j_str(mode_s), j_f64(self.career.science_points), j_f64(self.career.funds), done, self.career.contracts.len(), self.career.flags.len(),
             self.ui_settings.msaa_samples, self.ui_settings.shadows_enabled, self.ui_settings.ssao_enabled,
-            j_f64(self.ui_settings.bloom_scale as f64), j_str(&self.toast_message),
+            j_f64(self.ui_settings.bloom_scale as f64), self.display_state(), j_str(&self.toast_message),
         );
         out
     }
@@ -426,10 +452,14 @@ impl OrbitalSimApp {
                 if args.len() < 4 { return Err("Usage: graphics <msaa_2_or_4> <shadows_0_or_1> <ssao_0_or_1> <bloom_f32>".into()); }
                 let msaa = parse_u64(args, 0, "msaa")? as i32;
                 if msaa != 2 && msaa != 4 { return Err(format!("msaa must be 2 or 4, got {msaa}")); }
-                self.ui_settings.msaa_samples = msaa;
-                self.ui_settings.shadows_enabled = parse_bool(&args[1], None)?;
-                self.ui_settings.ssao_enabled = parse_bool(&args[2], None)?;
-                self.ui_settings.bloom_scale = (parse_f64(args, 3, "bloom_f32")? as f32).clamp(0.0, 3.0);
+                let shadows=parse_bool(&args[1],None)?;
+                let ssao=parse_bool(&args[2],None)?;
+                let bloom=parse_f64(args, 3, "bloom_f32")?;
+                if !bloom.is_finite(){return Err("Invalid bloom".into())}
+                self.ui_settings.msaa_samples=msaa;
+                self.ui_settings.shadows_enabled=shadows;
+                self.ui_settings.ssao_enabled=ssao;
+                self.ui_settings.bloom_scale=(bloom as f32).clamp(0.0,1.5);
                 self.apply_ui_settings();
                 Ok(ok_msg("Graphics settings applied"))
             }

@@ -29,13 +29,13 @@ def sha(path):
 
 
 @contextmanager
-def private_display():
+def private_display(geometry='1490x945'):
     # A nested X server isolates real input from the owner's desktop.
     import os
     import select
     r, w = os.pipe()
     prior = os.environ.get('DISPLAY')
-    x = sp.Popen(['Xwayland','-displayfd',str(w),'-geometry','1490x945',
+    x = sp.Popen(['Xwayland','-displayfd',str(w),'-geometry',geometry,
                           '-nolisten','tcp','-noreset'],pass_fds=[w])
     os.close(w)
     try:

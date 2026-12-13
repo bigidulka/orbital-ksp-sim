@@ -30,8 +30,12 @@ const CUTS: [(f32, &str); 9] = [
 
 #[derive(Default)]
 pub(crate) struct Perf {
-    level: u8,
-    fixed: bool,
+    pub(super) level: u8,
+    mode: super::quality::Mode,
+    target: u16,
+    pub(super) cost_us: f64,
+    pressure: f64,
+    last_gpu: u64,
     fast: f64,
     slow: f64,
     stats: crate::renderer::frame_stats::FrameStats,
@@ -47,48 +51,85 @@ impl Perf {
     pub fn scale(&self) -> f32 {
         [1., 1., 1., 1., 1., 0.95, 0.9, 0.85][self.level as usize]
     }
-    pub fn quality(&mut self, mode: &str) -> Result<(), String> {
-        self.level = match mode {
-            "auto" | "native" => 0,
-            "fast" => 4,
-            "balanced" => 2,
-            "85" => 7,
-            _ => return Err("Use quality auto|native|balanced|fast|85".into()),
-        };
-        self.fixed = mode != "auto";
-        self.fast = 0.;
-        self.slow = 0.;
-        Ok(())
+    pub(super) fn configure(&mut self, s: &super::pause_settings::UiSettingsState, reset: bool) {
+        if reset || self.mode != s.mode || self.target != s.target_fps {
+            // Changing the budget restarts the counters, never jump back
+            // to full resolution while an overloaded renderer catches up.
+            if reset || self.mode != s.mode {
+                self.level = s.mode.level();
+            }
+            self.mode = s.mode;
+            self.target = s.target_fps;
+            self.pressure = 1.;
+            self.fast = 0.;
+            self.slow = 0.;
+        }
     }
-    fn observe(&mut self, dt: f64) -> bool {
-        if self.fixed {
+    pub(super) fn reason(&self) -> &'static str {
+        if self.mode != super::quality::Mode::Auto {
+            "фиксировано"
+        } else if self.level == 0 {
+            "полное качество"
+        } else if self.fast > 0. {
+            "возврат деталей"
+        } else if self.level == 7 {
+            "предел 85%"
+        } else {
+            "нагрузка кадра"
+        }
+    }
+    fn observe(&mut self, wall: f64, cpu: f64, gpu: Option<(u64, [f64; 5])>) -> bool {
+        // Never feed presentation time into the workload estimate. Wall time
+        // only governs hysteresis. Do not reuse stale asynchronous GPU replies.
+        let gpu = gpu.filter(|(id, _)| *id > self.last_gpu);
+        if let Some((id, _)) = gpu {
+            self.last_gpu = id;
+        }
+        self.cost_us = cpu.max(gpu.map_or(0., |(_, parts)| parts.iter().sum::<f64>()));
+        if self.mode != super::quality::Mode::Auto {
             return false;
         }
-        // Accumulate sustained load, tolerate an occasional missed present.
-        self.slow = (self.slow
-            + if dt > 0.00855 {
-                dt.min(0.1)
+        let budget = 1e6 / f64::from(self.target.max(1));
+        let dt = wall.clamp(0., 0.05);
+        // Filter isolated stalls (shader upload, screenshots, window resize)
+        // without counting absent GPU replies as idle samples.
+        if gpu.is_none() && self.last_gpu != 0 && cpu <= budget {
+            return false;
+        }
+        let fraction = (self.cost_us / budget).min(2.);
+        self.pressure += (fraction - self.pressure) * (1. - (-dt / 0.18).exp());
+        if self.pressure > 1.05 {
+            self.slow += dt;
+            self.fast = (self.fast - 2. * dt).max(0.);
+        } else {
+            self.slow = (self.slow - 2. * dt).max(0.);
+            self.fast = if self.pressure < 0.78 {
+                self.fast + dt
             } else {
-                -dt * 0.25
-            })
-        .max(0.);
-        self.fast = (self.fast + if dt < 0.00785 { dt } else { -dt * 0.5 }).max(0.);
+                (self.fast - 2. * dt).max(0.)
+            };
+        }
         let old = self.level;
         if self.slow >= 0.5 {
             self.level = (self.level + 1).min(7);
-            self.slow = 0.;
             self.fast = 0.;
-        }
-        if self.fast >= 3. {
+            self.slow = 0.;
+        } else if self.fast >= 3. {
             self.level = self.level.saturating_sub(1);
             self.fast = 0.;
             self.slow = 0.;
         }
-        self.level != old
+        old != self.level
     }
-    pub fn frame_id(&self) -> u64 { self.stats.id() }
-    pub fn start_recording(&mut self) { self.stats.start(); }
-    pub fn stop_recording(&mut self) { self.stats.stop(); }
+    pub fn frame_id(&self) -> u64 {
+        self.stats.id()
+    }
+    pub fn start_recording(&mut self) {
+        self.stats.start();
+    }
+    pub fn stop_recording(&mut self) {
+        self.stats.stop();
+    }
     pub fn report(&self) -> String {
         self.stats.report(self.level, self.scale())
     }
@@ -105,7 +146,7 @@ impl OrbitalSimApp {
                     msaa_samples: if l >= 4 {
                         1
                     } else if l >= 3 {
-                        2
+                        self.ui_settings.msaa_samples.min(2)
                     } else {
                         self.ui_settings.msaa_samples
                     },
@@ -392,16 +433,25 @@ impl OrbitalSimApp {
         }
         let perf = &mut self.perf;
         let frame_scale = perf.scale();
-        perf.stats.close_previous(dt, [perf.simulation_us, perf.preparation_us, perf.gui_us],
-            perf.level, frame_scale, perf.batches, perf.terrain_triangles);
+        perf.stats.close_previous(
+            dt,
+            [perf.simulation_us, perf.preparation_us, perf.gui_us],
+            perf.level,
+            frame_scale,
+            perf.batches,
+            perf.terrain_triangles,
+        );
+        let mut cpu = perf.simulation_us + perf.preparation_us + perf.gui_us;
+        let mut gpu = None;
         perf.simulation_us = 0.; // no stale physics time on pause or in the VAB
         if let Ok(g) = self.gl_renderer.try_lock() {
             if let Some(r) = g.as_ref() {
-                perf.stats.collect(r);
+                cpu += perf.stats.collect(r);
+                gpu = r.gpu_sample();
                 perf.gpu_us = r.gpu_us();
             }
         }
-        if self.perf.observe(dt) {
+        if self.perf.observe(dt, cpu, gpu) {
             self.update_quality();
         }
         if self.perf.capture.is_some() {
@@ -497,5 +547,69 @@ impl OrbitalSimApp {
         if let Some(choice) = take {
             self.end_demo(choice);
         }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+    #[test]
+    fn presentation_wait_never_buys_lower_quality() {
+        let mut p = Perf::default();
+        p.configure(&Default::default(), true);
+        for hz in [60., 120., 410.] {
+            for i in 1..=800 {
+                assert!(!p.observe(1. / hz, 800., Some((i, [110.; 5]))));
+                assert_eq!(p.level, 0);
+            }
+            p.last_gpu = 0;
+        }
+    }
+    #[test]
+    fn repeated_answer_and_short_spike_do_not_cause_a_step() {
+        let mut p = Perf::default();
+        p.configure(&Default::default(), true);
+        for _ in 0..180 {
+            assert!(!p.observe(1. / 60., 800., Some((1, [5000.; 5]))));
+        }
+        assert_eq!(p.level, 0);
+    }
+    #[test]
+    fn sustained_load_degrades_then_delayed_recovery_restores_native() {
+        let mut p = Perf::default();
+        p.configure(&Default::default(), true);
+        for i in 1..=720 {
+            p.observe(1. / 120., 900., Some((i, [3000.; 5])));
+            assert!(p.scale() >= 0.85);
+        }
+        assert_eq!(p.scale(), 0.85);
+        p.configure(
+            &super::super::pause_settings::UiSettingsState {
+                target_fps: 60,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(p.level, 7);
+        for i in 721..950 {
+            p.observe(1. / 120., 900., Some((i, [400.; 5])));
+        }
+        assert_eq!(p.scale(), 0.85);
+        for i in 950..3800 {
+            p.observe(1. / 120., 900., Some((i, [400.; 5])));
+        }
+        assert_eq!(p.level, 0);
+        p.configure(&Default::default(), false);
+        for _ in 0..100 {
+            p.observe(1. / 60., 18_000., None);
+        }
+        assert!(p.level > 0);
+        let mut s = super::super::pause_settings::UiSettingsState::default();
+        s.mode = super::super::quality::Mode::Native;
+        p.configure(&s, false);
+        for _ in 0..200 {
+            p.observe(1. / 60., 20_000., None);
+        }
+        assert_eq!(p.level, 0);
     }
 }

@@ -66,6 +66,9 @@ impl PassTimers {
         self.latest.get()
     }
 
+    pub(super) fn frame_id(&self) -> u64 {
+        self.frame.get()
+    }
     pub(super) fn set_frame_id(&self, id: u64) {
         self.frame.set(id);
     }
@@ -249,10 +252,15 @@ impl FrameStats {
         row.gpu = e.status;
     }
 
-    pub(crate) fn collect(&mut self, renderer: &super::GlSceneRenderer) {
+    pub(crate) fn collect(&mut self, renderer: &super::GlSceneRenderer) -> f64 {
+        let mut upload = 0.;
         for event in renderer.timers.events.borrow_mut().drain(..) {
+            if let Some(t) = event.cpu_upload {
+                upload = t;
+            }
             self.accept(event);
         }
+        upload
     }
 
     pub(crate) fn report(&self, level: u8, scale: f32) -> String {

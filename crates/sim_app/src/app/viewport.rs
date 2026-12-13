@@ -256,6 +256,14 @@ impl OrbitalSimApp {
                                     dt_fx,
                                     &mut geo_guard,
                                 );
+                                // Apply masks after the solver, never suppress emission or advance MET.
+                                if !self.layers.0 {
+                                    let jets=geo_guard.nozzle_range.clone();
+                                    geo_guard.additive_vertices.drain(jets);
+                                }
+                                if !self.layers.1 {
+                                    geo_guard.particles.retain(|p| p.params[3]!=crate::particles_gfx::PARTICLE_KIND_SMOKE);
+                                }
                                 append_surface_flags(&mut geo_guard, world, &self.career.flags);
                                 build_flight_planet_params(world, world.mission_time_s)
                             } else {

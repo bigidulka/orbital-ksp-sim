@@ -1536,6 +1536,9 @@ impl PostFxPipeline {
 
     /// Return the active offscreen HDR viewport dimensions `(width, height)` in pixels, if allocated.
     #[allow(dead_code)]
+    pub fn active_samples(&self) -> i32 {
+        self.targets.borrow().as_ref().and_then(|x|x.msaa.as_ref().map(|m|m.samples)).unwrap_or(1)
+    }
     pub fn viewport_size(&self) -> Option<(i32, i32)> {
         self.targets
             .borrow()
