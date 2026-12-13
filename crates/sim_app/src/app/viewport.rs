@@ -244,8 +244,9 @@ impl OrbitalSimApp {
                                     self.last_real_dt_s
                                 };
                                 let dt_fx = self.fx_solver.flight_dt(world, dt_fx);
-                                // The jet, sparks and particle shader share the simulation clock.
-                                let flight_time = (world.mission_time_s % 4096.) as f32;
+                                // Centiradian harmonics share a period. Drift and noise use
+                                // the full epoch, never the reduced oscillator clock.
+                                let flight_time = crate::renderer::oscillator_time(world.mission_time_s);
                                 build_flight_scene_with_fx_into(
                                     world,
                                     &self.flight_cam,
@@ -256,7 +257,7 @@ impl OrbitalSimApp {
                                     &mut geo_guard,
                                 );
                                 append_surface_flags(&mut geo_guard, world, &self.career.flags);
-                                build_flight_planet_params(world, flight_time)
+                                build_flight_planet_params(world, world.mission_time_s)
                             } else {
                                 geo_guard.clear();
                                 PlanetRenderParams::default()
@@ -277,7 +278,7 @@ impl OrbitalSimApp {
                                     );
                                 });
                                 map_vp = geo_guard.view_proj;
-                                build_map_planet_params_focused(world, self.anim_time_s, &focus_id)
+                                build_map_planet_params_focused(world, world.mission_time_s, &focus_id)
                             } else {
                                 geo_guard.clear();
                                 PlanetRenderParams::default()
@@ -299,6 +300,7 @@ impl OrbitalSimApp {
 
                 // 4. Schedule OpenGL paint callback reading directly from `Arc<Mutex<SceneGeometry>>`
                 let renderer_arc = self.gl_renderer.clone();
+                let frame_id = self.perf.frame_id();
                 let catalog_arc = self.catalog.clone();
                 let geo_arc = self.reusable_geo.clone();
                 let cb = egui::PaintCallback {
@@ -309,6 +311,8 @@ impl OrbitalSimApp {
                                 (renderer_arc.lock(), geo_arc.lock())
                             {
                                 if let Some(renderer) = r_guard.as_ref() {
+                                    renderer.set_frame_id(frame_id);
+                                    renderer.begin_upload(painter.gl());
                                     renderer.prepare_instanced_meshes(
                                         painter.gl(),
                                         &g_guard,

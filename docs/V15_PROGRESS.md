@@ -14,8 +14,8 @@
 | A08 | flags · Q4, суша, вода, кабина и зонд, оплата флага при EVA в отдельном тестовом контракте | Проверено |
 | B01 | scene.json в двух окнах, хеши мира и схемы, свет и события, исключение учебного полёта в isolated | Проверено |
 | B02 | Q5, verify_v15.py parity, 555 отдельных шагов, одна команда, два окна, пролёт через условия контракта | Проверено |
-| B03 | Q6, 4096 и 8192 с, облака и волны | В работе |
-| B04 | Статистика отдельных проходов в двух порядках | В работе |
+| B03 | Q6, 4096 и 8192 с, облака и волны. См. *-clock.json, *-cloud.png | Проверено |
+| B04 | Статистика отдельных проходов в двух порядках, passes.json | Проверено |
 | B05 | Вертикальная синхронизация, лимиты кадров, нагрузка | В работе |
 | B06 | Выбранное и фактическое качество, перезапуск | В работе |
 | B07 | Парный захват и отрицательные проверки | В работе |
@@ -26,6 +26,7 @@
 
 ```bash
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
+nice -n 10 ionice -c 3 python3 scripts/verify_frame_clock.py "$S/frames"
 nice -n 10 ionice -c 3 python3 scripts/verify_saves.py "$S/saves" --old-fleet "$S/before/old-burn/data/saves/flight_end.toml"
 nice -n 10 ionice -c 3 python3 scripts/verify_v15.py "$S/current" parity
 nice -n 10 ionice -c 3 python3 scripts/verify_v15.py "$S/current" rockets --before "$S/before/rockets/telemetry.json"

@@ -6,6 +6,7 @@ mod mesh;
 mod render;
 
 pub use render::PlanetGfx;
+pub(crate) use render::wave_phases;
 pub(crate) use bake::{set_atlas_source, surface_key};
 
 use crate::quadtree_planet::{latest_surface_shading_frame, SurfaceShadingFrame};
@@ -163,7 +164,7 @@ pub struct PlanetRenderParams {
     pub rotation_rad: f32,    // planet spin angle around +Y (encoded in body_basis)
     pub body_basis: Mat3,     // orthonormal transform from planet body-fixed texture space -> render space
     pub sun_dir: Vec3,        // unit vector toward Sun in render space
-    pub time_s: f32,          // elapsed seconds for slow cloud drift
+    pub time_s: f64,          // elapsed seconds for slow cloud drift
     pub altitude_norm: f32,   // 0.0 on launchpad .. 1.0 in deep space (blends sky dome & star visibility!)
     pub draw_stars: bool,     // true in Flight & Map, false in Hangar
     pub is_map_mode: bool,    // true in 3D Orbital Map for ALL 11 bodies (even when enabled == false)
@@ -220,7 +221,7 @@ const NEIGHBOR_SKY_DISTANCE: f32 = 1.0e6;
 /// Smallest drawn angular radius (~1.5 px at 2720x1680): far planets stay crisp star-like discs.
 const NEIGHBOR_MIN_ANGULAR_RADIUS: f32 = 9.0e-4;
 /// Slow visual spin of neighbour bodies around the shared polar axis (rad / s of render time).
-const NEIGHBOR_SPIN_RAD_PER_S: f32 = 0.0012;
+const NEIGHBOR_SPIN_RAD_PER_S: f64 = 0.0012;
 
 /// Map one `NeighborBodyRender` to sphere parameters at `NEIGHBOR_SKY_DISTANCE` that subtend exactly
 /// its apparent angular radius. `sky_frame` is the inertial render frame (polar axis = +Y column)
@@ -230,7 +231,7 @@ pub(super) fn neighbor_render_params(
     n: &NeighborBodyRender,
     camera_pos: Vec3,
     sun_dir: Vec3,
-    time_s: f32,
+    time_s: f64,
     sky_frame: Mat3,
 ) -> Option<PlanetRenderParams> {
     let dir = n.dir.try_normalize()?;
@@ -239,7 +240,8 @@ pub(super) fn neighbor_render_params(
     }
     let ang = n.angular_radius.clamp(NEIGHBOR_MIN_ANGULAR_RADIUS, 1.35);
     let radius = NEIGHBOR_SKY_DISTANCE * ang.sin();
-    let spin = time_s * NEIGHBOR_SPIN_RAD_PER_S + n.body_style as f32 * 1.7;
+    let spin = (time_s * NEIGHBOR_SPIN_RAD_PER_S).rem_euclid(std::f64::consts::TAU) as f32
+        + n.body_style as f32 * 1.7;
     Some(PlanetRenderParams {
         pad_dir: Vec3::X,
         enabled: true,
@@ -278,7 +280,7 @@ impl PlanetGfx {
         view_proj: Mat4,
         camera_pos: Vec3,
         sun_dir: Vec3,
-        time_s: f32,
+        time_s: f64,
         neighbors: &[NeighborBodyRender],
     ) {
         use glow::HasContext;
@@ -398,6 +400,7 @@ impl StarUniforms {
 }
 
 pub(super) struct EarthUniforms {
+    pub orbit_phase: Option<glow::UniformLocation>,
     pub view_proj: Option<glow::UniformLocation>,
     pub planet_center: Option<glow::UniformLocation>,
     pub radius: Option<glow::UniformLocation>,
@@ -431,6 +434,7 @@ impl EarthUniforms {
             aux_tex: gl.get_uniform_location(p, "u_aux_tex"),
             atlas: gl.get_uniform_location(p, "u_atlas"),
             atlas_ready: gl.get_uniform_location(p, "u_atlas_ready"),
+            orbit_phase: gl.get_uniform_location(p, "u_orbit_phase"),
             planet_seed: gl.get_uniform_location(p, "u_planet_seed"),
             camera_pos: gl.get_uniform_location(p, "u_camera_pos"),
             sun_dir: gl.get_uniform_location(p, "u_sun_dir"),
@@ -550,6 +554,8 @@ impl RingUniforms {
 }
 
 pub(super) struct PlanetSurfaceUniforms {
+    pub wave_phase: Option<glow::UniformLocation>,
+    pub chop_phase: Option<glow::UniformLocation>,
     pub view_proj: Option<glow::UniformLocation>,
     pub light_vp: Option<glow::UniformLocation>,
     pub planet_center: Option<glow::UniformLocation>,
@@ -600,6 +606,8 @@ impl PlanetSurfaceUniforms {
             lattice_lo: gl.get_uniform_location(p, "u_lattice_lo"),
             planet_seed: gl.get_uniform_location(p, "u_planet_seed"),
             pad_dir: gl.get_uniform_location(p, "u_pad_dir"),
+            wave_phase: gl.get_uniform_location(p, "u_wave_phase"),
+            chop_phase: gl.get_uniform_location(p, "u_chop_phase"),
         }
     }
 }

@@ -267,12 +267,13 @@ impl OrbitalSimApp {
             "quality" => self.perf.quality(args.first().map(String::as_str).unwrap_or("auto")).map(|()| {self.update_quality();self.perf.report()}),
             "benchmark" => {
                 match args.first().map(String::as_str).unwrap_or("report"){
-                    "start"=>{self.perf.frames.clear();self.perf.recording=true;Ok(self.perf.report())},
-                    "stop"=>{self.perf.recording=false;Ok(self.perf.report())},
+                    "start"=>{self.perf.start_recording();Ok(self.perf.report())},
+                    "stop"=>{self.perf.stop_recording();Ok(self.perf.report())},
                     "report"=>Ok(self.perf.report()),
                     _=>Err("Use benchmark start|stop|report".into())
                 }
             },
+            "clock_probe" => self.clock_probe(),
             "state" => Ok(self.build_state_json()),
             "quit" => { self.session_ui.confirmed=true; quit = true; if let Some(c) = ctx { c.send_viewport_cmd(egui::ViewportCommand::Close); } Ok(ok_msg("Closing sim_app")) }
             "scene" | "start_scene" | "pause" | "pause_menu" | "settings" | "cam" | "map_focus" | "graphics" => self.dispatch_ui_cmd(&cmd, args),
@@ -283,6 +284,33 @@ impl OrbitalSimApp {
             _ => self.dispatch_flight_cmd(&cmd, args),
         };
         match res { Ok(json) => (json, quit), Err(e) => (err_msg(&e), false) }
+    }
+
+    /// Project the actual particles submitted for the preceding paused frame.
+    /// No simulated steps, synthetic markers, or readback from a GPU buffer.
+    fn clock_probe(&self) -> Result<String, String> {
+        if self.scene != AppScene::Flight || !self.flight_paused || self.ctl_server.is_none() {
+            return Err("clock_probe requires a paused live flight".into());
+        }
+        let t = self.world.as_ref().ok_or("No flight")?.mission_time_s;
+        let phases = crate::renderer::planet_gfx::wave_phases(t);
+        let scene = self.reusable_geo.lock().map_err(|_| "Scene unavailable")?;
+        let mut out = format!(r#"{{"ok":true,"met_s":{t},"wave_phase_rad":{phases:?},"clouds":["#);
+        let mut comma = "";
+        for (i,p) in scene.particles.iter()
+            .filter(|p| p.params[3] == crate::particles_gfx::PARTICLE_KIND_CLOUD).enumerate()
+        {
+            let clip = scene.view_proj * glam::Vec3::from_array(p.pos).extend(1.);
+            if !clip.is_finite() || clip.w <= 0. { continue; }
+            let u = 0.5 + 0.5 * clip.x / clip.w;
+            let v = 0.5 - 0.5 * clip.y / clip.w;
+            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) { continue; }
+            let radius = scene.view_proj.row(1).truncate().length() * p.radius * 0.5 / clip.w;
+            write!(out, r#"{comma}{{"id":{i},"seed":{},"uv":[{u},{v}],"radius_v":{radius}}}"#, p.params[0]).unwrap();
+            comma = ",";
+        }
+        out.push_str("]}");
+        Ok(out)
     }
 
     /// Full structured single-line JSON `state` snapshot.

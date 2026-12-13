@@ -310,7 +310,7 @@ impl PlanetGfx {
             u_vec3(gl, &su.local_up, local_up);
             u_f32(gl, &su.altitude_norm, alt);
             u_f32(gl, &su.planet_enabled, if planet.enabled { 1.0 } else { 0.0 });
-            u_f32(gl, &su.time_s, planet.time_s);
+            u_f32(gl, &su.time_s, drift(planet.time_s, 32768.).0);
             u_rgb(gl, &su.atmo_tint, planet.atmo_tint);
             u_f32(gl, &su.atmo_strength, if has_atmo { 1.0 } else { 0.0 });
             gl.bind_vertex_array(Some(self.sky_vao));
@@ -339,7 +339,7 @@ impl PlanetGfx {
                     gl.use_program(Some(self.star_program));
                     let stu = &self.star_uniforms;
                     u_mat4(gl, &stu.view_proj, &vp);
-                    u_f32(gl, &stu.time_s, planet.time_s);
+                    u_f32(gl, &stu.time_s, crate::renderer::oscillator_time(planet.time_s));
                     u_f32(gl, &stu.star_vis, star_vis);
                     u_f32(gl, &stu.twinkle_amt, (1.0 - alt).clamp(0.0, 1.0));
 
@@ -443,7 +443,12 @@ impl PlanetGfx {
             u_mat3(gl, &eu.body_basis, &basis);
             u_vec3(gl, &eu.camera_pos, camera_pos);
             u_vec3(gl, &eu.sun_dir, sun_dir);
-            u_f32(gl, &eu.time_s, planet.time_s);
+            let t = planet.time_s;
+            u_f32(gl, &eu.time_s, drift(t, 32768.).0);
+            gl.uniform_4_f32(eu.orbit_phase.as_ref(),
+                (t * 0.0022).rem_euclid(1.) as f32,
+                (t * 0.035).rem_euclid(5. * std::f64::consts::TAU) as f32,
+                crate::renderer::phase(t, 0.010), crate::renderer::phase(t, 0.018));
             u_f32(gl, &eu.atmo_strength, if has_atmo { 1.0 } else { 0.0 });
             u_i32(gl, &eu.body_style, planet.body_style as i32);
             u_rgb(gl, &eu.primary_col, planet.primary_color);
@@ -540,7 +545,7 @@ impl PlanetGfx {
         u_f32(gl, &tu.alt_m, alt_m);
         u_vec3(gl, &tu.camera_pos, camera_pos);
         u_vec3(gl, &tu.sun_dir, sun_dir);
-        u_f32(gl, &tu.time_s, planet.time_s);
+        u_f32(gl, &tu.time_s, planet.time_s as f32);
         u_f32(gl, &tu.fade_alpha, fade_alpha);
         u_vec3(gl, &tu.engine_light_pos, self.engine_light_pos.get());
         u_vec3(gl, &tu.engine_light_col, self.engine_light_col.get());
@@ -589,7 +594,7 @@ impl PlanetGfx {
             u_f32(gl, &au.altitude_norm, planet.altitude_norm.clamp(0.0, 1.0));
             u_rgb(gl, &au.atmo_tint, planet.atmo_tint);
             u_mat3(gl, &au.body_basis, &planet.body_basis.to_cols_array());
-            u_f32(gl, &au.time_s, planet.time_s);
+            u_f32(gl, &au.time_s, drift(planet.time_s, 32768.).0);
             u_f32(gl, &au.aurora, super::aurora_kind(planet.body_style));
             u_f32(gl, &au.sky_body, if sky { 1.0 } else { 0.0 });
 
@@ -598,6 +603,29 @@ impl PlanetGfx {
             gl.cull_face(glow::BACK);
             gl.disable(glow::CULL_FACE);
             gl.depth_mask(true);
+        }
+    }
+
+    pub(crate) fn upload_quadtree_surface(
+        &self, gl: &glow::Context, vertices: &[PlanetSurfaceVertex], indices: &[u32],
+    ) {
+        if vertices.is_empty() || indices.is_empty() { return; }
+        unsafe {
+            gl.bind_vertex_array(Some(self.surface_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.surface_vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                bytemuck::cast_slice(vertices),
+                glow::STREAM_DRAW,
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.surface_ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                bytemuck::cast_slice(indices),
+                glow::STREAM_DRAW,
+            );
+
+            gl.bind_vertex_array(None);
         }
     }
 
@@ -636,19 +664,6 @@ impl PlanetGfx {
             gl.disable(glow::CULL_FACE);
 
             gl.bind_vertex_array(Some(self.surface_vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.surface_vbo));
-            gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytemuck::cast_slice(vertices),
-                glow::STREAM_DRAW,
-            );
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.surface_ebo));
-            gl.buffer_data_u8_slice(
-                glow::ELEMENT_ARRAY_BUFFER,
-                bytemuck::cast_slice(indices),
-                glow::STREAM_DRAW,
-            );
-
             gl.use_program(Some(self.surface_program));
             let u = &self.surface_uniforms;
             u_i32(gl, &u.planet_seed, planet.terrain_key as i32);
@@ -665,7 +680,13 @@ impl PlanetGfx {
             u_vec3(gl, &u.camera_pos, camera_pos);
             u_vec3(gl, &u.sun_dir, sun_dir);
             u_f32(gl, &u.sun_vis, sun_vis.clamp(0.0, 1.0));
-            u_f32(gl, &u.time_s, planet.time_s);
+            let t = planet.time_s;
+            let (a, b) = drift(t, 32768.);
+            let (c, d) = drift(t, 1024.);
+            gl.uniform_4_f32(u.time_s.as_ref(), a, b, c, d);
+            gl.uniform_4_f32_slice(u.wave_phase.as_ref(), &wave_phases(t));
+            gl.uniform_4_f32(u.chop_phase.as_ref(), crate::renderer::phase(t, 5.6),
+                crate::renderer::phase(t, 6.7), crate::renderer::phase(t, 1.55), 0.);
             u_f32(gl, &u.atmo_strength, if has_atmo { 1.0 } else { 0.0 });
             u_rgb(gl, &u.atmo_tint, planet.atmo_tint);
             u_rgb(gl, &u.primary_col, planet.primary_color);
@@ -762,6 +783,32 @@ impl PlanetGfx {
             gl.delete_buffer(self.sphere_ebo);
             gl.delete_vertex_array(self.ring_vao);
             gl.delete_buffer(self.ring_vbo);
+        }
+    }
+}
+
+const WAVE_RATES: [f64; 4] = [1.6151, 1.8212, 2.4208, 2.9380];
+
+pub(crate) fn wave_phases(t: f64) -> [f32; 4] {
+    WAVE_RATES.map(|rate| crate::renderer::phase(t, rate))
+}
+
+// Noise has no natural time period. Advect its sampling origin around a
+// wide circle at unit speed, keeping both coordinates small even after years.
+fn drift(t: f64, radius: f64) -> (f32, f32) {
+    let (s, c) = (t / radius).sin_cos();
+    ((radius * s) as f32, (radius * (1. - c)) as f32)
+}
+
+#[test]
+fn wave_advance_is_continuous_across_epoch_boundaries_and_loads() {
+    for t in [4096., 8192., 86_400_000., 1_000_000_000.] {
+        let start = wave_phases(t - 0.1);
+        let end = wave_phases(t + 0.1);
+        assert_eq!(start, wave_phases(t - 0.1));
+        for i in 0..4 {
+            let advance = (end[i] - start[i]).rem_euclid(std::f32::consts::TAU);
+            assert!((f64::from(advance) - 0.2 * WAVE_RATES[i]).abs() < 0.00001);
         }
     }
 }

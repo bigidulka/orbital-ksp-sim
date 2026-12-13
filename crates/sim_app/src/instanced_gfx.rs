@@ -108,7 +108,7 @@ pub struct PlasmaRenderParams {
     /// Atmospheric gas plasma RGB color (from `AtmosphereDef::plasma_color_rgb` in TOML!).
     pub plasma_color: [f32; 3],
     /// Animation time in seconds (for supersonic plasma turbulence streaming downstream).
-    pub time_s: f32,
+    pub time_s: f64,
 }
 
 impl Default for PlasmaRenderParams {
@@ -1432,6 +1432,7 @@ uniform float u_hdr_enabled;
 out vec4 frag_color;
 
 float plasma_hash21(vec2 p) {
+    p.y = mod(p.y,256.0);
     p = fract(p * vec2(127.1, 311.7));
     p += dot(p, p + 34.23);
     return fract(p.x * p.y);
@@ -1461,7 +1462,7 @@ void main() {
     float axial = dot(v_relative,u_airflow_dir);
     vec3 side = v_relative - axial*u_airflow_dir;
     float noise = plasma_noise(vec2(dot(side,vec3(11.0,17.0,8.0)),
-        axial*2.7 + u_time_s*(8.0+1.4*u_mach)));
+        axial*2.7 + u_time_s));
     float strength = v_load*u_intensity*front*(0.78+0.35*noise);
     float alpha = strength*(0.06+0.38*rim+0.37*compression)*mix(1.0,0.57,u_layer);
     vec3 gas = mix(u_plasma_color*vec3(1.48,0.67,0.37),vec3(1.7,1.36,0.93),compression);
@@ -2416,7 +2417,8 @@ impl InstancedPartGfx {
                 gl.uniform_3_f32(Some(loc), pcol[0], pcol[1], pcol[2]);
             }
             if let Some(loc) = &self.plasma_uniforms.time_s {
-                gl.uniform_1_f32(Some(loc), time_s);
+                // A changing Mach changes intensity, not the age of the entire flow.
+                gl.uniform_1_f32(Some(loc), (time_s * 13.0).rem_euclid(256.) as f32);
             }
             if let Some(loc) = &self.plasma_uniforms.hdr_enabled {
                 gl.uniform_1_f32(Some(loc), if hdr_enabled { 1.0 } else { 0.0 });

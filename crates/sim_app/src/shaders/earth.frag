@@ -10,6 +10,7 @@ uniform sampler2D u_aux_tex;
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
 uniform float u_time_s;
+uniform vec4 u_orbit_phase;
 uniform mat3 u_body_basis;
 uniform float u_atmo_strength;
 uniform float u_radius;
@@ -493,7 +494,7 @@ vec3 shade_procedural_world(
 
     if (u_body_style == 2) {
         // --- Style 2: Cythera (thick swirling super-rotating Venusian violet-gold cloud bands) ---
-        float drift = u_time_s * 0.035;
+        float drift = u_orbit_phase.y;
         float cd = cos(drift);
         float sd = sin(drift);
         vec3 p_rot = vec3(n_obj.x * cd - n_obj.z * sd, n_obj.y, n_obj.x * sd + n_obj.z * cd);
@@ -544,7 +545,7 @@ vec3 shade_procedural_world(
 
     if (u_body_style == 3) {
         // --- Style 3: Jovian (Jupiter-style latitude belts, turbulent zonal eddies & Great Oval Storm!) ---
-        float drift = u_time_s * 0.010;
+        float drift = u_orbit_phase.z;
         float cd = cos(drift);
         float sd = sin(drift);
         vec3 p_rot = vec3(n_obj.x * cd - n_obj.z * sd, n_obj.y, n_obj.x * sd + n_obj.z * cd);
@@ -658,7 +659,7 @@ vec3 shade_procedural_world(
             : world_n;
 
         // Animated swirling white cloud layer
-        float c_drift = u_time_s * 0.018;
+        float c_drift = u_orbit_phase.w;
         float cc = cos(c_drift);
         float sc = sin(c_drift);
         vec3 c_dir = vec3(n_obj.x * cc - n_obj.z * sc, n_obj.y, n_obj.x * sc + n_obj.z * cc);
@@ -875,7 +876,7 @@ void main() {
     }
 
     // Drifting clouds from the pre-baked R channel
-    float cloud_shift = u_time_s * 0.0022;
+    float cloud_shift = u_orbit_phase.x;
     vec2 cloud_uv = vec2(uv.x + cloud_shift, uv.y);
     float clouds = u_atmo_strength * textureGrad(u_aux_tex, cloud_uv, duv_dx, duv_dy).r;
     // Longitudinal drift rotation shared by the cloud-top detail and the offset shadow lookup

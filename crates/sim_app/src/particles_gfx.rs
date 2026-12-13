@@ -99,7 +99,7 @@ layout (location = 5) in vec4 a_params;
 uniform mat4 u_view_proj;
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
-uniform float u_time_s;
+uniform vec4 u_time_s;
 
 out vec2 v_uv;
 out vec4 v_color;
@@ -195,7 +195,7 @@ uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
 uniform vec3 u_engine_light_pos;
 uniform vec3 u_engine_light_color;
-uniform float u_time_s;
+uniform vec4 u_time_s;
 
 out vec4 frag_color;
 
@@ -287,7 +287,7 @@ void main() {
         float sr2 = dot(stretched, stretched);
         float core = exp(-sr2 * 18.0);
         float halo = exp(-r2 * 5.2) * 0.42;
-        float flicker = 0.78 + 0.22 * sin(u_time_s * 34.0 + seed * 6.2831);
+        float flicker = 0.78 + 0.22 * sin(u_time_s.z + seed * 6.2831);
         float intensity = (core + halo) * flicker;
         // Keep sparks crisp while still softly blending at hard geometry contact
         float spark_depth = mix(1.0, depth_fade, 0.65);
@@ -341,7 +341,7 @@ void main() {
     // KIND 1: Atmospheric Cumulus Cloud Wisp (2 domain-warped LUT lookups!)
     // =========================================================================
     if (kind > 0.5) {
-        vec2 warp_uv = swirl_uv * 0.32 + seed_ofs + vec2(u_time_s * 0.0028, u_time_s * 0.0015);
+        vec2 warp_uv = swirl_uv * 0.32 + seed_ofs + u_time_s.xy;
         vec4 w_s = texture(u_noise_tex, warp_uv);
         vec2 cloud_uv = warp_uv * 1.25 + (vec2(w_s.r, w_s.a) - 0.5) * 0.16;
         vec4 c_s = texture(u_noise_tex, cloud_uv);
@@ -360,7 +360,7 @@ void main() {
 
         float wisp_mask = smoothstep(0.24, 0.78, base_shape * 0.84 + n0 * 0.58 - r2 * 0.34);
         float density = base_shape * wisp_mask;
-        float border_fade = smoothstep(0.96, 0.42, r2);
+        float border_fade = 1.0 - smoothstep(0.42, 0.96, r2);
         float alpha = clamp(density * border_fade * v_color.a * 1.15, 0.0, 0.88) * near_fade * depth_fade;
         if (alpha < 0.01) {
             discard;
@@ -401,8 +401,8 @@ void main() {
     // KIND 0: Launchpad Steam & Billowing Exhaust Smoke (2 domain-warped LUT lookups!)
     // =========================================================================
     vec2 flow = vec2(
-        sin(seed * 1.7 + u_time_s * 0.45) * 0.06,
-        -u_time_s * (0.092 + 0.042 * fract(seed * 0.19))
+        sin(seed * 1.7 + u_time_s.w) * 0.06,
+        -age * (0.092 + 0.042 * fract(seed * 0.19))
     );
     vec2 p_uv = swirl_uv * (0.34 + 0.075 * age) + seed_ofs + flow;
     vec4 w_s = texture(u_noise_tex, p_uv);
@@ -729,7 +729,7 @@ impl ParticleGfx {
         view_proj: Mat4,
         camera_pos: Vec3,
         sun_dir: Vec3,
-        time_s: f32,
+        time_s: f64,
         particles: &[SoftParticle],
     ) {
         self.draw_with_env(
@@ -752,7 +752,7 @@ impl ParticleGfx {
         view_proj: Mat4,
         camera_pos: Vec3,
         sun_dir: Vec3,
-        time_s: f32,
+        time_s: f64,
         particles: &[SoftParticle],
         env: &ParticleRenderEnv,
     ) {
@@ -768,12 +768,19 @@ impl ParticleGfx {
         view_proj: Mat4,
         camera_pos: Vec3,
         sun_dir: Vec3,
-        time_s: f32,
+        time_s: f64,
         particles: &[SoftParticle],
         env: &ParticleRenderEnv,
     ) {
+        let count = self.upload_frame(gl, camera_pos, particles);
+        self.draw_uploaded(gl, view_proj, camera_pos, sun_dir, time_s, count, env);
+    }
+
+    pub(crate) fn upload_frame(
+        &self, gl: &glow::Context, camera_pos: Vec3, particles: &[SoftParticle],
+    ) -> i32 {
         if particles.is_empty() {
-            return;
+            return 0;
         }
 
         // Back-to-front depth sort in reusable scratch buffers (zero per-frame heap allocation
@@ -796,7 +803,7 @@ impl ParticleGfx {
             sort_buf.push((dist_sq, p));
         }
         if sort_buf.is_empty() {
-            return;
+            return 0;
         }
 
         sort_buf.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
@@ -807,6 +814,31 @@ impl ParticleGfx {
         let count = upload_buf.len() as i32;
         let bytes: &[u8] = bytemuck::cast_slice(&upload_buf);
 
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
+            let byte_len = bytes.len();
+            // Buffer orphaning before upload so Mesa Iris never stalls waiting for previous frame
+            let alloc_bytes = if byte_len <= self.instance_vbo_cap.get() {
+                self.instance_vbo_cap.get()
+            } else {
+                let next = byte_len.next_power_of_two().max(byte_len);
+                self.instance_vbo_cap.set(next);
+                next
+            };
+            gl.buffer_data_size(glow::ARRAY_BUFFER, alloc_bytes as i32, glow::STREAM_DRAW);
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+        count
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_uploaded(
+        &self, gl: &glow::Context, view_proj: Mat4, camera_pos: Vec3, sun_dir: Vec3,
+        time_s: f64, count: i32, env: &ParticleRenderEnv,
+    ) {
+        if count <= 0 { return; }
         let sun = sun_dir
             .try_normalize()
             .unwrap_or_else(|| Vec3::new(0.75, 0.35, 0.56).normalize());
@@ -886,23 +918,13 @@ impl ParticleGfx {
                 gl.uniform_3_f32(Some(loc), eng_col.x, eng_col.y, eng_col.z);
             }
             if let Some(loc) = &self.uniforms.time_s {
-                gl.uniform_1_f32(Some(loc), time_s);
+                // Both cloud samples repeat over four UV units (1x and 1.25x).
+                let uv = |v: f64| (time_s * v).rem_euclid(4.0) as f32;
+                gl.uniform_4_f32(Some(loc), uv(0.0028_f64), uv(0.0015),
+                    crate::renderer::phase(time_s, 34.), crate::renderer::phase(time_s, 0.45));
             }
 
             gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
-            let byte_len = bytes.len();
-            // Buffer orphaning before upload so Mesa Iris never stalls waiting for previous frame
-            let alloc_bytes = if byte_len <= self.instance_vbo_cap.get() {
-                self.instance_vbo_cap.get()
-            } else {
-                let next = byte_len.next_power_of_two().max(byte_len);
-                self.instance_vbo_cap.set(next);
-                next
-            };
-            gl.buffer_data_size(glow::ARRAY_BUFFER, alloc_bytes as i32, glow::STREAM_DRAW);
-            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
-
             gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6, count);
 
             if has_depth {
@@ -1316,7 +1338,7 @@ pub fn generate_ascent_cloud_particles(
     pad_up_w: DVec3,
     world_to_local: DMat3,
     vessel_alt_m: f32,
-    time_s: f32,
+    time_s: f64,
     out: &mut Vec<SoftParticle>,
 ) {
     if !vessel_alt_m.is_finite() || vessel_alt_m >= 32_000.0 {
@@ -1346,6 +1368,10 @@ pub fn generate_ascent_cloud_particles(
     let body_r = pad_pos_w.length().max(1_000.0);
     let t = if time_s.is_finite() { time_s } else { 0.0 };
 
+    // Advect the launch deck around the planet, including the billboard
+    // tangent basis. Both bank and observer remain in f64 until subtraction.
+    let wind = DMat3::from_rotation_y((7.0 * t / body_r).rem_euclid(std::f64::consts::TAU));
+    let spin_phase = (t * 0.008).rem_euclid(std::f64::consts::TAU) as f32;
     // 20 organic cumulus cloud banks x (4..6) layered billows each = ~100 volumetric cloud wisps
     const NUM_BANKS: usize = 20;
     for bank in 0..NUM_BANKS {
@@ -1361,13 +1387,12 @@ pub fn generate_ascent_cloud_particles(
         let angle = (bank as f32) * 2.399_963_2 + r0 * 0.36;
 
         // Subtle realistic upper-level trade-wind drift (~7 m/s eastward)
-        let drift_e = (t * 7.0) as f64;
-        let east_m = (radial_km * 1000.0 * angle.cos() + 1_400.0) as f64 + drift_e;
+        let east_m = (radial_km * 1000.0 * angle.cos() + 1_400.0) as f64;
         let north_m = (radial_km * 1000.0 * angle.sin()) as f64;
         let bank_alt_m = (4_500.0 + r1 * 4_000.0) as f64; // 4.5 km .. 8.5 km
 
         let horiz = pad_east * east_m + pad_north * north_m;
-        let surface_dir = (pad_pos_w + horiz).normalize_or(pad_up);
+        let surface_dir = wind * (pad_pos_w + horiz).normalize_or(pad_up);
         let bank_pos_w = surface_dir * (body_r + bank_alt_m);
         let bank_local = (world_to_local * (bank_pos_w - vessel_pos_w)).as_vec3();
         if !bank_local.is_finite() {
@@ -1376,8 +1401,8 @@ pub fn generate_ascent_cloud_particles(
 
         // Local tangent vectors at this cloud bank for organic horizontal puff clustering
         let bank_up_l = (world_to_local * surface_dir).as_vec3().normalize_or(Vec3::Y);
-        let bank_east_l = (world_to_local * pad_east).as_vec3();
-        let bank_north_l = (world_to_local * pad_north).as_vec3();
+        let bank_east_l = (world_to_local * wind * pad_east).as_vec3();
+        let bank_north_l = (world_to_local * wind * pad_north).as_vec3();
         let (bu, be, bn) = orthonormal_basis(bank_up_l, bank_east_l, bank_north_l);
 
         // Distance fade so distant horizon clouds stay ethereal and never pop at 32 km
@@ -1408,7 +1433,7 @@ pub fn generate_ascent_cloud_particles(
             // Warm ivory-white cloud top vs subtle cool atmospheric blue tint in lower lobes
             let crown = ((oy + 120.0) / 280.0).clamp(0.0, 1.0);
             let alpha = (0.48 + 0.22 * crown) * fade * dist_fade;
-            let spin = (pr3 - 0.5) * 0.35 + (t * 0.008) * if p % 2 == 0 { 1.0 } else { -1.0 };
+            let spin = (pr3 - 0.5) * 0.35 + spin_phase * if p % 2 == 0 { 1.0 } else { -1.0 };
 
             out.push(SoftParticle {
                 pos: puff_pos.to_array(),
@@ -1656,6 +1681,31 @@ mod tests {
         generate_mach_vapor_particles(Vec3::ZERO, Vec3::Y, 0.40, 1.2, 18.5, &mut none);
         generate_mach_vapor_particles(Vec3::ZERO, Vec3::Y, 3.50, 0.4, 18.5, &mut none);
         assert!(none.is_empty(), "expected no Mach vapor in vacuum or outside transonic band");
+    }
+
+    #[test]
+    fn cloud_tracking_on_pause_and_across_old_clock_resets() {
+        let project = |t: f64| {
+            let origin = DVec3::X * 600_000.;
+            let mut deck = Vec::new();
+            generate_ascent_cloud_particles(origin, origin, DVec3::X, DMat3::IDENTITY,
+                                            0., t, &mut deck);
+            // Follow one persistent cloud through a fixed 1360x840 camera.
+            let p = Vec3::from_array(deck[0].pos);
+            let f = 420. / (0.5 * 55_f32.to_radians()).tan();
+            assert!(p.z < -100.);
+            glam::Vec2::new(680., 420.) + glam::Vec2::new(p.y, p.x) * (f / -p.z)
+        };
+        for edge in [4096., 8192.] {
+            let steps: Vec<_> = (-5..=6)
+                .map(|k| project(edge - 0.1 + 0.2 * f64::from(k))).collect();
+            let delta: Vec<_> = steps.windows(2).map(|p| p[1].distance(p[0])).collect();
+            let mut neighbors = delta.clone();
+            neighbors.remove(5);
+            neighbors.sort_by(f32::total_cmp);
+            assert!((delta[5] - (neighbors[4]+neighbors[5])*0.5).abs() <= 2.);
+            assert_eq!(steps[5], project(edge-0.1), "seek or paused frame drifted");
+        }
     }
 
     #[test]

@@ -935,7 +935,7 @@ fn append_neighbor_bodies(
 }
 
 /// Build matching GPU `PlanetRenderParams` for the floating-origin Flight view.
-pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
+pub fn build_flight_planet_params(world: &SimWorld, time_s: f64) -> PlanetRenderParams {
     let body = world.body();
     let r_body = body.radius_m;
     let alt = (world.vessel.pos.length() - r_body).max(0.0);
@@ -971,7 +971,7 @@ pub fn build_flight_planet_params(world: &SimWorld, time_s: f32) -> PlanetRender
         1.0
     };
 
-    let rot_rad = world.planet_rotation_rad() as f32;
+    let rot_rad = world.planet_rotation_rad().rem_euclid(std::f64::consts::TAU) as f32;
     let body_rot = glam::Mat3::from_rotation_y(rot_rad);
     let w2l_f32 = glam::Mat3::from_cols(
         world_to_local.x_axis.as_vec3(),
@@ -1030,7 +1030,7 @@ pub fn map_scale_for_body(body: &BodyDef) -> (f64, f32, f32, f32) {
 }
 
 /// Build matching GPU `PlanetRenderParams` for the 1 unit = 1 km Orbital Map view (active SOI primary).
-pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderParams {
+pub fn build_map_planet_params(world: &SimWorld, time_s: f64) -> PlanetRenderParams {
     build_map_planet_params_focused(world, time_s, &world.body_id)
 }
 
@@ -1042,7 +1042,7 @@ pub fn build_map_planet_params(world: &SimWorld, time_s: f32) -> PlanetRenderPar
 /// with the deep-space starfield enabled!
 pub fn build_map_planet_params_focused(
     world: &SimWorld,
-    time_s: f32,
+    time_s: f64,
     focus_body_id: &str,
 ) -> PlanetRenderParams {
     let body = world.catalog.body(focus_body_id).unwrap_or_else(|| world.body());
@@ -1182,7 +1182,7 @@ pub fn build_flight_scene_with_fx_into(
         * 0.12;
     let shake_amp = (pad_acoustic + q_shake + mach_buffet) * (cam_frame.distance / 24.0).clamp(0.45, 1.5);
     if shake_amp > 0.002 && !world.vessel.landed {
-        let t = (world.mission_time_s%4096.) as f32;
+        let t = crate::renderer::oscillator_time(world.mission_time_s);
         let sx = (t * 47.3).sin() * 0.52 + (t * 91.7 + 1.3).cos() * 0.34 + (t * 23.1).sin() * 0.14;
         let sy = (t * 53.9 + 0.7).cos() * 0.50 + (t * 83.3 + 2.1).sin() * 0.36 + (t * 19.7).cos() * 0.14;
         let sz = (t * 41.1 + 2.4).sin() * 0.55 + (t * 77.9).cos() * 0.45;
@@ -1314,11 +1314,11 @@ pub fn build_flight_scene_with_fx_into(
     if body.atmosphere.is_some() && alt < 32_000.0 {
         generate_ascent_cloud_particles(
             world.vessel.pos,
-            pad_pos_w,
+            pad_up_w * r_body,
             pad_up_w,
             world_to_local,
             alt as f32,
-            anim_time_s,
+            world.mission_time_s,
             &mut geo.particles,
         );
     }
@@ -1441,7 +1441,7 @@ pub fn build_flight_scene_with_fx_into(
                 atmo_density,
                 local_up,
                 local_g,
-                anim_time_s,
+                (world.mission_time_s.rem_euclid(std::f64::consts::TAU / 0.0145)) as f32,
             );
             if !active_nozzles.is_empty() {
                 solver.emit_nozzle_trails(
@@ -1542,7 +1542,7 @@ pub fn build_flight_scene_with_fx_into(
     if reentry_intensity > 0.0 {
         geo.plasma_params = PlasmaRenderParams {
             airflow_dir: wind_dir, intensity: reentry_intensity, mach: mach_f32,
-            plasma_color, time_s: (world.mission_time_s % 4096.) as f32,
+            plasma_color, time_s: world.mission_time_s,
         };
     }
 

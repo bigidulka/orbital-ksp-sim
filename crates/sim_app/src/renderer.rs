@@ -1,3 +1,7 @@
+#[path = "frame_stats.rs"]
+pub(crate) mod frame_stats;
+use frame_stats::PassTimers;
+
 #[path = "planet_gfx.rs"]
 pub mod planet_gfx;
 #[path = "post_fx.rs"]
@@ -5,6 +9,18 @@ mod post_fx;
 
 pub use crate::instanced_gfx::PlasmaRenderParams;
 pub use planet_gfx::{PlanetGfx, PlanetRenderParams};
+
+/// Reduce only true periods before conversion to GPU precision. This is
+/// deterministic on pause, seek and load, with no mutable epoch to restore.
+pub(crate) fn phase(seconds: f64, radians_per_s: f64) -> f32 {
+    (seconds * radians_per_s).rem_euclid(std::f64::consts::TAU) as f32
+}
+
+/// CPU oscillators share a 0.01 rad/s fundamental (including secondary
+/// harmonics). Non-periodic displacements must use the actual MET instead.
+pub(crate) fn oscillator_time(seconds: f64) -> f32 {
+    seconds.rem_euclid(std::f64::consts::TAU * 100.) as f32
+}
 
 use crate::instanced_gfx::{build_reserved_mesh, InstancedLightEnv, InstancedPartGfx};
 use crate::particles_gfx::{ParticleGfx, ParticleRenderEnv};
@@ -108,7 +124,7 @@ uniform vec3 u_engine_light_col;
 uniform float u_additive_mode;
 uniform float u_hdr_enabled;
 uniform float u_shadow_enabled;
-uniform float u_time_s;
+uniform vec2 u_time_s;
 uniform sampler2D u_shadow_map;
 
 out vec4 frag_color;
@@ -138,6 +154,17 @@ float vnoise2(vec2 p) {
     float c = hash21(i + vec2(0.0, 1.0));
     float d = hash21(i + vec2(1.0, 1.0));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// Wrap the two rows separately so interpolation across the seam is C1.
+float jet_noise(vec2 p, float period) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec2 lo = vec2(i.x, mod(i.y, period));
+    vec2 hi = vec2(i.x, mod(i.y + 1.0, period));
+    return mix(mix(hash21(lo), hash21(lo + vec2(1.,0.)), f.x),
+               mix(hash21(hi), hash21(hi + vec2(1.,0.)), f.x), f.y);
 }
 
 // Analytic Procedural IBL Environment Reflection along R = reflect(-V, N)
@@ -301,11 +328,11 @@ void main() {
         float chord = abs(dot(n,view));
         float phase = v_local_pos.x;
         float shock = max(0.0,-sin(6.2831853 * phase));
-        float t = u_time_s;
+        float t = u_time_s.y;
         vec2 st = vec2(dot(n,vec3(3.43,2.14,-2.69)) + dot(v_world_pos, vec3(0.07,0.04,-0.05)),
-                       8.0*axial - t*6.0);
-        float roll = vnoise2(st);
-        float wisp = vnoise2(st*vec2(2.4,1.7)+roll*1.7);
+                       8.0*axial - t);
+        float roll = jet_noise(st,160.0);
+        float wisp = jet_noise(st*vec2(2.4,1.7)+roll*1.7,272.0);
         float eddy = (roll*0.68 + wisp*0.32 - 0.5);
         float radial = clamp(chord + eddy * (0.18 + 1.05*axial),0.0,1.0);
         float skin = smoothstep(0.05,0.86,radial);
@@ -342,8 +369,8 @@ void main() {
         float rim = pow(1.0 - ndotv, 1.45);
         float core = pow(ndotv, 1.12);
 
-        float shimmer_wave = sin(v_world_pos.y * 5.2 + u_time_s * 38.0) * 0.5 + 0.5;
-        float shimmer_fine = sin(v_world_pos.y * 13.5 - u_time_s * 62.0 + v_world_pos.x * 4.0) * 0.5 + 0.5;
+        float shimmer_wave = sin(v_world_pos.y * 5.2 + u_time_s.x * 38.0) * 0.5 + 0.5;
+        float shimmer_fine = sin(v_world_pos.y * 13.5 - u_time_s.x * 62.0 + v_world_pos.x * 4.0) * 0.5 + 0.5;
         float shimmer = mix(0.90, 1.16, shimmer_wave * 0.65 + shimmer_fine * 0.35);
 
         float base_glow = mix(0.28, 1.15, rim * 0.58 + core * 0.62);
@@ -797,49 +824,13 @@ pub struct GlSceneRenderer {
     graphics_settings: Cell<GraphicsSettings>,
 }
 
-// Non-blocking TIME_ELAPSED ring. Only read an older query after the driver
-// reports completion. A busy GPU drops that sample instead of stalling the frame.
-struct PassTimers {
-    ring: [[Option<glow::Query>;3];5],
-    cursor: Cell<usize>,
-    ready: Cell<[bool;5]>,
-    measuring: Cell<bool>,
-    elapsed_us: Cell<[f64;3]>,
-}
-impl PassTimers {
-    unsafe fn new(gl:&glow::Context)->Self {
-        Self{ring:std::array::from_fn(|_| std::array::from_fn(|_|gl.create_query().ok())),
-            cursor:Cell::new(0),ready:Cell::new([false;5]),measuring:Cell::new(false),elapsed_us:Cell::new([0.;3])}
-    }
-    unsafe fn start(&self,gl:&glow::Context){
-        let idx=(self.cursor.get()+1)%self.ring.len();
-        self.cursor.set(idx);
-        let [Some(a),Some(b),Some(c)]=self.ring[idx] else {return};
-        if self.ready.get()[idx] {
-            if gl.get_query_parameter_u32(c,glow::QUERY_RESULT_AVAILABLE)==0 {return;}
-            self.elapsed_us.set([a,b,c].map(|q| f64::from(gl.get_query_parameter_u32(q,glow::QUERY_RESULT))/1000.));
-        }
-        self.measuring.set(true);
-        gl.begin_query(glow::TIME_ELAPSED,a);
-    }
-    unsafe fn next(&self,gl:&glow::Context,pass:usize){
-        if !self.measuring.get(){return;}
-        gl.end_query(glow::TIME_ELAPSED);
-        let idx=self.cursor.get();
-        if pass==3 {
-            self.measuring.set(false);
-            let mut ready=self.ready.get();ready[idx]=true;self.ready.set(ready);
-        } else {
-            gl.begin_query(glow::TIME_ELAPSED,self.ring[idx][pass].unwrap());
-        }
-    }
-    unsafe fn destroy(&self,gl:&glow::Context){
-        for &q in self.ring.iter().flatten().flatten(){gl.delete_query(q);}
-    }
-}
-
 impl GlSceneRenderer {
-    pub fn gpu_us(&self)->[f64;3]{self.timers.elapsed_us.get()}
+    pub fn set_frame_id(&self, id: u64) { self.timers.set_frame_id(id); }
+    pub fn begin_upload(&self, gl: &glow::Context) { unsafe { self.timers.start(gl); } }
+    pub fn gpu_sample(&self) -> Option<(u64, [f64; 5])> { self.timers.latest() }
+    pub fn gpu_us(&self) -> [f64;3] {
+        self.gpu_sample().map_or([0.;3], |(_, us)| frame_stats::grouped(us))
+    }
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let planet_gfx = PlanetGfx::new(gl)?;
@@ -1120,6 +1111,21 @@ impl GlSceneRenderer {
                     .upload_frame_instances(gl, &scene.instanced_batches);
             }
 
+            if planet.enabled && scene.quadtree_active {
+                self.planet_gfx.upload_quadtree_surface(gl,
+                    &scene.quadtree_surface_verts, &scene.quadtree_surface_indices);
+            }
+            if !scene.additive_vertices.is_empty() {
+                upload_stream_vbo(gl, self.additive_vbo, &self.additive_vbo_cap,
+                    bytemuck::cast_slice(&scene.additive_vertices));
+            }
+            if !scene.line_vertices.is_empty() {
+                upload_stream_vbo(gl, self.line_vbo, &self.line_vbo_cap,
+                    bytemuck::cast_slice(&scene.line_vertices));
+            }
+            let particle_count = self.particles_gfx.upload_frame(gl, scene.camera_pos, &scene.particles);
+            self.timers.next(gl, frame_stats::SHADOW);
+
             // 0. Real-Time 2048x2048 Directional Shadow Pass!
             // Capture caller FBO/viewport/scissor once in `begin_hdr_pass`, run the shadow pass if
             // needed, then re-bind the HDR target directly via `bind_scene_target` (ZERO extra
@@ -1201,7 +1207,7 @@ impl GlSceneRenderer {
                 }
             }
 
-            self.timers.next(gl,1);
+            self.timers.next(gl, frame_stats::OPAQUE);
             self.paint_main_and_post(
                 gl,
                 scene,
@@ -1212,11 +1218,12 @@ impl GlSceneRenderer {
                 is_hangar,
                 has_solids,
                 has_instanced,
+                particle_count,
                 light_vp,
                 shadow_active,
                 &saved_frame,
             );
-            self.timers.next(gl,3);
+            self.timers.next(gl, frame_stats::PASSES);
             self.instanced_gfx.end_frame();
         }
     }
@@ -1233,6 +1240,7 @@ impl GlSceneRenderer {
         is_hangar: bool,
         has_solids: bool,
         has_instanced: bool,
+        particle_count: i32,
         light_vp: Mat4,
         shadow_active: bool,
         saved_frame: &post_fx::SavedFrameState,
@@ -1421,7 +1429,7 @@ impl GlSceneRenderer {
                 gl.uniform_1_f32(Some(loc), if shadow_active { 1.0 } else { 0.0 });
             }
             if let Some(loc) = &self.solid_uniforms.time_s {
-                gl.uniform_1_f32(Some(loc), planet.time_s);
+                gl.uniform_2_f32(Some(loc), phase(planet.time_s, 1.), (planet.time_s * 6.).rem_euclid(160.) as f32);
             }
 
             // Bind 2048x2048 shadow map on TEXTURE3 (never collides with PlanetGfx TEXTURE0/1)
@@ -1474,7 +1482,7 @@ impl GlSceneRenderer {
                 saved_frame.hdr_active,
                 shadow_active,
                 self.shadow_map.as_ref().map(|sm| sm.depth_tex),
-                planet.time_s,
+                oscillator_time(planet.time_s),
                 plasma.airflow_dir,
                 heat_dir_strength,
                 &light_env,
@@ -1501,6 +1509,8 @@ impl GlSceneRenderer {
                 &scene.neighbor_bodies,
             );
         }
+
+        self.timers.next(gl, frame_stats::TRANSPARENT);
 
         // 4. Outer Rayleigh/Mie atmospheric limb halo shell (additive, depth-tested against Earth & rocket)
         if planet.enabled {
@@ -1556,15 +1566,9 @@ impl GlSceneRenderer {
                 gl.uniform_1_f32(Some(loc), if saved_frame.hdr_active { 1.0 } else { 0.0 });
             }
             if let Some(loc) = &self.solid_uniforms.time_s {
-                gl.uniform_1_f32(Some(loc), planet.time_s);
+                gl.uniform_2_f32(Some(loc), phase(planet.time_s, 1.), (planet.time_s * 6.).rem_euclid(160.) as f32);
             }
             gl.bind_vertex_array(Some(self.additive_vao));
-            upload_stream_vbo(
-                gl,
-                self.additive_vbo,
-                &self.additive_vbo_cap,
-                bytemuck::cast_slice(&scene.additive_vertices),
-            );
             gl.draw_arrays(glow::TRIANGLES, 0, scene.additive_vertices.len() as i32);
             gl.depth_mask(true);
         }
@@ -1589,13 +1593,13 @@ impl GlSceneRenderer {
                 engine_light_pos: eng_light_pos,
                 engine_light_color: eng_light_col,
             };
-            self.particles_gfx.draw_with_depth(
+            self.particles_gfx.draw_uploaded(
                 gl,
                 scene.view_proj,
                 scene.camera_pos,
                 sun_dir,
                 planet.time_s,
-                &scene.particles,
+                particle_count,
                 &particle_env,
             );
         }
@@ -1613,12 +1617,6 @@ impl GlSceneRenderer {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, vp);
             }
             gl.bind_vertex_array(Some(self.line_vao));
-            upload_stream_vbo(
-                gl,
-                self.line_vbo,
-                &self.line_vbo_cap,
-                bytemuck::cast_slice(&scene.line_vertices),
-            );
             gl.draw_arrays(glow::LINES, 0, scene.line_vertices.len() as i32);
         }
 
@@ -1642,7 +1640,7 @@ impl GlSceneRenderer {
             0.42 // crisp contact occlusion on rocket interstages & launchpad
         };
         let (near_plane, far_plane) = (scene.near_plane.max(0.05), scene.far_plane.max(10.0));
-        self.timers.next(gl,2);
+        self.timers.next(gl, frame_stats::POST);
         self.post_fx.end_hdr_and_composite(
             gl,
             saved_frame,

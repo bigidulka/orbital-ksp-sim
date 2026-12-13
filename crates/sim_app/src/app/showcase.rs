@@ -34,8 +34,7 @@ pub(crate) struct Perf {
     fixed: bool,
     fast: f64,
     slow: f64,
-    pub frames: Vec<f64>,
-    pub recording: bool,
+    stats: crate::renderer::frame_stats::FrameStats,
     pub capture: Option<PathBuf>,
     pub simulation_us: f64,
     pub gpu_us: [f64; 3],
@@ -62,9 +61,6 @@ impl Perf {
         Ok(())
     }
     fn observe(&mut self, dt: f64) -> bool {
-        if self.recording && self.frames.len() < 120_000 {
-            self.frames.push(dt * 1000.);
-        }
         if self.fixed {
             return false;
         }
@@ -90,37 +86,11 @@ impl Perf {
         }
         self.level != old
     }
+    pub fn frame_id(&self) -> u64 { self.stats.id() }
+    pub fn start_recording(&mut self) { self.stats.start(); }
+    pub fn stop_recording(&mut self) { self.stats.stop(); }
     pub fn report(&self) -> String {
-        let mut v = self.frames.clone();
-        v.sort_by(f64::total_cmp);
-        let pct = |p: f64| {
-            v.get(((v.len() as f64 * p).ceil() as usize).saturating_sub(1))
-                .copied()
-                .unwrap_or(0.)
-        };
-        let fps = 1000. * v.len() as f64 / v.iter().sum::<f64>().max(0.001);
-        let n = v.len().div_ceil(100);
-        let low = 1000. * n as f64 / v[v.len() - n..].iter().sum::<f64>().max(0.001);
-        format!(
-            r#"{{"ok":true,"frames":{},"fps":{fps:.2},"low1":{low:.2},"p50_ms":{:.3},"p95_ms":{:.3},"p99_ms":{:.3},"max_ms":{:.3},"slow33":{},"slow50":{},"scale":{},"quality_level":{},"sim_us":{:.2},"terrain_triangles":{},"batches":{},"gpu_us":[{:.1},{:.1},{:.1}],"ui_us":{:.1},"scene_us":{:.1}}}"#,
-            v.len(),
-            pct(0.5),
-            pct(0.95),
-            pct(0.99),
-            pct(1.),
-            v.iter().filter(|x| **x > 33.).count(),
-            v.iter().filter(|x| **x > 50.).count(),
-            self.scale(),
-            self.level,
-            self.simulation_us,
-            self.terrain_triangles,
-            self.batches,
-            self.gpu_us[0],
-            self.gpu_us[1],
-            self.gpu_us[2],
-            self.gui_us,
-            self.preparation_us
-        )
+        self.stats.report(self.level, self.scale())
     }
 }
 
@@ -414,18 +384,25 @@ impl OrbitalSimApp {
         }
     }
     pub(super) fn showcase_tick(&mut self, ctx: &egui::Context, dt: f64) {
-        if self.perf.observe(dt) {
-            self.update_quality();
-        }
-        self.perf.simulation_us = self.world.as_ref().map_or(0., |w| w.last_step_us);
-        if let Ok(g) = self.gl_renderer.try_lock() {
-            if let Some(r) = g.as_ref() {
-                self.perf.gpu_us = r.gpu_us();
-            }
-        }
+        // The new wall interval ends here. Its counters describe the
+        // previous update/paint, before applying this frame's adaptive level.
         if let Ok(g) = self.reusable_geo.try_lock() {
             self.perf.batches = g.instanced_batches.len();
             self.perf.terrain_triangles = g.quadtree_surface_indices.len() / 3;
+        }
+        let perf = &mut self.perf;
+        let frame_scale = perf.scale();
+        perf.stats.close_previous(dt, [perf.simulation_us, perf.preparation_us, perf.gui_us],
+            perf.level, frame_scale, perf.batches, perf.terrain_triangles);
+        perf.simulation_us = 0.; // no stale physics time on pause or in the VAB
+        if let Ok(g) = self.gl_renderer.try_lock() {
+            if let Some(r) = g.as_ref() {
+                perf.stats.collect(r);
+                perf.gpu_us = r.gpu_us();
+            }
+        }
+        if self.perf.observe(dt) {
+            self.update_quality();
         }
         if self.perf.capture.is_some() {
             if let Some(img) = ctx.input(|i| {

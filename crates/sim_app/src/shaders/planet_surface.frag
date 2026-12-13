@@ -10,7 +10,9 @@ in vec4 v_light_space_pos;
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
 uniform float u_sun_vis;
-uniform float u_time_s;
+uniform vec4 u_time_s; // low-frequency path xy, fine noise path zw
+uniform vec4 u_wave_phase;
+uniform vec4 u_chop_phase;
 uniform float u_atmo_strength;
 uniform vec3 u_atmo_tint;
 uniform vec3 u_primary_col;
@@ -346,7 +348,7 @@ float aerial_haze(float dist_m, float mu) {
 // A 2.4 km cloud deck, sampled along the camera and sunlight rays respectively.
 // Global body-fixed coordinates prevent the projected pattern from sliding on camera cuts.
 float weather(vec3 q) {
-    q += vec3(3.2, 0.2, -1.7) * u_time_s;
+    q += vec3(3.2, 0.2, -1.7) * u_time_s.x + vec3(1.7, 0., 3.2) * u_time_s.y;
     vec3 field = q * vec3(0.000034,0.000052,0.000030);
     float broad = lattice_noise(field,ivec3(0));
     field.z += (broad-0.5)*1.3;
@@ -419,7 +421,7 @@ void main() {
         // --- Sea state: slowly drifting ~0.5 km wind-gust cells (exact lattice noise). Calm glassy
         //     slicks, ruffled dark cat's-paws and breaking patches instead of one uniform texture;
         //     visible from the deck up to orbit-entry altitudes. ---
-        float gust = body_noise(bp + vec3(1.7, 0.0, 1.1) * u_time_s, 512.0);
+        float gust = body_noise(bp + vec3(1.7, 0.0, 1.1) * u_time_s.x + vec3(-1.1,0.,1.7) * u_time_s.y, 512.0);
         float sea = 0.28 + 0.76 * smoothstep(0.24, 0.76, gust);
 
         // --- 4 directional Gerstner waves (integer wave vectors on the 4096 m lattice: seamless
@@ -437,11 +439,11 @@ void main() {
             // |k| (rad/m), wavelength (m) and deep-water omega = sqrt(g |k|) of the four waves
             const vec4 WAVE_K = vec4(0.26592, 0.33810, 0.59738, 0.87989);
             const vec4 WAVE_L = vec4(23.628, 18.584, 10.518, 7.1408);
-            const vec4 WAVE_OM = vec4(1.6151, 1.8212, 2.4208, 2.9380);
+            // WAVE_RATES are integrated from f64 mission time on the CPU.
             // Wave groups: drifting exact-lattice noise wanders each wave's phase and swells its
             // envelope, so four waves read as an irregular sea instead of a regular interference
             // lattice (no extra wave evaluations).
-            vec2 grp = vec2(body_noise(bp + vec3(0.9, 0.0, 0.5) * u_time_s, 64.0), gust);
+            vec2 grp = vec2(body_noise(bp + vec3(0.9, 0.0, 0.5) * u_time_s.z + vec3(-0.5,0.,0.9) * u_time_s.w, 64.0), gust);
             const vec2 WANDER[4] = vec2[4](vec2(5.2, 9.0), vec2(-4.4, -7.0), vec2(3.6, 13.0), vec2(-4.1, -11.0));
             for (int i = 0; i < 4; ++i) {
                 float wl = WAVE_L[i];
@@ -450,7 +452,7 @@ void main() {
                     continue;
                 }
                 vec3 kv = WAVE_M[i] * (TAU / LATTICE_M);
-                float ph = dot(kv, bp) - WAVE_OM[i] * u_time_s + dot(grp, WANDER[i]);
+                float ph = dot(kv, bp) - u_wave_phase[i] + dot(grp, WANDER[i]);
                 float amp = WAVE_AMP[i] * ww * sea * (0.50 + ((i < 2) ? grp.x : 1.0 - grp.x));
                 float sn = sin(ph);
                 slope_bf += kv * (amp * cos(ph));
@@ -460,15 +462,15 @@ void main() {
             // Wind-ripple capillary detail + short cross-chop wavelets whose fronts are shredded by
             // the 2 m ripple noise (irregular glitter facets, not parallel lines)
             if (fine_aa > 0.01) {
-                float drift = u_time_s * 0.35;
-                float r_a = body_noise(bp + vec3(drift, 0.0, drift * 0.65) * 2.0, 2.0);
-                float r_b = body_noise(bp + vec3(-drift * 0.7, drift * 0.4, drift) * 0.5 + 37.0, 0.5);
+                vec2 drift = u_time_s.zw * 0.35;
+                float r_a = body_noise(bp + vec3(drift.x, drift.y, drift.x * 0.65) * 2.0, 2.0);
+                float r_b = body_noise(bp + vec3(-drift.x * 0.7 + drift.y, drift.x * 0.4, drift.x + drift.y * 0.7) * 0.5 + 37.0, 0.5);
                 ripple = r_a * 0.62 + r_b * 0.38;
                 const vec3 CHOP_M[2] = vec3[2](vec3(1531.0, -977.0, 1213.0), vec3(-1117.0, 1873.0, 1429.0));
                 float chop = fine_aa * close_w * sea * 0.017;
                 for (int i = 0; i < 2; ++i) {
                     vec3 kv = CHOP_M[i] * (TAU / LATTICE_M);
-                    float ph = dot(kv, bp) - (5.6 + 1.1 * float(i)) * u_time_s + 7.0 * r_a + 5.0 * grp.x;
+                    float ph = dot(kv, bp) - u_chop_phase[i] + 7.0 * r_a + 5.0 * grp.x;
                     slope_bf += kv * (chop * cos(ph));
                 }
             }
@@ -526,7 +528,7 @@ void main() {
         // A narrow, discontinuous strand instead of repeated contours.
         // Suppress sub-pixel surf as the coast recedes.
         float shore_band = 1.0 - smoothstep(0.08, 1.15, depth_m);
-        float lace = smoothstep(0.16, 0.83, ripple + 0.14 * sin(u_time_s * 1.55 + gust * 14.0));
+        float lace = smoothstep(0.16, 0.83, ripple + 0.14 * sin(u_chop_phase.z + gust * 14.0));
         float foam = shore_band * lace * (1.0 - smoothstep(1.5, 15.0, foot_m));
         foam += smoothstep(0.34, 0.57, crest + (ripple - 0.5) * 0.30)
             * smoothstep(0.81, 1.04, sea) * 0.29 * close_w;

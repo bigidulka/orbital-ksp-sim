@@ -24,7 +24,7 @@ void main() {
     gl_Position = vec4(clip.x, clip.y, 0.0, clip.w);
 
     float mag = a_color_mag.a;
-    float twinkle = 1.0 - u_twinkle_amt * 0.24 * (0.5 + 0.5 * sin(u_time_s * (3.0 + a_phase * 4.5) + a_phase * 27.0));
+    float twinkle = 1.0 - u_twinkle_amt * 0.24 * (0.5 + 0.5 * sin(u_time_s * (3.0 + round(a_phase * 450.0) * 0.01) + a_phase * 27.0));
     gl_PointSize = clamp(1.15 + mag * 2.85, 1.1, 4.4);
     v_color = a_color_mag.rgb;
     v_brightness = (0.28 + 1.05 * mag * mag) * twinkle * u_star_vis;

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -25,6 +26,32 @@ def save(path, data):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@contextmanager
+def private_display():
+    # A nested X server isolates real input from the owner's desktop.
+    import os
+    import select
+    r, w = os.pipe()
+    prior = os.environ.get('DISPLAY')
+    x = sp.Popen(['Xwayland','-displayfd',str(w),'-geometry','1490x945',
+                          '-nolisten','tcp','-noreset'],pass_fds=[w])
+    os.close(w)
+    try:
+        assert select.select([r], [], [], 15)[0]
+        display = os.read(r, 20).strip().decode()
+        assert display.isdigit() and prior != ':'+display
+        os.environ['DISPLAY'] = ':'+display
+        yield
+    finally:
+        if prior is not None:
+            os.environ['DISPLAY'] = prior
+        else:
+            os.environ.pop('DISPLAY', None)
+        os.close(r)
+        x.terminate()
+        x.wait(timeout=10)
 
 
 class Session:
@@ -197,8 +224,10 @@ def parity(session):
                 results = q.do(*tail)
                 # Allow asynchronous atlas generation and the F2 hint to settle.
                 time.sleep(1.5)
+                q.send(camera)
                 pic = q.shot('orbit')
                 img = Image.open(pic).convert('RGB')
+                assert img.size == (1360,840), img.size
                 assert max(ImageStat.Stat(img).stddev) > 5
                 q.do('save_slot frozen')
                 assert q.read('frozen') == q.read('final')
@@ -247,7 +276,8 @@ def main():
     def session(name):
         return Session(opts.out/name, opts.binary)
     if opts.case == 'parity':
-        parity(session)
+        with private_display():
+            parity(session)
     if opts.case == 'baseline':
         baseline(session)
     if opts.case in ('baseline','rockets'):

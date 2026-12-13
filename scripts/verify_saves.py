@@ -213,28 +213,9 @@ def migrations(q, previous):
 
 
 def private_keyboard(q):
-    # A nested X server isolates real input from the owner's desktop.
-    import os
-    import select
-    r, w = os.pipe()
-    prior = os.environ.get('DISPLAY')
-    x = subprocess.Popen(['Xwayland','-displayfd',str(w),'-geometry','1490x945',
-                          '-nolisten','tcp','-noreset'],pass_fds=[w])
-    os.close(w)
-    try:
-        assert select.select([r], [], [], 15)[0]
-        display = os.read(r, 20).strip().decode()
-        assert display.isdigit() and prior != ':'+display
-        os.environ['DISPLAY'] = ':'+display
+    from verify_v15 import private_display
+    with private_display():
         resume(q)
-    finally:
-        if prior is not None:
-            os.environ['DISPLAY'] = prior
-        else:
-            os.environ.pop('DISPLAY', None)
-        os.close(r)
-        x.terminate()
-        x.wait(timeout=10)
 
 
 def keyboard(q, key):

@@ -140,7 +140,6 @@ pub struct OrbitalSimApp {
     pub(super) reusable_geo: Arc<Mutex<SceneGeometry>>,
     pub(super) last_frame_instant: Instant,
     pub(crate) fps_smooth: f32,
-    pub(super) anim_time_s: f32,
     pub(crate) toast_message: String,
 
     // KSP 1 VAB direct-manipulation & floating popover state
@@ -243,7 +242,7 @@ impl OrbitalSimApp {
             scene: AppScene::Hangar, hangar, world: None, hangar_cam: OrbitCamera::hangar_default(),
             flight_cam: OrbitCamera::flight_default(), map_cam: OrbitCamera::map_default(home_radius),
             gl_renderer, reusable_geo: Arc::new(Mutex::new(SceneGeometry::default())),
-            last_frame_instant: Instant::now(), fps_smooth: 60.0, anim_time_s: 0.0, toast_message: "VAB ready".into(),
+            last_frame_instant: Instant::now(), fps_smooth: 60.0, toast_message: "VAB ready".into(),
             dragging_part_id: None, dragging_subtree: None, dragging_root_lift: false,
             cursor_plane_pos: glam::Vec3::ZERO, current_snap: None, hovered_uid: None, hovered_parked_id: None,
             vab_pick_cache: None, angle_snap: true, show_com: false, show_cop: false, paw_anchor: None,
@@ -628,7 +627,6 @@ impl eframe::App for OrbitalSimApp {
         let real_dt=raw.clamp(1e-4,0.05);
         self.last_frame_instant = now;
         self.last_real_dt_s = real_dt as f32;
-        self.anim_time_s += real_dt as f32;
         self.fps_smooth = self.fps_smooth * 0.92 + (1.0 / raw.max(1e-6)) as f32 * 0.08;
 
         if ctx.input(|i|i.viewport().close_requested()) && !self.session_ui.confirmed
@@ -648,6 +646,7 @@ impl eframe::App for OrbitalSimApp {
             }
             if let Some(world) = &mut self.world {
                 world.last_step_us = t0.elapsed().as_secs_f64() * 1e6;
+                self.perf.simulation_us = world.last_step_us;
             }
         }
 

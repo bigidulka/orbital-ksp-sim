@@ -193,6 +193,7 @@ pub(super) struct Flow {
     spin: Vec3,
     lag: Vec3,
     t: f32,
+    vapor_cycle: f32,
     mach: f32,
     pressure: f32,
     heat: f32,
@@ -234,7 +235,8 @@ impl Flow {
             v,
             spin,
             lag,
-            t: (world.mission_time_s % 4096.) as f32,
+            t: crate::renderer::oscillator_time(world.mission_time_s),
+            vapor_cycle: (world.mission_time_s * 2.4).rem_euclid(1.) as f32,
             mach,
             pressure,
             heat,
@@ -444,7 +446,7 @@ impl Flow {
                 }
                 let vapour = self.vapor * visibility;
                 if vapour > 0.012 {
-                    let age = (seed * 1.73 + self.t * 2.4).rem_euclid(1.);
+                    let age = (seed * 1.73 + self.vapor_cycle).rem_euclid(1.);
                     let l = r * (0.12 + age * (1.4 + 0.3 * phase.sin()));
                     let pos = shoulder + (rad * sin_mu - w * cos_mu) * l - w * r * 0.25 * age;
                     let opacity = vapour
