@@ -14,13 +14,17 @@ use sim_core::craft::rescale_attach_offset;
 use sim_data::{AttachMode, AttachNodeKind, BodyDef, GameCatalog, PartDef, PartInstance, PartScale, VesselBlueprint};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Non-blocking Unix domain socket server polled once per frame inside `OrbitalSimApp::update`.
+#[cfg(unix)]
 pub struct CtlServer { listener: UnixListener, sock_path: PathBuf }
 
+#[cfg(unix)]
 impl CtlServer {
     pub fn bind(sock_path: PathBuf) -> Result<Self, String> {
         if let Some(p) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(p).map_err(|e| format!("create socket dir '{}': {e}", p.display()))?; }
@@ -51,11 +55,30 @@ impl CtlServer {
     pub fn reply(mut stream: UnixStream, json_line: &str) { let _ = writeln!(stream, "{json_line}"); let _ = stream.flush(); }
 }
 
+#[cfg(unix)]
 impl Drop for CtlServer {
     fn drop(&mut self) { let _ = std::fs::remove_file(&self.sock_path); }
 }
 
+/// Stub control server on non-Unix platforms (Windows).
+#[cfg(not(unix))]
+pub struct CtlServer;
+
+#[cfg(not(unix))]
+impl CtlServer {
+    pub fn bind(_sock_path: PathBuf) -> Result<Self, String> {
+        Err("Unix domain socket control server is only supported on Unix platforms".into())
+    }
+
+    pub fn poll_pending(&self, _max_cmds: usize) -> Vec<((), String)> {
+        Vec::new()
+    }
+
+    pub fn reply(_stream: (), _json_line: &str) {}
+}
+
 /// Send one command line to a live GUI instance over `sock_path` and return its JSON response.
+#[cfg(unix)]
 pub fn send_ctl_command(sock_path: &Path, command_line: &str) -> Result<String, String> {
     let mut stream = UnixStream::connect(sock_path).map_err(|e| format!("connect '{}': {e}", sock_path.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -66,6 +89,11 @@ pub fn send_ctl_command(sock_path: &Path, command_line: &str) -> Result<String, 
     BufReader::new(stream).read_line(&mut resp).map_err(|e| format!("read reply: {e}"))?;
     let trimmed = resp.trim().to_string();
     if trimmed.is_empty() { Err("Empty response from sim_app ctl server".into()) } else { Ok(trimmed) }
+}
+
+#[cfg(not(unix))]
+pub fn send_ctl_command(_sock_path: &Path, _command_line: &str) -> Result<String, String> {
+    Err("Unix domain socket control client is only supported on Unix platforms".into())
 }
 
 pub fn run_ctl_cli(args: &[String]) -> Result<bool, String> {

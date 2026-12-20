@@ -50,8 +50,23 @@ pub(super) struct PassTimers {
 
 impl PassTimers {
     pub(super) unsafe fn new(gl: &glow::Context) -> Self {
+        let ver = gl.version();
+        let exts = gl.supported_extensions();
+        let has_timer_query = (ver.major > 3 || (ver.major == 3 && ver.minor >= 3))
+            && !ver.is_embedded
+            || exts.contains("GL_ARB_timer_query")
+            || exts.contains("GL_EXT_timer_query")
+            || exts.contains("GL_EXT_disjoint_timer_query");
         Self {
-            ring: std::array::from_fn(|_| std::array::from_fn(|_| gl.create_query().ok())),
+            ring: std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    if has_timer_query {
+                        gl.create_query().ok()
+                    } else {
+                        None
+                    }
+                })
+            }),
             pending: Cell::new([None; RING]),
             current: Cell::new(None),
             frame: Cell::new(0),
