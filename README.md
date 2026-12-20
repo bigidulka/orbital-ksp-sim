@@ -1,6 +1,20 @@
 # orbital-ksp-sim
 
-A clean-room, data-driven 3D rocket building and spaceflight simulator written in Rust.
+[![CI](https://github.com/bigidulka/orbital-ksp-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/bigidulka/orbital-ksp-sim/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)
+
+A clean-room, 100% data-driven 3D rocket building and spaceflight simulator written in Rust (`f64` orbital & atmospheric physics, custom OpenGL 3.3 PBR/AgX renderer, Quadtree CDLOD planets, procedural DSP audio).
+
+![Polyus IX Liftoff](docs/screenshots/01_launch.jpg)
+
+## Visual Showcase
+
+| Vehicle Assembly Building (4× MSAA PBR) | Terran Orbit & Hillaire Atmosphere |
+| :---: | :---: |
+| ![VAB Hangar](docs/screenshots/02_vab.jpg) | ![Terran Orbit](docs/screenshots/03_orbit_terran.jpg) |
+| **Selene Highlands (Quadtree CDLOD)** | **Atmospheric Reentry Plasma (34 km, Mach 7+)** |
+| ![Selene Highlands](docs/screenshots/04_selene.jpg) | ![Atmospheric Reentry](docs/screenshots/05_reentry.jpg) |
 
 ## Features
 
