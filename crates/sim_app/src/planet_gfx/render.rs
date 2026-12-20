@@ -507,7 +507,10 @@ impl PlanetGfx {
 
         // Compute body-fixed geodesic offset (East, North) in meters from KSC launchpad (+X at equator)
         // so terrain hills, crawlerway, coastline, and mountains stay locked to the rotating planet!
-        let local_sub = planet.body_basis.transpose() * anchor_up;
+        let mut local_sub = planet.body_basis.transpose() * anchor_up;
+        if (local_sub - planet.pad_dir).length_squared() < 1e-9 {
+            local_sub = planet.pad_dir;
+        }
         let lat_rad = local_sub.y.clamp(-1.0, 1.0).asin();
         let lon_rad = (-local_sub.z).atan2(local_sub.x); // body-fixed -Z is +East at lon 0
         let ksc_east_m = lon_rad * planet.radius;

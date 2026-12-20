@@ -1142,9 +1142,11 @@ impl GlSceneRenderer {
             // Smart gating: skip in Map mode (all 11 bodies!); in deep orbit (`altitude_norm > 0.85`),
             // use a tight 16 m frustum if instanced/solid parts are present, or skip if only tiny geometry exists.
             let settings = self.graphics_settings.get();
+            let eff_msaa = if is_hangar { 4 } else { settings.msaa_samples };
+            let eff_scale = if is_hangar { 1.0 } else { settings.render_scale };
             let saved_frame =
                 self.post_fx
-                    .begin_hdr_pass(gl, viewport_override, settings.msaa_samples,settings.render_scale);
+                    .begin_hdr_pass(gl, viewport_override, eff_msaa, eff_scale);
             let deep_orbit = planet.enabled && !is_map_mode && planet.altitude_norm > 0.85;
             let skip_deep_orbit_shadow =
                 deep_orbit && !has_instanced && scene.solid_vertices.len() < 600;
@@ -1634,7 +1636,7 @@ impl GlSceneRenderer {
         let bloom_scale = settings.bloom_scale.clamp(0.0, 1.5);
         let bloom_strength = (if is_map_mode { 0.24 } else { 0.34 }) * bloom_scale;
         let vignette_strength = if is_map_mode { 0.08 } else { 0.14 };
-        let skip_fxaa_cas = is_map_mode || settings.msaa_samples == 1;
+        let skip_fxaa_cas = is_map_mode || is_hangar || settings.msaa_samples == 1;
         // Smart SSAO gating: skip when disabled in GraphicsSettings, in Map mode (all 11 bodies!),
         // OR distant high-orbit views (`altitude_norm > 0.7 && cam_dist > 110m`) where SSAO already outputs 1.0!
         let cam_dist = scene.camera_pos.length();
@@ -1655,7 +1657,7 @@ impl GlSceneRenderer {
         self.last_passes.set(Some(PassReadback{
             frame:self.timers.frame_id(),
             settings: GraphicsSettings{
-                render_scale: if hdr {settings.render_scale} else {1.},
+                render_scale: if hdr { if is_hangar { 1.0 } else { settings.render_scale } } else { 1.0 },
                 msaa_samples: if hdr {self.post_fx.active_samples()}else{1},
                 shadows_enabled:shadow_active,
                 ssao_enabled:hdr && ssao_strength>0.,
