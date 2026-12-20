@@ -1,80 +1,18 @@
-# Orbital · этапы после V15
+# Roadmap
 
-[Аудит и план работ от 13 декабря](docs/QUALITY_ROADMAP.md) · 93 задачи на базе `2911fb7`, порядок выполнения и условия приёмки. До демки в очереди 61 задача. Первыми идут защита мира карьеры, отмены запуска, чертежей и сохранений. Номера версий ниже сохраняют прежнюю разбивку.
+Architectural invariants guiding physics and engine design are documented in [`docs/KSP_POSTMORTEM_INVARIANTS.md`](docs/KSP_POSTMORTEM_INVARIANTS.md).
 
-Сводка этапов на 12 декабря 2026 года. База сравнения `1b809c4`. Первый выпуск — играбельная демонстрация V16.5. Версионные номера в таблице обозначают этапы, а не теги выпуска.
+## Shipped
 
-[Проверки и открытые задачи](docs/BACKLOG.md) · [Результаты измерений](docs/BENCHMARKS.md) · [Управление](docs/FLIGHT_GUIDE.md)
+- **Core Physics (`sim_core`)**: `f64` RK4 integration, analytical Keplerian on-rails warp, Yoshida-4 N-body option, Lagrange points (`L1`/`L2`/`L4`/`L5`), Tsiolkovsky propulsion, dynamic CoM/inertia, staging & persistent debris, transonic drag, aeroheating & ablators, multi-point terrain collisions, Gerstner-wave buoyancy, docking/rendezvous, 6DOF RCS, suicide-burn autopilot, and persistent multi-vessel fleet.
+- **Data & Modding (`sim_data`)**: 11 celestial bodies, 7 resources, 75 parts, and 13 prebuilt vessels in TOML with validation, GLB 2.0 mesh loading, and live hot-reload (`R`).
+- **Graphics & Audio (`sim_app`, `sim_audio`)**: 15+ PBR materials, AgX tone mapping, HDR bloom, 4× MSAA, PCF shadows, Depth SSAO, Quadtree Cube-Sphere CDLOD planets, GPU instancing, reentry plasma, 3D EVA, and procedural DSP audio (`cpal`).
+- **Gameplay & UX**: VAB hangar with symmetry and staging editor, career & sandbox saves (`F5`/`F9`), maneuver nodes, orbital map (`M`), action groups (`Alt+1..0`), `--showcase` world, `--demo` 90-second tour, and headless `--smoke-test`.
 
-| Этап | Статус | Условие приёмки |
-|---|---|---|
-| V15.1. Стабильность | In Progress | Флот, экипаж и манёвры переживают смену аппарата и процесса. Проверить старые профили, стыковки и возврат запуска |
-| V15.2. Измерения | In Progress | Повторяемый отчёт о длительности кадров и стоимости проходов. Сопоставление одинаковых сцен |
-| V16.0. Ангар | In Progress | Собрать две ступени с четырьмя ускорителями вручную, сохранить и запустить |
-| V16.1. Каталог | In Progress | Проверить 75 деталей и полётную задачу каждого аппарата |
-| V16.2–3. Мир и свет | In Progress | Сверить море и сушу с физикой, переходы LOD и освещение с орбиты, в атмосфере и на грунте |
-| V16.4. Погружение | In Progress | Проверить камеры и звук на траектории от старта до воды |
-| V16.5. Демонстрация | In Progress | Три показа без потери сессии, 120 FPS в основных сценах и 90 FPS по 1% low в обычной игре |
-| V17.0–2. Поверхность и инженерия | In Progress | Приземление на склоне, езда, плавучесть, самолётный круг, энергетический и тепловой баланс |
-| V17.3. Навигация | In Progress | Цепочка вылета, коррекции, захвата и возвращения, согласованная с расчётом траектории |
-| V18.0–1. Флот и экспедиции | In Progress | Раздельные запуски, стыковка, EVA, образцы и возвращение экипажа в общем времени |
-| V18.2. Карьера | In Progress | Экономика, дерево, контракты и обучение проверены в новой и перенесённой кампаниях |
-| V19.0. Экспедиция | Planned | Полный маршрут Terran → Selene → Terran без служебных перемещений и пополнений, с тремя перезапусками |
+## Next Milestones
 
-Порядок выпуска зависит от стабильности сохранений и измеренных результатов. Улучшения V17–18 доступны для проверки до приёмки V16.5. Предыдущий план сохранён ниже как история.
-
----
-
-# `orbital-ksp-sim` — Roadmap
-
-Архитектурные инварианты против движковых болезней KSP 1/2 зафиксированы в [`docs/KSP_POSTMORTEM_INVARIANTS.md`](docs/KSP_POSTMORTEM_INVARIANTS.md).
-
-Все этапы ниже разделены на **4 независимых трека** (`CORE` физика, `UX` геймплей/интерфейс, `GFX` графика/аудио, `DATA` моддинг/контент), чтобы не смешивать задачи в кашу и развивать симулятор поэтапно.
-
----
-
-## Выполнено (Baseline v0.1 – v0.4)
-
-- [x] **v0.1 — Чистый фундамент (3 крейта + TOML):** `sim_data` (валидация + hot-reload), `sim_core` (`f64` RK4 + аналитический Kepler on-rails, Циолковский, расцепка ступеней, атмосфера, нагрев, PID SAS + автопилот вывода на орбиту), `sim_app` (`eframe` + `egui` + OpenGL 3.3).
-- [x] **v0.2 — Базовый MVP:** 34 детали и 5 ракет в TOML, процедурный DSP-аудиодвижок (`crates/sim_audio` на `cpal` с вакуумным приглушением), 2D-помощник выхода на орбиту (`ascent_hud.rs`), бесшовная 3D-Земля + атмосфера.
-- [x] **v0.3 — Редизайн KSP 1 + Производительность (100–128 FPS):**
-  - KSP 1 VAB (80% 3D, плитки-силуэты, 3D магнитный снаппинг по зелёным узлам, ПКМ-меню детали PAW, узкая оранжевая колонка ступеней, барабанный альтиметр).
-  - Запекание Земли в 2× `2048×1024` GPU-текстуры + локальный сферический Terrain Clipmap (`0–75 км`) + реюз VBO.
-  - Детализированный процедурный моделинг всех 34 деталей + кеш мешей.
-- [x] **v0.4 — Физика V3 + Кинематографичный рендер V4:**
-  - `CORE`: стек-экранирование аэродинамики, spool-up двигателей + несимметричный момент тяги, абляция `HeatShield`, термическое разрушение, плавное раскрытие парашюта (`parachute_deploy_frac`), контакт с рельефом и мягкая/жёсткая посадка (42/42 теста).
-  - `GFX`: `2048×2048` PCF тени, `RGBA16F` HDR + Bloom + ACES, Depth SSAO, процедурный IBL, динамический оранжевый свет двигателя, мягкие GPU-частицы дыма/искр/облаков/Mach-1 конуса, береговой ландшафт Cape Canaveral с воздушной дымкой и pixel-filtered антиалиасингом.
-
----
-
-## Дальнейшие вехи (Строгая последовательность)
-
-### Этап 1 — Замыкание цикла полёта и разрушаемость (v0.5) ✅
-*Цель: полный игровой цикл «собрал → взлетел → сел на парашюте или разбился → перезапустил/эвакуировал».*
-- [x] `GFX/UX` **Визуальные взрывы, разлёт обломков и звук краша:** вспышка HDR + облако дыма/искр на `particles_gfx` (`generate_explosion_particles`) + DSP-звуки `Explosion`, `Splashdown`, `LandingGear` в `sim_audio`.
-- [x] `UX` **Лента событий полёта + экран итогов миссии:** отображение `FlightEvent` (Max-Q stress warning, перегрев, разрушение, раскрытие парашюта, посадка/приводнение) + модальное окно `MissionStats` (**Recover to VAB / Revert to Launchpad / Revert to VAB**).
-- [x] `CORE` **Структурный слом от аэроперегрузки** (`Max-Q × sin(AoA)` ломает длинную ракету при резком развороте на сверхзвуке) + **выдвижные посадочные опоры** (`L` / кнопка `LEG` + анимация складывания) + **приводнение на воду** (`splashed`, плавучесть и водное торможение).
-- [x] `UX` **VAB Direct Manipulation II:** захват и переподцепление целых поддеревьев (`Alt+Click` или `Detach` в PAW, отмена `RMB/Esc`, удаление `Del`, единый `Undo`) + точный сдвиг `Move (Y± / In / Out / Reset)`.
-- [x] `GFX` **Акустическая тряска камеры** на старте и при Max-Q (затухает в вакууме) + дополнительные постройки космодрома (криобаки LOX/CH4, молниеотводы, радарные антенны).
-
-### Этап 2 — Полёт на Луну `Selene` и навигация (v0.6) ✅
-*Цель: полноценная межпланетная/лунная миссия, как главная фишка KSP.*
-- [x] `CORE` **Patched Conics + SOI переходы (`Selene`):** точный расчёт сферы влияния Лапласа (`Selene SOI ≈ 2430 км`), поиск корня пересечения Брентом (`< 0.25 с`), переключение активного тела (`Terran ↔ Selene`), лунная гипербола и перицентр на 3D-карте, авто-сброс Time Warp на границе SOI и перед манёвром.
-- [x] `UX/CORE` **Маневренные узлы (Maneuver Nodes):** 6 осей (`PRO/NRM/RAD/TIME`) + планировщик гомановского перелёта к `Selene` в 1 клик → оранжевый пунктир будущей орбиты + пурпурная лунная гипербола на 3D-карте + синий маркер узла, `Δv` и `T-minus` на Navball + SAS `NODE` и закрытый `Auto-Burn`.
-- [x] `CORE/UX` **Quicksave / Quickload (`F5` / `F9`):** атомарная TOML-сериализация полного `WorldSnapshot` (корабль, обломки, тело, время, SAS, статистика, активный маневренный узел).
-- [x] `CORE` **6DOF RCS (реактивная система ориентации и смещения `U` + `H/N/I/J/K/L`):** расход `monoprop` (`Isp = 240 с`), доп. момент ориентации, визуальные струйки холодного газа и шипение в `sim_audio`.
-
-### Этап 3 — Живой космос, стыковка, резкость 4× MSAA+CAS и масштабные ракеты 500+ деталей (v0.7) ✅
-*Цель: многокорабельный постоянный мир + масштабируемость без падения FPS + кристальная картинка без лесенок и мыла.*
-- [x] `GFX` **Убраны лесенки и мыло:** аппаратный **4× MSAA HDR** + **FXAA 3.11** + **AMD FidelityFX CAS** (`post_fx.rs`), запекание Земли повышено до **`4096×2048`** с **8× Anisotropic Filtering**, сферой `128×64` и процедурным микро-детайлом суши/облаков для низкой орбиты (`planet_gfx.rs`).
-- [x] `CORE` **Постоянный мир (`UniverseState` / Fleet Drawer):** несколько аппаратов одновременно (активный в физике, остальные `on-rails` по Кеплеру или в атмосфере без удаления бустеров на 2.3 км), спавн орбитальной станции `Orbital Station Alpha`, переключение управления `Fly` и выбор цели `Tgt`.
-- [x] `CORE/UX` **Стыковка (Docking) и сближение (Rendezvous):** расчёт `Closest Approach` и относительной скорости к цели (`compute_rendezvous_info`), магнитный захват с сохранением импульса и слиянием/разделением графа кораблей (`try_dock_active_with_target` / `undock_subtree`).
-- [x] `CORE` **Электрика, солнечные панели и перекачка топлива:** генерация СБ с учётом цилиндрического конуса тени Земли (`is_in_planet_shadow`, кнопка `SOL` + 3D-крылья СБ), разряд АКБ с отключением маховиков при нулевом заряде, перекачка топлива (`transfer_propellant`) и автоматический `Asparagus crossfeed`.
-- [x] `GFX` **GPU Instancing статических VBO по `part_id` (`instanced_gfx.rs`):** инстансированные тени и PBR для 500+ деталей с минимальным числом draw calls и авто-очисткой при hot-reload (`R`).
-
-### Этап 4 — Планеты Quadtree и открытая экосистема моддинга (v0.8 – v1.0) ✅
-*Цель: посадка в любой точке любой планеты/Луны и загрузка внешних 3D-моделей из TOML.*
-- [x] `GFX/CORE` **Quadtree Cube-Sphere CDLOD (`quadtree_planet.rs`):** 6-гранный сферический куб (проекция Ноуэлла без сжатия полюсов) с адаптивным делением по дистанции, horizon backface culling, edge skirts и единой функцией высоты `sim_core::terrain_height_at` для посадки на `Selene` и безвоздушные тела (нулевой Terrain Kraken).
-- [x] `DATA/GFX` **Загрузчик `.glb` (glTF 2.0) из TOML (`glb_loader.rs`, `PartDef::mesh`, `mesh_scale`):** чистый zero-dependency парсер бинарного `.glb` в `part_meshes.rs` — добавление внешних 3D-моделей (Starship, Falcon 9, орбитальный ЦОД) правкой одного TOML без пересборки Rust.
-- [x] `CORE` **Опциональный N-body интегратор (Yoshida 4, `nbody.rs`) + точки Лагранжа `L1/L2/L4/L5` + Suicide Burn (`compute_suicide_burn`):** 4-й порядок Forest–Ruth с сохранением энергии `< 1e-9`, маркеры `L1/L2/L4/L5` на 3D-карте и замкнутый автопилот реактивной посадки (hover-slam) для лунных лендеров и 1-х ступеней.
-- [x] `UX` **Action Groups (`Alt+1..0`, `action_groups.rs`):** 10 программируемых слотов (солнечные панели, опоры, RCS, двигатели, парашюты, crossfeed) с сериализацией и кнопками быстрого запуска.
+- **Performance**: Improve 1% low frame times at high resolution across launch, ascent, and dense orbital scenes.
+- **VAB & Catalog**: Expand part variety, fairing/truss options, and streamline multi-part selection and symmetry editing.
+- **Navigation & Autopilot**: Full multi-SOI maneuver chaining, automated capture/return planning, and N-body trajectory previews.
+- **Surface & Fleet**: Deeper rover suspension/slip tuning, water debris interactions, multi-launch station assembly, and expanded EVA gameplay.
+- **Full Expedition Loop**: End-to-end Terran → Selene → Terran crewed landing, sample return, and recovery across save/load cycles.

@@ -24,7 +24,7 @@ F6 или Demo запускают девять эпизодов за 90 секу
 
 Это приближённая модель для игры. В ядре используются простые формы деталей, у симметричной группы остаются общая температура и запас аблятора. Визуальный слой опирается на сетку модели. Для протяжённого следа выбираются до 48 наиболее заметных открытых контуров активного аппарата. В объёме между ними газодинамика не решается. У соседних аппаратов и обломков нет собственного такого же следа.
 
-В чистом каталоге запусти `python3 "$root/scripts/benchmark_tour.py" --reentry`, где `root` указывает на корень проекта. Нужны собранный релиз, графическая сессия X11 или XWayland и ImageMagick. Скрипт выполнит три коротких входа в атмосферу и сохранит кадры капсулы, полёта целого аппарата, перехода через скорость звука и орбиты без атмосферы.
+Для проверки запуска в headless-режиме используй встроенный `./target/release/sim_app --smoke-test`.
 
 ## Данные
 
@@ -35,18 +35,10 @@ F6 или Demo запускают девять эпизодов за 90 секу
 Для проверки используй отдельный рабочий каталог. Тест полётов создаёт изолированную копию данных и удаляет её при завершении. Для GUI нужен пустой каталог, графическая сессия и ImageMagick. Скрипт бенчмарка запишет JSON и PNG в текущем рабочем каталоге.
 
 ```bash
-root="$PWD"
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
-nice -n 10 ionice -c 3 cargo build --workspace --release --locked --offline
-nice -n 10 ionice -c 3 cargo test --workspace --release --locked --offline
-nice -n 10 ionice -c 3 target/release/sim_app --smoke-test
-parent="$HOME/Projects/_tmp/orbital-verification"
-mkdir -p "$parent"
-nice -n 10 ionice -c 3 python3 scripts/verify_flight.py "$parent" --stress
-cd "$(mktemp -d "$parent/tour-XXXXXX")"
-nice -n 10 ionice -c 3 python3 "$root/scripts/benchmark_tour.py"
-cd "$(mktemp -d "$parent/steady-XXXXXX")"
-nice -n 10 ionice -c 3 python3 "$root/scripts/benchmark_tour.py" --steady
+nice -n 10 ionice -c 3 cargo build --workspace --release --locked
+nice -n 10 ionice -c 3 cargo test --workspace --release --locked
+nice -n 10 ionice -c 3 ./target/release/sim_app --smoke-test
 ```
 
 Команды передаются как отдельные аргументы `sim_app headless` или через локальный `sim_app ctl --sock <путь>`. Для записи PNG и реального времени кадра требуется графическое окно с `--ctl-sock <путь>`.

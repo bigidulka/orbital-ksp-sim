@@ -1,41 +1,75 @@
-# `orbital-ksp-sim`
+# orbital-ksp-sim
 
-Clean-room, 100% data-driven KSP-class rocket building & spaceflight simulator written in Rust.
+A clean-room, data-driven 3D rocket building and spaceflight simulator written in Rust.
 
-## Flight preview
+## Features
 
-Run `./target/release/sim_app --demo --no-vsync` for the live tour. F6 starts the tour from an existing session. Esc restores it. Enter takes the controls in a practice session, then F6 returns to your own flight. Omit `--demo` for free assembly. Saves remain under `data/saves/`.
-
-[Flight guide](docs/FLIGHT_GUIDE.md) · [Roadmap](ROADMAP.md) · [Open work](docs/BACKLOG.md) · [Measurements](docs/BENCHMARKS.md)
+- **4-crate Rust workspace** with strict separation between data schemas (`sim_data`), headless physics (`sim_core`), procedural audio (`sim_audio`), and the native OpenGL renderer (`sim_app`).
+- **High-precision `f64` physics kernel**:
+  - 4th-order Runge-Kutta (RK4) powered and atmospheric flight with inverse-square gravity, $J_2$ oblateness, and rotating planet frame.
+  - Exact analytical two-body Keplerian on-rails propagation for high time warp (`10×`–`10000×`) with zero drift.
+  - Optional **Yoshida 4th-order N-body integrator** with Lagrange points (`L1`/`L2`/`L4`/`L5`).
+  - Tsiolkovsky propulsion with ambient-pressure thrust interpolation, stage-isolated propellant flow, dynamic CoM/inertia updates, multi-stage decouplers, and debris persistence.
+  - Transonic Mach drag, AoA lift/stability, Sutton-Graves aeroheating, ablative heat shields, multi-point terrain collisions, and **Gerstner-wave ocean buoyancy**.
+  - PID-tuned SAS, gimbal/reaction-wheel/fin authority, 6DOF RCS, gravity-turn ascent autopilot, suicide-burn landing autopilot, maneuver nodes, docking/rendezvous, and persistent multi-vessel fleet.
+- **Rich content catalog** (`data/`):
+  - **11 celestial bodies**, **7 resources**, **75 parts**, and **13 prebuilt vessels** defined in TOML.
+- **Custom OpenGL 3.3+ renderer**:
+  - Floating-origin `f64`-backed rendering with **15+ PBR materials**, **AgX** tone mapping, HDR **Bloom**, **4× MSAA**, PCF shadows, and Depth SSAO.
+  - **Quadtree Cube-Sphere CDLOD** planets with unified CPU/GPU terrain height.
+  - Atmospheric scattering, volumetric-style engine exhaust plumes, reentry plasma glow, and **3D EVA**.
+  - **GLB 2.0 loader** for custom external 3D part meshes referenced directly from TOML.
+- **Procedural DSP audio (`cpal`)**: real-time synthesized rocket rumble, staging, RCS hiss, aerodynamic buffet, explosions, and vacuum low-pass muffling.
+- **100% TOML modding & live hot-reload**: edit any file under `data/` and press **`R`** in-game to reload without restarting.
 
 ## Architecture
 
-4-crate Cargo workspace with strict separation of concerns:
+| Crate | Responsibility |
+|---|---|
+| `crates/sim_data` | Pure `serde`/`toml` schemas, validation, and lock-free `Arc<GameCatalog>` loader with hot-reload. |
+| `crates/sim_core` | Deterministic `f64` orbital, atmospheric, thermal, buoyancy, collision, docking, and career physics kernel. |
+| `crates/sim_audio` | Procedural DSP sound synthesis and mixing via `cpal`. |
+| `crates/sim_app` | Native `eframe`/`egui`/`glow` 3D application (VAB hangar, flight scene, orbital map, CLI/headless modes). |
 
-- **`crates/sim_audio`**: Procedural sound synthesis and audio mixing.
+## Quickstart
 
-- **`crates/sim_data`**: Pure `serde`/`toml` schema, validator, and lock-free `Arc<GameCatalog>` loader with live hot-reload. Zero physics or graphics dependencies.
-- **`crates/sim_core`**: Deterministic `f64` (`glam::DVec3` / `DQuat`) orbital & atmospheric physics kernel with zero UI/graphics dependencies:
-  - 4th-order Runge-Kutta (RK4) powered/atmospheric flight integration + inverse-square gravity + $J_2$ oblateness + rotating planet frame (eastward launch velocity bonus).
-  - Exact analytical two-body Keplerian rail propagation for `10×..10000×` time warp (zero energy/angular-momentum drift).
-  - Real Tsiolkovsky rocket propulsion ($\dot{m} = F_{\text{vac}} / (I_{\text{sp,vac}} g_0)$, ambient-pressure thrust interpolation $F(P) = F_{\text{vac}} - (F_{\text{vac}} - F_{\text{sl}})(P/P_0)$) with stage-isolated propellant burn and dynamic CoM/inertia tensor updates.
-  - Multi-stage decouplers splitting detached boosters into independently simulated `DebrisBody` entities with real equal-and-opposite separation impulse.
-  - Transonic Mach drag rise $C_d(M)$, Angle-of-Attack lift & CoP-vs-CoM weathercock stability torque, and Sutton-Graves convective aeroheating + Stefan-Boltzmann radiative cooling.
-  - PID-tuned SAS (`OFF`, `HOLD`, `PROGRADE`, `RETROGRADE`, `RADIAL OUT`, `NORMAL`), TVG engine gimbal + reaction wheels + aero fin authority, plus 1-click Gravity-Turn Ascent Autopilot.
-  - Live osculating conic elements (`Ap`, `Pe`, `e`, `i`, `a`, `T`, `T-to-Ap/Pe`) and 192-point Keplerian ellipse sampling.
-- **`crates/sim_app`**: Native Rust GPU application (`eframe` + `egui` + `glow` OpenGL 3.3+ custom 3D renderer via `egui::PaintCallback`) featuring:
-  1. **Hangar / VAB**: Part catalog from `data/parts/*.toml`, Top/Bottom/Radial attach with `1×..8×` symmetry, live 3D CoM/CoP markers, stage-by-stage Δv/TWR/mass breakdown, staging editor, save/load TOML blueprints, and live TOML hot-reload.
-  2. **Launchpad & 3D Flight**: Floating-origin `f64`-backed 3D rendering, planet curvature, sky-to-space atmospheric scattering transition, animated pressure-expanding engine exhaust plumes, staging debris, aeroheating glow, artificial-horizon Navball, and mission HUD.
-  3. **Orbital Map View (`M`)**: Full planet + atmosphere shell + Moon (`Selene`) + analytical Keplerian orbit ellipse with projected `Ap`, `Pe`, and vessel badges.
+### System dependencies (Linux)
 
-## Declarative Data & Modding (`data/`)
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  libasound2-dev libx11-dev libxi-dev \
+  libgl1-mesa-dev libxkbcommon-dev libwayland-dev
+```
 
-Zero planet constants, propellant densities, or rocket part stats are hardcoded in Rust. Edit any file under `data/` and press **`R`** (or click **Hot-Reload TOML**) to apply live:
+Windows and macOS require only a standard Rust toolchain (`rustup`).
 
-- `data/resources.toml` — propellants & densities (`lox`, `ch4`, `rp1`, `lh2`, `monoprop`, `ec`, `ablator`)
-- `data/bodies/solar_lite.toml` — celestial bodies (`terran`, `selene`), gravity `mu_m3_s2`, `j2`, rotation period, launchpad coordinates, tabular atmosphere profile
-- `data/parts/{pods,tanks,engines,structural}.toml` — all command pods, tanks, liquid engines, decouplers, fins, nosecones, heat shields, reaction wheels, parachutes
-- `data/vessels/{orbital_starter,heavy_ssto_demo}.toml` — prebuilt and user-saved rocket blueprints
+### Build & Run
+
+```bash
+# Build optimized release binary
+cargo build --release --bin sim_app
+
+# Launch the live seamless showcase world
+./target/release/sim_app --showcase
+
+# Play the 90-second interactive tour
+./target/release/sim_app --demo
+
+# Run the headless end-to-end smoke test (TOML + VAB + Ascent-to-Orbit)
+./target/release/sim_app --smoke-test
+
+# Launch directly into free assembly / flight
+./target/release/sim_app
+```
+
+On Windows, replace `./target/release/sim_app` with `.\target\release\sim_app.exe`.
+
+### Test
+
+```bash
+cargo test --workspace
+```
 
 ## Controls
 
@@ -46,25 +80,26 @@ Zero planet constants, propellant densities, or rocket part stats are hardcoded 
 | `Space` | Fire next stage (engines, decouplers, parachutes) |
 | `W` `A` `S` `D` `Q` `E` | Pitch / Yaw / Roll |
 | `T` / `1`–`5` | Toggle SAS / Hold, Prograde, Retrograde, Radial Out, Normal |
-| `G` | Toggle Gravity-Turn Ascent Autopilot |
-| `,` / `.` | Decrease / Increase time warp (`1×..4×` physics, `10×..10000×` on-rails) |
-| `M` | Toggle Orbital Map View |
+| `G` | Toggle gravity-turn ascent autopilot |
+| `L` | Toggle landing gear |
+| `U` + `H`/`N`/`I`/`J`/`K`/`L` | Toggle / translate 6DOF RCS |
+| `Alt+1..0` | Trigger action groups |
+| `,` / `.` | Decrease / increase time warp (`1×`–`4×` physics, `10×`–`10000×` on-rails) |
+| `M` | Toggle orbital map view |
+| `F5` / `F9` | Quicksave / Quickload |
+| `F6` | Start / stop 90-second demo tour |
 | `R` | Hot-reload all `data/**/*.toml` configs |
 | `Esc` | Return to Hangar / VAB |
 | Mouse Drag / Scroll | Orbit / Zoom 3D camera |
 
-## Build, Run & Verify
+## Documentation
 
-```bash
-# Run full automated physics & schema test suite (release)
-cargo test --workspace --release
+- [Flight Guide](docs/FLIGHT_GUIDE.md)
+- [Roadmap](ROADMAP.md)
+- [Backlog](docs/BACKLOG.md)
+- [Benchmarks](docs/BENCHMARKS.md)
+- [Architecture Invariants](docs/KSP_POSTMORTEM_INVARIANTS.md)
 
-# Build optimized release binary
-cargo build --workspace --release
+## License
 
-# Headless end-to-end smoke test (TOML load + VAB + Ascent-to-Orbit + 3D mesh buffers)
-./target/release/sim_app --smoke-test
-
-# Launch interactive 3D simulator
-./target/release/sim_app
-```
+Licensed under the [MIT License](LICENSE).
