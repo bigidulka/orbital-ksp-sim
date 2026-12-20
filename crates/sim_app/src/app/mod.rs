@@ -116,6 +116,7 @@ pub struct OrbitalSimApp {
     pub(crate) session_ui: slot_menu::SessionUi,
     pub(crate) checkpoint: Option<sessions::Checkpoint>,
     pub(crate) demo: Option<showcase::Demo>,
+    pub(crate) showcase: Option<showcase::ShowcaseState>,
     pub(crate) tour_return: Option<showcase::Demo>,
     pub(crate) perf: showcase::Perf,
     pub(crate) layers:(bool,bool),
@@ -237,7 +238,7 @@ impl OrbitalSimApp {
         ui_settings.career_mode = career.mode == CareerMode::Career;
         let quicksave_path = profiles::quick(&data_dir,career.mode);
         let mut app = Self {
-            session_ui: Default::default(), checkpoint: None, demo:None, tour_return:None, perf:Default::default(), layers:(true,true), show_controls:false,
+            session_ui: Default::default(), checkpoint: None, demo:None, showcase:None, tour_return:None, perf:Default::default(), layers:(true,true), show_controls:false,
             catalog, data_dir, career, career_tab: career_ui::CareerTab::Science,
             show_career_drawer: false, show_subassemblies: false, subassembly_name_input: "Booster Stage".into(),
             pause_menu_open: false, settings_open: false, ui_settings, interplanetary_plan: None,

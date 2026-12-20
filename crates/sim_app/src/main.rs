@@ -321,6 +321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let tour=args.iter().any(|a|a=="--demo");
+    let showcase=args.iter().any(|a|a=="--showcase");
     let native_options = eframe::NativeOptions {
         vsync: !args.iter().any(|a|a=="--no-vsync"),
         viewport: egui::ViewportBuilder::default()
@@ -345,7 +346,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ctl_server_opt.take(),
                 )
                 .expect("Failed to initialize orbital-ksp-sim");
-            if tour {app.begin_demo();}
+            if showcase {app.begin_showcase();} else if tour {app.begin_demo();}
             Ok(Box::new(app))
         }),
     )?;

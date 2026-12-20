@@ -505,7 +505,10 @@ impl OrbitalSimApp {
                 });
             return;
         }
-        let Some(d) = self.demo.as_ref() else { return };
+        let Some(d) = self.demo.as_ref() else {
+            self.draw_showcase_bar(ctx);
+            return;
+        };
         let t = d.start.elapsed().as_secs_f32();
         let mut take = None;
         egui::Area::new(egui::Id::new("tour"))
@@ -546,6 +549,357 @@ impl OrbitalSimApp {
             });
         if let Some(choice) = take {
             self.end_demo(choice);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShowcaseSpot {
+    Pad,
+    Station,
+    Docking,
+    Selene,
+    Ares,
+    Reentry,
+    Vab,
+}
+
+pub(crate) struct ShowcaseState {
+    pub active: ShowcaseSpot,
+    pub collapsed: bool,
+    pub pad_id: u64,
+    pub station_id: u64,
+    pub ferry_id: u64,
+    pub selene_id: u64,
+    pub ares_id: u64,
+    pub reentry_id: u64,
+}
+
+fn spawn_showcase_vessel(
+    world: &mut SimWorld,
+    catalog: &GameCatalog,
+    vessel_key: &str,
+    fallback_key: &str,
+    body_id: &str,
+    pos: glam::DVec3,
+    vel: glam::DVec3,
+    rot: glam::DQuat,
+    landed: bool,
+) -> Option<u64> {
+    let bp = catalog
+        .vessels
+        .get(vessel_key)
+        .or_else(|| catalog.vessels.get(fallback_key))
+        .or_else(|| catalog.vessels.values().next())?;
+    let mut v = sim_core::Vessel::from_blueprint(bp, catalog).ok()?;
+    v.pos = pos;
+    v.vel = vel;
+    v.rot = rot;
+    v.landed = landed;
+    v.throttle = 0.0;
+    v.mark_mass_dirty();
+    v.recompute_mass_properties(catalog);
+    Some(world.universe.spawn_background_vessel(body_id.to_string(), v, false))
+}
+
+impl OrbitalSimApp {
+    /// Launch a single persistent live Showcase world containing vessels at:
+    /// Terran Pad, LEO Station & Docking Ferry, Selene orbit, Ares orbit, and Terran Reentry.
+    pub(crate) fn begin_showcase(&mut self) {
+        if self.demo.is_some() {
+            self.end_demo(false);
+        }
+        let catalog = self.catalog.clone();
+        let pad_key = if catalog.vessels.contains_key("orbital_starter") {
+            "orbital_starter"
+        } else {
+            catalog
+                .vessels
+                .keys()
+                .next()
+                .map(String::as_str)
+                .unwrap_or("orbital_starter")
+        };
+        self.hangar.load_preset(pad_key, &catalog);
+        let mut world = match SimWorld::new_on_launchpad(catalog.clone(), &self.hangar.blueprint) {
+            Ok(w) => w,
+            Err(e) => {
+                self.toast_message = format!("Showcase failed: {e}");
+                return;
+            }
+        };
+        world.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+        let pad_id = world.universe.active_vessel_id;
+
+        // 1. Terran LEO: haven_station + dawn_ferry ~120 m behind for immediate docking
+        let terran = world.body().clone();
+        let leo_alt = 135_000.0;
+        let leo_r = terran.radius_m + leo_alt;
+        let leo_v = (terran.mu_m3_s2 / leo_r).sqrt();
+        let st_pos = glam::DVec3::new(leo_r, 0.0, 0.0);
+        let st_vel = glam::DVec3::new(0.0, 0.0, -leo_v);
+        let station_id = spawn_showcase_vessel(
+            &mut world,
+            &catalog,
+            "haven_station",
+            "orbital_starter",
+            &terran.id,
+            st_pos,
+            st_vel,
+            glam::DQuat::IDENTITY,
+            false,
+        )
+        .unwrap_or(pad_id);
+
+        let ferry_pos = st_pos + glam::DVec3::new(0.0, 0.0, 120.0);
+        let ferry_id = spawn_showcase_vessel(
+            &mut world,
+            &catalog,
+            "dawn_ferry",
+            "orbital_starter",
+            &terran.id,
+            ferry_pos,
+            st_vel,
+            glam::DQuat::from_rotation_x(-std::f64::consts::FRAC_PI_2),
+            false,
+        )
+        .unwrap_or(pad_id);
+
+        // 2. Moon Selene: moon_lander_demo in low circular orbit
+        let selene_id = if let Some(selene) = catalog.body("selene").cloned() {
+            let r = selene.radius_m + 15_000.0;
+            let v = (selene.mu_m3_s2 / r).sqrt();
+            spawn_showcase_vessel(
+                &mut world,
+                &catalog,
+                "moon_lander_demo",
+                "orbital_starter",
+                "selene",
+                glam::DVec3::new(r, 0.0, 0.0),
+                glam::DVec3::new(0.0, 0.0, -v),
+                glam::DQuat::IDENTITY,
+                false,
+            )
+            .unwrap_or(pad_id)
+        } else {
+            pad_id
+        };
+
+        // 3. Mars Ares: moraine_scout in low circular orbit
+        let ares_id = if let Some(ares) = catalog.body("ares").cloned() {
+            let r = ares.radius_m + 45_000.0;
+            let v = (ares.mu_m3_s2 / r).sqrt();
+            spawn_showcase_vessel(
+                &mut world,
+                &catalog,
+                "moraine_scout",
+                "orbital_starter",
+                "ares",
+                glam::DVec3::new(r, 0.0, 0.0),
+                glam::DVec3::new(0.0, 0.0, -v),
+                glam::DQuat::IDENTITY,
+                false,
+            )
+            .unwrap_or(pad_id)
+        } else {
+            pad_id
+        };
+
+        // 4. Atmospheric reentry capsule at Terran (32.5 km, Mach ~6.8)
+        let up = glam::DVec3::X;
+        let east = glam::DVec3::NEG_Z;
+        let re_pos = up * (terran.radius_m + 32_500.0);
+        let re_vel = east * 2_250.0 - up * 240.0;
+        let re_nose = (-re_vel.normalize() * 0.85 + up * 0.52).normalize();
+        let re_rot = glam::DQuat::from_rotation_arc(glam::DVec3::Y, re_nose);
+        let reentry_id = spawn_showcase_vessel(
+            &mut world,
+            &catalog,
+            "selene_return",
+            "orbital_starter",
+            &terran.id,
+            re_pos,
+            re_vel,
+            re_rot,
+            false,
+        )
+        .unwrap_or(pad_id);
+
+        let body_r = terran.radius_m;
+        world.step_frame(1.0 / 60.0);
+        self.world = Some(world);
+        self.showcase = Some(ShowcaseState {
+            active: ShowcaseSpot::Pad,
+            collapsed: false,
+            pad_id,
+            station_id,
+            ferry_id,
+            selene_id,
+            ares_id,
+            reentry_id,
+        });
+        self.career.mode = CareerMode::Sandbox;
+        self.ui_settings.career_mode = false;
+        self.map_cam = OrbitCamera::map_default(body_r);
+        self.flight_cam = OrbitCamera::flight_default();
+        self.map_focus_body_id = None;
+        self.fx_solver.reset();
+        self.flight_paused = false;
+        self.pause_menu_open = false;
+        self.settings_open = false;
+        self.scene = AppScene::Flight;
+        self.refresh_flight_dv_cache();
+        self.toast_message =
+            "Showcase: единый живой мир запущен (G — авто-орбита, панель сверху)".into();
+    }
+
+    pub(crate) fn showcase_switch(&mut self, spot: ShowcaseSpot) {
+        let Some(st) = self.showcase.as_mut() else {
+            return;
+        };
+        st.active = spot;
+        if spot == ShowcaseSpot::Vab {
+            self.scene = AppScene::Hangar;
+            self.audio.trigger(SoundEvent::UiClick);
+            return;
+        }
+        let target_id = match spot {
+            ShowcaseSpot::Pad => st.pad_id,
+            ShowcaseSpot::Station => st.station_id,
+            ShowcaseSpot::Docking => st.ferry_id,
+            ShowcaseSpot::Selene => st.selene_id,
+            ShowcaseSpot::Ares => st.ares_id,
+            ShowcaseSpot::Reentry => st.reentry_id,
+            ShowcaseSpot::Vab => unreachable!(),
+        };
+        let station_id = st.station_id;
+        let Some(w) = self.world.as_mut() else {
+            return;
+        };
+        match w.switch_to_vessel(target_id) {
+            Ok(name) => {
+                if spot == ShowcaseSpot::Docking {
+                    w.universe.target_vessel_id = Some(station_id);
+                    w.refresh_rendezvous();
+                }
+                self.fx_solver.reset();
+                self.flight_cam = OrbitCamera::flight_default();
+                self.flight_cam.distance = match spot {
+                    ShowcaseSpot::Pad => 28.0,
+                    ShowcaseSpot::Station => 24.0,
+                    ShowcaseSpot::Docking => 18.0,
+                    ShowcaseSpot::Selene => 16.0,
+                    ShowcaseSpot::Ares => 16.0,
+                    ShowcaseSpot::Reentry => 18.0,
+                    ShowcaseSpot::Vab => 22.0,
+                };
+                self.scene = AppScene::Flight;
+                self.flight_paused = false;
+                self.map_focus_body_id = None;
+                self.refresh_flight_dv_cache();
+                self.audio.trigger(SoundEvent::UiClick);
+                self.toast_message = format!("Showcase: {name}");
+            }
+            Err(e) => {
+                self.toast_message = format!("Switch failed: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn showcase_auto_orbit(&mut self) {
+        self.showcase_switch(ShowcaseSpot::Pad);
+        if let Some(w) = self.world.as_mut() {
+            w.autopilot.enabled = true;
+            w.autopilot.target_orbit_alt_m = self.target_orbit_alt_m;
+            w.vessel.throttle = 1.0;
+            if w.vessel.landed {
+                w.trigger_stage();
+            }
+            self.flight_paused = false;
+            self.toast_message = "Авто-вывод на орбиту запущен (G — перехват)".into();
+        }
+    }
+
+    pub(super) fn draw_showcase_bar(&mut self, ctx: &egui::Context) {
+        if self.demo.is_some() {
+            return;
+        }
+        let Some(st) = self.showcase.as_ref() else {
+            return;
+        };
+        let active = st.active;
+        let collapsed = st.collapsed;
+        let mut action: Option<ShowcaseSpot> = None;
+        let mut toggle_collapse = false;
+        let mut auto_orbit = false;
+        let mut exit_showcase = false;
+
+        egui::Area::new(egui::Id::new("showcase_bar"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 42.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(205))
+                    .stroke(egui::Stroke::new(1.0_f32, KSP_CYAN.gamma_multiply(0.55)))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .corner_radius(6.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::Vec2::new(4.0, 0.0);
+                            if ui
+                                .small_button(if collapsed {
+                                    "▸ Showcase"
+                                } else {
+                                    "▾ Showcase"
+                                })
+                                .clicked()
+                            {
+                                toggle_collapse = true;
+                            }
+                            if !collapsed {
+                                let items = [
+                                    (ShowcaseSpot::Pad, "Старт"),
+                                    (ShowcaseSpot::Station, "Орбита/Станция"),
+                                    (ShowcaseSpot::Docking, "Стыковка"),
+                                    (ShowcaseSpot::Selene, "Луна Selene"),
+                                    (ShowcaseSpot::Ares, "Марс Ares"),
+                                    (ShowcaseSpot::Reentry, "Вход"),
+                                    (ShowcaseSpot::Vab, "Ангар VAB"),
+                                ];
+                                for (spot, label) in items {
+                                    if ui.selectable_label(active == spot, label).clicked() {
+                                        action = Some(spot);
+                                    }
+                                }
+                                ui.separator();
+                                if ui.small_button("Авто-орбита").clicked() {
+                                    auto_orbit = true;
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Закрыть Showcase")
+                                    .clicked()
+                                {
+                                    exit_showcase = true;
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if toggle_collapse {
+            if let Some(st) = self.showcase.as_mut() {
+                st.collapsed = !st.collapsed;
+            }
+        }
+        if auto_orbit {
+            self.showcase_auto_orbit();
+        }
+        if let Some(spot) = action {
+            self.showcase_switch(spot);
+        }
+        if exit_showcase {
+            self.showcase = None;
         }
     }
 }

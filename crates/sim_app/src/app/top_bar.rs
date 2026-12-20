@@ -256,6 +256,7 @@ impl OrbitalSimApp {
                         self.audio.trigger(SoundEvent::UiClick);
                     }
                     if ui.small_button("▶ Demo").on_hover_text("90 s tour   [F6]").clicked(){self.begin_demo();}
+                    if ui.small_button("★ Showcase").on_hover_text("Единый живой мир без перезапусков").clicked(){self.begin_showcase();}
                     if self.world.is_some() && ui.small_button("Systems").clicked(){self.show_controls=!self.show_controls;}
                     let has_world = self.world.is_some();
                     if ui

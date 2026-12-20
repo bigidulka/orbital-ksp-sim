@@ -965,15 +965,13 @@ fn push_docking_port(verts: &mut Vec<MeshVertex>, r: f32, y_top: f32, depth: f32
     // Rendezvous alignment ring & 3 recessed guide beacons (readable on orbital approach)
     let beacon = rgba_mat([0.28, 0.92, 0.52], MAT_WHITE_PAINT, 0.72);
     let target = mt(PAINT_BLACK, MAT_WHITE_PAINT);
-    Lathe::start(r * 0.28, y_top - depth * 0.56)
-        .to(r * 0.32, y_top - depth * 0.56, target)
+    Lathe::start(r * 0.28, y_top - depth * 0.54)
         .to(r * 0.32, y_top - depth * 0.535, target)
-        .to(r * 0.28, y_top - depth * 0.535, target)
-        .turn(verts, Mat4::IDENTITY, 18);
-    for k in 0..3 {
-        let a = TAU * (k as f32) / 3.0 + PI / 6.0;
+        .turn(verts, Mat4::IDENTITY, 6);
+    for k in 0..2 {
+        let a = PI * (k as f32);
         let p = Vec3::new(a.cos() * r * 0.87, y_top + 0.008, a.sin() * r * 0.87);
-        push_sphere(verts, p, (r * 0.028).max(0.012), 6, 4, beacon);
+        push_sphere(verts, p, (r * 0.028).max(0.012), 3, 2, beacon);
     }
 }
 
