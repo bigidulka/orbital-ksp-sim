@@ -1,7 +1,7 @@
 use super::{FlightEventKind, SimWorld};
 use crate::{
     craft::RuntimePart,
-    terrain::{terrain_sample_at, TerrainSample},
+    terrain::{terrain_sample_at, wave_height_and_normal, TerrainSample},
 };
 use glam::{DQuat, DVec2, DVec3};
 use sim_data::{BodyDef, PartModule};
@@ -229,6 +229,53 @@ impl SimWorld {
         })
     }
 
+    fn immersed_volume_and_buoyancy(
+        &self,
+        body: &BodyDef,
+        inv_planet: DQuat,
+        up: DVec3,
+        com_alt: f64,
+        g: f64,
+        time_s: f64,
+    ) -> (f64, DVec3, DVec3) {
+        let mut volume = 0.0;
+        let mut buoyancy_force = DVec3::ZERO;
+        let mut buoyancy_torque = DVec3::ZERO;
+        let sea_r = body.radius_m;
+        let has_ocean = body.atmosphere.is_some();
+        for p in &self.vessel.parts {
+            let Some(def) = self.catalog.part(&p.part_id) else {
+                continue;
+            };
+            let dims = p.dimensions(def);
+            for (pos, rot) in part_copies(p) {
+                let r_rel = self.vessel.rot * (pos - self.vessel.mass_props.com_body);
+                let part_world = up * (sea_r + com_alt) + r_rel;
+                let (wave_h, wave_n_bf) = if has_ocean {
+                    wave_height_and_normal(body, inv_planet * part_world, time_s)
+                } else {
+                    (0.0, inv_planet * up)
+                };
+                let local_up = (inv_planet.inverse() * wave_n_bf).normalize_or(up);
+                let axis = self.vessel.rot * rot * DVec3::Y;
+                let v_part = wet_volume(
+                    dims.height,
+                    dims.radius_bottom,
+                    dims.radius_top,
+                    com_alt + r_rel.dot(up) - wave_h,
+                    axis.dot(up),
+                );
+                if v_part > 0.0 {
+                    volume += v_part;
+                    let f_bi = local_up * (v_part * WATER_DENSITY * g);
+                    buoyancy_force += f_bi;
+                    buoyancy_torque += r_rel.cross(f_bi);
+                }
+            }
+        }
+        (volume, buoyancy_force, buoyancy_torque)
+    }
+
     fn immersed_volume_m3(&self, up: DVec3, com_alt: f64) -> f64 {
         let mut volume = 0.0;
         for p in &self.vessel.parts {
@@ -281,11 +328,46 @@ impl SimWorld {
     pub(super) fn step_landed_surface(&mut self, body: &BodyDef, omega: DVec3, dt: f64) -> bool {
         let spin = DQuat::from_rotation_y(body.angular_velocity_rad_s() * dt);
         if self.vessel.splashed {
-            // Keep the solved waterline when following the rotating ocean.
+            // Active wave buoyancy: keep following the rotating ocean while letting
+            // per-part Gerstner wave forces heave and rock the vessel stably.
             self.vessel.pos = spin * self.vessel.pos;
             self.vessel.rot = (spin * self.vessel.rot).normalize();
-            self.vessel.vel = omega.cross(self.vessel.pos);
-            self.vessel.ang_vel = DVec3::ZERO;
+            let up = self.vessel.pos.normalize();
+            let r = self.vessel.pos.length().max(1.0);
+            let inv_planet = DQuat::from_rotation_y(
+                -body.angular_velocity_rad_s() * (self.mission_time_s + dt),
+            );
+            let sea = body.radius_m;
+            let alt = r - sea;
+            let g = body.mu_m3_s2 / (r * r).max(1.0);
+            let mp = &self.vessel.mass_props;
+            let mass = mp.total_mass_kg.max(1.0);
+            let (vol, buoy_force, buoy_torque) =
+                self.immersed_volume_and_buoyancy(body, inv_planet, up, alt, g, self.mission_time_s + dt);
+            let substeps = 2;
+            let sub_dt = dt / substeps as f64;
+            for _ in 0..substeps {
+                let rel_v = self.vessel.vel - omega.cross(self.vessel.pos);
+                let grav_f = -up * (mass * g);
+                let net_a = (buoy_force + grav_f) / mass;
+                let drag = ((vol * WATER_DENSITY / mass) * 4.5 + 1.4).min(9.0);
+                let rel_v_next = (rel_v + net_a * sub_dt) * (-drag * sub_dt).exp();
+                self.vessel.pos += rel_v_next * sub_dt;
+                self.vessel.vel = omega.cross(self.vessel.pos) + rel_v_next;
+
+                let inv_i = mp.inv_inertia_diag_body;
+                let torque_body = self.vessel.rot.inverse() * buoy_torque;
+                let damp_ang = (3.2 * (vol * WATER_DENSITY / mass).clamp(0.2, 2.0)).min(8.0);
+                self.vessel.ang_vel = ((self.vessel.ang_vel + torque_body * inv_i * sub_dt)
+                    * (-damp_ang * sub_dt).exp())
+                .clamp(DVec3::splat(-1.2), DVec3::splat(1.2));
+                let dtheta = self.vessel.ang_vel * sub_dt;
+                let angle = dtheta.length();
+                if angle > 1e-10 {
+                    self.vessel.rot =
+                        (self.vessel.rot * DQuat::from_axis_angle(dtheta / angle, angle)).normalize();
+                }
+            }
             return true;
         }
         if !self.has_surface_gear() {
@@ -542,15 +624,24 @@ impl SimWorld {
         };
 
         if impact_speed > safe_v_limit {
-            // Hard impact (ground or water): destroy bottom-most impacting part (or whole vessel if root pod > 22 m/s)
+            // Hard impact (ground or water): destroy the part with the highest local
+            // impact severity (deepest penetration / highest downward velocity including rotation).
+            let mp_com = self.vessel.mass_props.com_body;
+            let w_world = self.vessel.rot * self.vessel.ang_vel;
             let bottom_part = self
                 .vessel
                 .parts
                 .iter()
-                .min_by(|a, b| {
-                    a.vessel_pos
-                        .y
-                        .partial_cmp(&b.vessel_pos.y)
+                .max_by(|a, b| {
+                    let score = |p: &RuntimePart| {
+                        let r_rel = self.vessel.rot * (p.vessel_pos - mp_com);
+                        let v_part = v_surf_after + w_world.cross(r_rel);
+                        let v_down = (-v_part.dot(up_after)).max(0.0);
+                        let depth = -r_rel.dot(up_after);
+                        v_down + depth * 0.5
+                    };
+                    score(a)
+                        .partial_cmp(&score(b))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|p| (p.uid, p.parent_uid.is_none(), p.part_id.clone()));
@@ -639,7 +730,7 @@ impl SimWorld {
         } else if v_vert <= 0.5 {
             // Safe landing on dry terrain
             let v_horiz = v_surf_after - up_after * v_vert;
-            let horiz_speed = v_horiz.length();
+            let _horiz_speed = v_horiz.length();
             let g_local = mu / (r_after * r_after);
 
             // Dry terrain: damped spring-damper settling + surface friction braking
@@ -650,24 +741,100 @@ impl SimWorld {
                 (36.0, 14.0, 0.95)
             };
 
-            // Spring-damper normal acceleration (clamped so thin dt stays rock-solid)
-            let a_norm = (k_spring * penetration + c_damp * impact_speed).min(6.0 * g_local);
-            let new_v_vert = (v_vert + a_norm * dt).min(0.6);
+            // Multi-point per-part contact with substeps for stability on timewarp
+            let substeps = if dt > 0.03 { 4 } else { 2 };
+            let sub_dt = dt / substeps as f64;
+            let mass = self.vessel.mass_props.total_mass_kg.max(1.0);
+            let com_body = self.vessel.mass_props.com_body;
+            let inv_i = self.vessel.mass_props.inv_inertia_diag_body;
+            let mut cur_pos = self.vessel.pos;
+            let mut cur_v_rel = v_surf_after;
+            let mut cur_w = self.vessel.ang_vel;
+            let mut cur_rot = self.vessel.rot;
 
-            // Coulomb surface friction smoothly brakes horizontal speed to rest
-            let decel_fric = (mu_fric * g_local * dt).max(0.0);
-            let new_v_horiz = if horiz_speed > decel_fric {
-                v_horiz * ((horiz_speed - decel_fric) / horiz_speed)
-            } else {
-                DVec3::ZERO
-            };
+            for _ in 0..substeps {
+                let mut f_total = DVec3::ZERO;
+                let mut tau_total = DVec3::ZERO;
+                let mut n_contacts = 0.0_f64;
+                let cur_up = cur_pos.normalize_or(up_after);
+                let cur_r = cur_pos.length();
+                let w_world = cur_rot * cur_w;
+
+                for p in &self.vessel.parts {
+                    let Some(def) = self.catalog.part(&p.part_id) else {
+                        continue;
+                    };
+                    let dims = p.dimensions(def);
+                    for (lpos, lrot) in part_copies(p) {
+                        let r_rel = cur_rot * (lpos - com_body);
+                        let axis = cur_rot * lrot * DVec3::Y;
+                        let axial = axis.dot(cur_up).clamp(-1.0, 1.0);
+                        let half_ext = 0.5 * dims.height * axial.abs()
+                            + dims.max_radius() * (1.0 - axial * axial).sqrt();
+                        let part_bottom_r = cur_r + r_rel.dot(cur_up) - half_ext;
+                        let ground_r = r_body + ground_height;
+                        let pen = ground_r - part_bottom_r;
+                        if pen > 0.0 {
+                            n_contacts += 1.0;
+                            let v_pt = cur_v_rel + w_world.cross(r_rel);
+                            let vn = v_pt.dot(cur_up);
+                            let fn_mag = ((k_spring * pen - c_damp * vn) * mass * 0.25)
+                                .clamp(0.0, 6.0 * g_local * mass);
+                            let f_n = cur_up * fn_mag;
+                            let vt = v_pt - cur_up * vn;
+                            let vt_len = vt.length();
+                            let f_t = if vt_len > 1e-4 {
+                                -vt / vt_len * (mu_fric * fn_mag).min(mass * vt_len / sub_dt.max(1e-4))
+                            } else {
+                                DVec3::ZERO
+                            };
+                            let f_pt = f_n + f_t;
+                            f_total += f_pt;
+                            tau_total += r_rel.cross(f_pt);
+                        }
+                    }
+                }
+
+                if n_contacts > 0.0 {
+                    cur_v_rel += (f_total / mass) * sub_dt;
+                    let tau_body = cur_rot.inverse() * tau_total;
+                    cur_w = ((cur_w + tau_body * inv_i * sub_dt) * (-4.5 * sub_dt).exp())
+                        .clamp(DVec3::splat(-3.0), DVec3::splat(3.0));
+                    let dtheta = cur_w * sub_dt;
+                    let ang = dtheta.length();
+                    if ang > 1e-10 {
+                        cur_rot = (cur_rot * DQuat::from_axis_angle(dtheta / ang, ang)).normalize();
+                    }
+                } else {
+                    let a_norm = (k_spring * penetration + c_damp * impact_speed).min(6.0 * g_local);
+                    let vn = cur_v_rel.dot(cur_up);
+                    let new_vn = (vn + a_norm * sub_dt).min(0.6);
+                    let vh = cur_v_rel - cur_up * vn;
+                    let vh_len = vh.length();
+                    let decel = (mu_fric * g_local * sub_dt).max(0.0);
+                    let new_vh = if vh_len > decel {
+                        vh * ((vh_len - decel) / vh_len)
+                    } else {
+                        DVec3::ZERO
+                    };
+                    cur_v_rel = cur_up * new_vn.max(0.0) + new_vh;
+                    cur_w *= (1.0 - 6.0 * sub_dt).clamp(0.0, 1.0);
+                }
+                cur_pos += cur_v_rel * sub_dt;
+                if cur_pos.length() < min_r {
+                    cur_pos = cur_pos.normalize_or(up_after) * min_r;
+                }
+            }
+
+            let new_v_vert = cur_v_rel.dot(up_after).min(0.6);
+            let new_v_horiz = cur_v_rel - up_after * cur_v_rel.dot(up_after);
 
             // Clamp position onto ground deck so vessel never sinks beneath terrain
             self.vessel.pos = up_after * min_r;
+            self.vessel.rot = cur_rot;
             self.vessel.vel =
                 omega_vec.cross(self.vessel.pos) + up_after * new_v_vert.max(0.0) + new_v_horiz;
-            // Damp tipping angular velocity smoothly on surface contact
-            self.vessel.ang_vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
+            self.vessel.ang_vel = cur_w;
 
             // Settle cleanly into landed state once vertical + horizontal motion is absorbed
             if new_v_vert.abs() < 0.75 && new_v_horiz.length() < 0.85 {
@@ -808,7 +975,10 @@ mod surface_tests {
         for _ in 0..60 {
             w.step_physics_tick(1.0 / 60.0);
         }
-        assert!((w.vessel.pos.length() - body.radius_m - draft).abs() < 1e-5);
+        // Active Gerstner waves heave the floating vessel around the equilibrium waterline.
+        let new_draft = w.vessel.pos.length() - body.radius_m;
+        assert!((new_draft - draft).abs() < 0.6, "vessel drifted too far from waterline: {new_draft} vs {draft}");
+        assert!(w.vessel.ang_vel.length() < 1.25);
     }
 
     #[test]

@@ -704,6 +704,12 @@ impl SimWorld {
         let r_body = body.radius_m;
         let j2 = body.j2;
 
+        let inv_planet = DQuat::from_rotation_y(
+            -body.angular_velocity_rad_s() * (self.mission_time_s + dt),
+        );
+        let pad_up = self.launchpad_up_body_fixed;
+        let mut destroyed_positions = Vec::new();
+
         for d in &mut self.debris {
             d.age_s += dt;
             let r_mag = d.pos.length().max(1.0);
@@ -725,9 +731,54 @@ impl SimWorld {
             if ang > 1e-9 {
                 d.rot = (d.rot * DQuat::from_axis_angle(d.ang_vel.normalize(), ang)).normalize();
             }
+
+            // Light ground / ocean contact for debris (bounce, damping, buoyancy, destruction)
+            let nr = d.pos.length().max(1.0);
+            let up = d.pos / nr;
+            let dir_bf = inv_planet * up;
+            let sample = crate::terrain::terrain_sample_at(body, dir_bf, pad_up);
+            let is_water = body.atmosphere.is_some() && sample.ocean_depth_m > 0.0;
+            let surf_h = if is_water {
+                let (wh, _) = crate::terrain::wave_height_and_normal(
+                    body,
+                    inv_planet * d.pos,
+                    self.mission_time_s + dt,
+                );
+                sample.height_m + wh
+            } else {
+                sample.height_m
+            };
+            let min_r = r_body + surf_h + 0.5;
+            if nr <= min_r {
+                let v_rel = d.vel - omega_vec.cross(d.pos);
+                let vn = v_rel.dot(up);
+                let vt = v_rel - up * vn;
+                let impact_speed = (-vn).max(0.0);
+                if impact_speed > 28.0 {
+                    destroyed_positions.push(d.pos);
+                    d.age_s = 9999.0;
+                    continue;
+                }
+                d.pos = up * min_r;
+                if is_water {
+                    let buoy = 1.15 * (mu / (nr * nr)).max(0.1) * dt;
+                    let vn_new = (vn + buoy).max(0.0) * (-2.5 * dt).exp();
+                    let vt_new = vt * (-1.8 * dt).exp();
+                    d.vel = omega_vec.cross(d.pos) + up * vn_new + vt_new;
+                    d.ang_vel *= (-2.0 * dt).exp();
+                } else {
+                    let vn_new = if impact_speed > 1.2 { impact_speed * 0.25 } else { 0.0 };
+                    let vt_new = vt * 0.65;
+                    d.vel = omega_vec.cross(d.pos) + up * vn_new + vt_new;
+                    d.ang_vel *= 0.6;
+                }
+            }
         }
-        // Despawn debris that impacted the surface
-        self.debris.retain(|d| d.pos.length() > r_body && d.age_s < 1800.0);
+        for pos in destroyed_positions {
+            self.record_explosion(pos, 2.2);
+        }
+        // Despawn expired or destroyed debris
+        self.debris.retain(|d| d.age_s < 1800.0);
     }
 
     pub(super) fn next_stage_is_recovery_only(&self) -> bool {

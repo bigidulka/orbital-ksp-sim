@@ -64,6 +64,33 @@ float fbm2_bump(vec2 p) {
     return v;
 }
 
+vec3 gerstner_water_normal(vec2 ksc_en, vec3 sphere_n, vec3 t_e, vec3 t_n, float time_s, float aa) {
+    const float TAU = 6.28318530718;
+    const float LATTICE_M = 4096.0;
+    const float G_REF = 9.81;
+    const vec3 WAVE_M[4] = vec3[4](
+        vec3(131.0, 59.0, -97.0),
+        vec3(-89.0, 167.0, 113.0),
+        vec3(223.0, -181.0, 263.0),
+        vec3(-397.0, 313.0, -271.0)
+    );
+    const vec4 WAVE_AMP = vec4(0.24, 0.17, 0.095, 0.052);
+    const vec4 WAVE_K = vec4(0.26592, 0.33810, 0.59738, 0.87989);
+    vec3 pos_local = t_e * ksc_en.x + t_n * ksc_en.y;
+    vec3 slope = vec3(0.0);
+    float pinch = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec3 kv = WAVE_M[i] * (TAU / LATTICE_M);
+        float omega = sqrt(G_REF * WAVE_K[i]);
+        float ph = dot(kv, pos_local) - omega * time_s;
+        float amp = WAVE_AMP[i] * aa;
+        slope += kv * (amp * cos(ph));
+        pinch += 0.62 * WAVE_K[i] * amp * sin(ph);
+    }
+    slope -= sphere_n * dot(slope, sphere_n);
+    return normalize(sphere_n * max(1.0 - pinch, 0.2) - slope);
+}
+
 void main() {
     // Smooth outer radial fade + 30..70 km altitude cross-fade into baked orbital Earth.
     // Below 14 km (`u_fade_alpha > 1.5` sentinel), the clipmap is drawn FIRST as opaque geometry and
@@ -141,13 +168,7 @@ void main() {
 
         vec3 water_n = sphere_n;
         if (aa_scrub > 0.01) {
-            float w1 = vnoise2(v_ksc_en * 0.032 + vec2(u_time_s * 0.32, -u_time_s * 0.21));
-            float w2 = vnoise2(v_ksc_en * 0.095 - vec2(u_time_s * 0.24, u_time_s * 0.30));
-            float w3 = (near_w > 0.01)
-                ? (vnoise2(v_ksc_en * 0.220 + vec2(-u_time_s * 0.45, u_time_s * 0.18)) - 0.5) * near_w
-                : 0.0;
-            vec2 swell = vec2(w1 - 0.5 + w3 * 0.45, w2 - 0.5 - w3 * 0.45);
-            water_n = normalize(sphere_n + (t_e * swell.x + t_n * swell.y) * 0.085 * aa_scrub);
+            water_n = gerstner_water_normal(v_ksc_en, sphere_n, t_e, t_n, u_time_s, aa_scrub);
         }
 
         albedo = water_col;
@@ -308,13 +329,7 @@ void main() {
 
             vec3 water_n = sphere_n;
             if (is_water_f > 0.15 && aa_scrub > 0.01) {
-                float w1 = vnoise2(v_ksc_en * 0.032 + vec2(u_time_s * 0.32, -u_time_s * 0.21));
-                float w2 = vnoise2(v_ksc_en * 0.095 - vec2(u_time_s * 0.24, u_time_s * 0.30));
-                float w3 = (near_w > 0.01)
-                    ? (vnoise2(v_ksc_en * 0.220 + vec2(-u_time_s * 0.45, u_time_s * 0.18)) - 0.5) * near_w
-                    : 0.0;
-                vec2 swell = vec2(w1 - 0.5 + w3 * 0.45, w2 - 0.5 - w3 * 0.45);
-                water_n = normalize(sphere_n + (t_e * swell.x + t_n * swell.y) * 0.085 * aa_scrub);
+                water_n = gerstner_water_normal(v_ksc_en, sphere_n, t_e, t_n, u_time_s, aa_scrub);
             }
 
             albedo = mix(land_col, water_col, is_water_f);

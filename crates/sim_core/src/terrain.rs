@@ -570,6 +570,49 @@ pub fn terrain_height_at(
     terrain_sample_at(body, dir_body_fixed, launchpad_up_body_fixed).height_m
 }
 
+/// 4 directional Gerstner wave constants matching `planet_surface.frag` and `terrain.frag`.
+pub const GERSTNER_LATTICE_M: f64 = 4096.0;
+pub const GERSTNER_WAVE_M: [DVec3; 4] = [
+    DVec3::new(131.0, 59.0, -97.0),
+    DVec3::new(-89.0, 167.0, 113.0),
+    DVec3::new(223.0, -181.0, 263.0),
+    DVec3::new(-397.0, 313.0, -271.0),
+];
+pub const GERSTNER_WAVE_AMP: [f64; 4] = [0.24, 0.17, 0.095, 0.052];
+pub const GERSTNER_WAVE_K: [f64; 4] = [0.26592, 0.33810, 0.59738, 0.87989];
+pub const GERSTNER_WAVE_L: [f64; 4] = [23.628, 18.584, 10.518, 7.1408];
+
+/// Analytical ocean wave surface elevation (meters relative to mean sea level) and unit
+/// normal in body-fixed coordinates, evaluated from the exact 4-wave Gerstner spectrum shared
+/// with the shaders.
+///
+/// Returns `(0.0, body_fixed_pos.normalize())` if `body` has no ocean/atmosphere.
+pub fn wave_height_and_normal(body: &BodyDef, body_fixed_pos: DVec3, time_s: f64) -> (f64, DVec3) {
+    let up_bf = body_fixed_pos.normalize_or(DVec3::Y);
+    if body.atmosphere.is_none() {
+        return (0.0, up_bf);
+    }
+    let g_surface = body.mu_m3_s2 / (body.radius_m * body.radius_m).max(1.0);
+    let tau_over_lattice = std::f64::consts::TAU / GERSTNER_LATTICE_M;
+    let mut height = 0.0;
+    let mut slope_bf = DVec3::ZERO;
+    let mut pinch = 0.0;
+
+    for i in 0..4 {
+        let kv = GERSTNER_WAVE_M[i] * tau_over_lattice;
+        let omega = (g_surface * GERSTNER_WAVE_K[i]).sqrt();
+        let ph = kv.dot(body_fixed_pos) - omega * time_s;
+        let amp = GERSTNER_WAVE_AMP[i];
+        let (sn, cs) = ph.sin_cos();
+        height += amp * sn;
+        slope_bf += kv * (amp * cs);
+        pinch += 0.62 * GERSTNER_WAVE_K[i] * amp * sn;
+    }
+    slope_bf -= up_bf * slope_bf.dot(up_bf);
+    let normal = (up_bf * (1.0 - pinch).max(0.2) - slope_bf).normalize_or(up_bf);
+    (height, normal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
