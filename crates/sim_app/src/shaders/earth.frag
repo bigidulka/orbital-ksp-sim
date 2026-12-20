@@ -931,10 +931,12 @@ void main() {
     float twilight = exp(-pow((ndotl + 0.015) / 0.135, 2.0)) * u_atmo_strength;
 
     vec3 sun_tint = mix(vec3(1.0, 0.96, 0.90), vec3(1.0, 0.44, 0.14), twilight * 0.85);
-    vec3 direct_surface = surface_albedo * (ndotl_bump * 1.15 * soft_day) * sun_tint * (1.0 - cloud_shadow);
+    float coast_foam = land_mask * (1.0 - land_mask) * 4.0 * smoothstep(0.15, 0.75, 1.0 - land_mask) * 0.22;
+    vec3 coast_col = vec3(0.84, 0.90, 0.95) * (0.04 + 0.96 * soft_day) * sun_tint * (1.0 - cloud_shadow * 0.65);
+    vec3 direct_surface = mix(surface_albedo, coast_col, coast_foam) * (ndotl_bump * 1.15 * soft_day) * sun_tint * (1.0 - cloud_shadow);
     vec3 ambient_surface = surface_albedo * vec3(0.010, 0.015, 0.026);
 
-    // Crisp HDR GGX Ocean Specular Sun-Glint (strictly ocean-masked; exceeds 1.05 at specular core for Bloom!)
+    // Crisp HDR GGX Ocean Specular Sun-Glint + orbital Schlick Fresnel sky reflection
     float ocean_mask = 1.0 - land_mask;
     vec3 half_v = normalize(sun_dir + view_dir);
     float ndoth = max(dot(world_n, half_v), 0.0);
@@ -945,15 +947,18 @@ void main() {
     float omv = 1.0 - vdoth;
     float omv2 = omv * omv;
     float fresnel = 0.03 + 0.97 * (omv2 * omv2 * omv);
+    float omnv_w = 1.0 - ndotv;
+    float omnv_w2 = omnv_w * omnv_w;
+    float fresnel_ocean = 0.02 + 0.98 * (omnv_w2 * omnv_w2 * omnv_w);
     float nh2 = ndoth * ndoth;
     float nh4 = nh2 * nh2;
     float nh8 = nh4 * nh4;
     float nh16 = nh8 * nh8;
-    float broad_glint = (nh16 * nh16) * 0.38;
-    float glint_intensity = (ggx_d * fresnel * 0.72 + broad_glint) * smoothstep(-0.02, 0.15, ndotl);
+    float broad_glint = (nh16 * nh16) * 0.42;
+    float glint_intensity = (ggx_d * fresnel * 0.78 + broad_glint) * smoothstep(-0.02, 0.15, ndotl);
     vec3 ocean_glint = sun_tint * glint_intensity * ocean_mask * (1.0 - clouds * 0.88) * (1.0 - cloud_shadow);
-
-    vec3 lit_surface = ambient_surface + direct_surface + ocean_glint;
+    vec3 ocean_sky_refl = mix(vec3(0.10, 0.28, 0.56), vec3(0.46, 0.68, 0.92), fresnel_ocean) * soft_day;
+    vec3 lit_surface = mix(ambient_surface + direct_surface, ocean_sky_refl, fresnel_ocean * ocean_mask * 0.42 * (1.0 - cloud_shadow * 0.6)) + ocean_glint;
 
     // Night-Side Crisp Golden City Light Clusters (subtle HDR sparks on dense metro hubs)
     float night_mask = smoothstep(0.05, -0.16, ndotl);

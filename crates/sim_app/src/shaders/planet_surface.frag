@@ -533,25 +533,25 @@ void main() {
         float refl_up = max(dot(reflect(-view_dir, water_n), up_dir), 0.0);
         float horizon_t = 1.0 - refl_up;
         horizon_t *= horizon_t * horizon_t;
-        vec3 sky_refl = mix(u_atmo_tint * 0.36, mix(u_atmo_tint, vec3(0.42, 0.64, 0.84), 0.54), horizon_t)
+        vec3 sky_refl = mix(u_atmo_tint * 0.32, mix(u_atmo_tint, vec3(0.50, 0.72, 0.92), 0.58), horizon_t)
                       * (0.04 + 0.96 * soft_day);
         vec3 water_body = body_col * (0.03 + (0.22 + 0.72 * ndotl_w) * soft_day * sun_tint * shadow);
-        vec3 lit_w = mix(water_body, sky_refl, fresnel_sky * (0.69 - 0.16 * sea));
+        vec3 lit_w = mix(water_body, sky_refl, fresnel_sky * (0.78 - 0.14 * sea));
         float aerial = smoothstep(6500.0,42000.0,u_alt_m);
         float glint = exp(-48.*max(0.,1.-dot(half_v,up_dir)));
         lit_w *= mix(vec3(1.),vec3(0.58,0.71,0.85),aerial);
         lit_w += vec3(1.16,1.04,0.82) * glint * aerial * soft_day * (0.74+0.38*gust);
-        lit_w += sun_tint * min(ggx_d * fres_sun * 0.32, 1.65) * smoothstep(-0.02, 0.15, ndotl_sphere) * sun_vis * shadow;
+        lit_w += sun_tint * min(ggx_d * fres_sun * 0.36, 1.80) * smoothstep(-0.02, 0.15, ndotl_sphere) * sun_vis * shadow;
 
-        // A narrow, discontinuous strand instead of repeated contours.
+        // Soft shoreline surf foam by ocean depth + light foamy crests on Gerstner waves.
         // Suppress sub-pixel surf as the coast recedes.
-        float shore_band = 1.0 - smoothstep(0.08, 1.15, depth_m);
-        float lace = smoothstep(0.16, 0.83, ripple + 0.14 * sin(u_chop_phase.z + gust * 14.0));
-        float foam = shore_band * lace * (1.0 - smoothstep(1.5, 15.0, foot_m));
-        foam += smoothstep(0.34, 0.57, crest + (ripple - 0.5) * 0.30)
-            * smoothstep(0.81, 1.04, sea) * 0.29 * close_w;
-        vec3 foam_col = vec3(0.86, 0.90, 0.94) * (0.06 + 0.94 * soft_day * sun_tint * (0.35 + 0.65 * shadow));
-        lit_w = mix(lit_w, foam_col, clamp(foam, 0.0, 0.92) * (0.35 + 0.65 * (1.0 - smoothstep(1.5, 9.0, foot_m))));
+        float shore_band = 1.0 - smoothstep(0.10, 1.65, depth_m);
+        float lace = smoothstep(0.14, 0.80, ripple + 0.16 * sin(u_chop_phase.z + gust * 14.0));
+        float foam = shore_band * lace * (1.0 - smoothstep(1.8, 18.0, foot_m));
+        foam += smoothstep(0.30, 0.55, crest + (ripple - 0.5) * 0.32)
+            * smoothstep(0.76, 1.02, sea) * 0.34 * close_w;
+        vec3 foam_col = vec3(0.88, 0.92, 0.96) * (0.06 + 0.94 * soft_day * sun_tint * (0.35 + 0.65 * shadow));
+        lit_w = mix(lit_w, foam_col, clamp(foam, 0.0, 0.92) * (0.38 + 0.62 * (1.0 - smoothstep(1.5, 10.0, foot_m))));
 
         // Distance aerial haze
         if (u_atmo_strength > 0.05) {

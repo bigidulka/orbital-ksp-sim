@@ -71,8 +71,11 @@ void main() {
     vec3 sun_dir = normalize(u_sun_dir);
     float cos_theta = dot(rd, sun_dir);
     float phase_r = 0.75 * (1.0 + cos_theta * cos_theta);
-    const float g = 0.74;
-    float phase_m = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_theta, 0.02), 1.5);
+    const float g = 0.76;
+    float g2 = g * g;
+    // Cornette-Shanks Mie phase (smoother forward lobe than bare Henyey-Greenstein)
+    float phase_m = (1.5 * (1.0 - g2) / (2.0 + g2)) * (1.0 + cos_theta * cos_theta)
+                  / pow(max(1.0 + g2 - 2.0 * g * cos_theta, 0.02), 1.5);
 
     const int STEPS = 5;
     float dt = (t1 - t0) / float(STEPS);
@@ -82,6 +85,7 @@ void main() {
 
     vec3 rayleigh_acc = vec3(0.0);
     vec3 mie_acc = vec3(0.0);
+    vec3 multi_acc = vec3(0.0);
     float airglow_acc = 0.0;
     vec3 aurora_acc = vec3(0.0);
     vec3 sun_bf = sun_dir * u_body_basis;
@@ -95,20 +99,27 @@ void main() {
     float terran_delta = clamp(length(tint_in - TERRAN_REF) * 2.2, 0.0, 1.0);
     vec3 tint_norm = tint_in / max(max(tint_in.r, max(tint_in.g, tint_in.b)), 1e-4);
 
-    vec3 rayleigh_base = mix(vec3(0.20, 0.58, 1.00), tint_norm, terran_delta * 0.92);
-    vec3 mie_base = mix(vec3(1.00, 0.84, 0.62), mix(vec3(1.00, 0.84, 0.62), tint_norm, 0.48), terran_delta);
+    vec3 rayleigh_base = mix(vec3(0.18, 0.54, 1.00), tint_norm, terran_delta * 0.92);
+    vec3 mie_base = mix(vec3(1.00, 0.86, 0.66), mix(vec3(1.00, 0.86, 0.66), tint_norm, 0.48), terran_delta);
     vec3 ext_coeff = mix(vec3(0.20, 0.46, 0.96), mix(vec3(0.28), vec3(0.96) - tint_norm * 0.62, 0.85), terran_delta);
+    // Hillaire (2020) ozone Chappuis-band absorption: absorbs green/orange relative to blue,
+    // giving deep cobalt zeniths and warm golden-orange terminators without sharp bands.
+    vec3 ozone_coeff = mix(vec3(0.065, 0.188, 0.008), vec3(0.02, 0.04, 0.01), terran_delta * 0.85);
     vec3 airglow_col = mix(vec3(0.06, 0.22, 0.26), tint_norm * 0.28, terran_delta * 0.80);
 
+    vec3 view_trans = vec3(1.0);
     for (int i = 0; i < STEPS; ++i) {
         float t = t0 + (float(i) + jitter) * dt;
         vec3 p = ro + rd * t;
         float rp = length(p);
         float h_frac = clamp((rp - 1.0) / h_top, 0.0, 1.0);
 
-        float edge_fade = (1.0 - h_frac) * (1.0 - h_frac);
-        float dens_r = exp(-h_frac * 4.6) * edge_fade;
-        float dens_m = exp(-h_frac * 8.8) * edge_fade;
+        // Smooth C2 upper-atmosphere roll-off so the shell blends invisibly into vacuum
+        float rem = 1.0 - h_frac;
+        float edge_fade = rem * rem * (3.0 - 2.0 * rem);
+        float dens_r = exp(-h_frac * 4.8) * edge_fade;
+        float dens_m = exp(-h_frac * 9.0) * edge_fade;
+        float dens_o = max(0.0, 1.0 - abs(h_frac - 0.30) / 0.22) * edge_fade;
 
         vec3 up_p = p / max(rp, 1e-5);
         float sun_dot = dot(up_p, sun_dir);
@@ -123,10 +134,21 @@ void main() {
         float scale_r = h_top / 5.6;
         float grazing = sqrt(max(0.0, sun_dot * sun_dot + 2.0 * scale_r / rp));
         float sun_airmass = 2.0 / max(grazing + sun_dot, 0.085);
-        vec3 sun_trans = exp(-ext_coeff * clamp(sun_airmass * 0.20 * exp(-h_frac * 3.2), 0.0, 5.2));
+        vec3 sun_od = (ext_coeff * exp(-h_frac * 3.2) + ozone_coeff * (dens_o * 1.8)) * (sun_airmass * 0.20);
+        vec3 sun_trans = exp(-clamp(sun_od, vec3(0.0), vec3(5.4)));
 
-        rayleigh_acc += dens_r * sun_trans * shadow * step_w;
-        mie_acc += dens_m * sun_trans * shadow * step_w;
+        // View-ray transmittance accumulates Rayleigh + Mie + ozone optical depth
+        vec3 step_od = (ext_coeff * dens_r * 0.52 + ozone_coeff * dens_o * 0.35 + vec3(0.06) * dens_m) * step_w;
+        vec3 sample_trans = view_trans * exp(-step_od * 0.5);
+        view_trans *= exp(-step_od);
+
+        rayleigh_acc += dens_r * sun_trans * sample_trans * shadow * step_w;
+        mie_acc += dens_m * sun_trans * sample_trans * shadow * step_w;
+
+        // Analytic isotropic multi-scattering approximation (Hillaire 2020 L_ms proxy)
+        float ms_day = smoothstep(-0.18, 0.42, sun_dot);
+        vec3 ms_col = mix(vec3(0.95, 0.54, 0.30), rayleigh_base, smoothstep(-0.04, 0.28, sun_dot));
+        multi_acc += dens_r * ms_col * ms_day * sample_trans * step_w;
 
         float glow_layer = exp(-pow((h_frac - 0.24) / 0.14, 2.0));
         airglow_acc += glow_layer * (1.0 - shadow) * step_w;
@@ -154,8 +176,9 @@ void main() {
         }
     }
 
-    vec3 col = rayleigh_acc * rayleigh_base * phase_r * 2.15
-             + mie_acc * mie_base * phase_m * 0.12
+    vec3 col = rayleigh_acc * rayleigh_base * phase_r * 2.25
+             + mie_acc * mie_base * phase_m * 0.13
+             + multi_acc * 0.24
              + airglow_col * airglow_acc * 0.16;
 
     float cam_dist = length(ro);

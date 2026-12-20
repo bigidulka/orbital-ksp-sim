@@ -184,22 +184,25 @@ void main() {
     float hor_elev = smoothstep(-0.04, 0.26, sun_elev);
 
     vec3 zenith_base = mix(vec3(0.05, 0.10, 0.22), vec3(0.14, 0.28, 0.50), day_elev) * tint_norm;
-    vec3 zenith_col = mix(vec3(0.018, 0.068, 0.22), vec3(0.042, 0.165, 0.49), day_elev);
+    vec3 zenith_col = mix(vec3(0.015, 0.058, 0.21), vec3(0.032, 0.145, 0.48), day_elev);
     // Preserve classic Terran cobalt when tint is Earth-blue; shift cleanly for Ares/Cythera/Thalassa
     float blue_match = smoothstep(0.10, 0.42, tint.b - tint.r) * (1.0 - smoothstep(0.08, 0.28, tint.g - tint.b * 0.72));
-    zenith_col = mix(zenith_base * 0.72, zenith_col, blue_match * 0.65);
+    zenith_col = mix(zenith_base * 0.72, zenith_col, blue_match * 0.72);
 
     vec3 mid_base = mix(tint * 0.42, tint * 0.88 + vec3(0.06), mid_elev);
-    vec3 mid_terran = mix(vec3(0.10, 0.24, 0.48), vec3(0.18, 0.43, 0.76), mid_elev);
-    vec3 mid_sky_col = mix(mid_base, mid_terran, blue_match * 0.65);
+    vec3 mid_terran = mix(vec3(0.09, 0.22, 0.48), vec3(0.17, 0.42, 0.77), mid_elev);
+    vec3 mid_sky_col = mix(mid_base, mid_terran, blue_match * 0.70);
 
-    vec3 hor_sunset = mix(vec3(0.72, 0.38, 0.18), tint * vec3(1.05, 0.66, 0.42), 0.35);
-    vec3 hor_day = mix(tint * 0.96 + vec3(0.16), vec3(0.56, 0.74, 0.90), blue_match * 0.65);
+    vec3 hor_sunset = mix(vec3(0.82, 0.40, 0.16), tint * vec3(1.08, 0.64, 0.38), 0.30);
+    vec3 hor_day = mix(tint * 0.96 + vec3(0.16), vec3(0.58, 0.76, 0.92), blue_match * 0.68);
     vec3 horizon_col = mix(hor_sunset, hor_day, hor_elev);
 
     vec3 sky_col = mix(zenith_col, mid_sky_col, pow(1.0 - pos_elev, 1.35));
     sky_col = mix(sky_col, horizon_col, horizon_t);
-    sky_col += mix(tint * 0.24, vec3(0.24, 0.14, 0.08), twilight_sky) * horizon_glow_band * 0.42;
+    // Hillaire (2020) ozone twilight belt + subtle multi-scattering horizon lift
+    vec3 ozone_belt = mix(vec3(0.95, 0.48, 0.18), vec3(0.24, 0.44, 0.78), hor_elev);
+    sky_col += mix(tint * 0.24, ozone_belt, twilight_sky) * horizon_glow_band * 0.48;
+    sky_col += mix(vec3(0.12, 0.08, 0.06), vec3(0.08, 0.14, 0.24), day_elev) * (0.25 + 0.75 * horizon_t) * 0.18 * day_sky;
 
     // Silky Mie solar aureole & warm sunward horizon scattering
     float cos_sun = dot(dir, sun_d);
