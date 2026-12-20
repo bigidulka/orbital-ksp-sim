@@ -223,9 +223,13 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
     vec3 u = x / max(d, 1e-5);
     float a1 = dot(u, vec3(0.36, 0.48, 0.80));
     float a2 = dot(u, vec3(-0.80, 0.60, 0.05));
-    // Non-circular rim: low-order angular wobble of the crater radius (2nd + 3rd harmonics) that
-    // grows with age -> slumped, scalloped old rims next to near-perfect fresh bowls
-    float wob = (1.0 + 1.6 * old) * (0.18 * (rnd.x - 0.5) * a1 * a2 + 0.045 * (rnd.y - 0.5) * a1 * (4.0 * a1 * a1 - 3.0));
+    // Non-circular rim: low-order angular wobble (2nd, 3rd & subtle 4th harmonics) that grows
+    // with age -> slumped, scalloped old rims next to crisp, varied fresh bowls.
+    float wob = (1.0 + 1.8 * old) * (
+        0.21 * (rnd.x - 0.5) * a1 * a2
+        + 0.055 * (rnd.y - 0.5) * a1 * (4.0 * a1 * a1 - 3.0)
+        + 0.028 * (rnd.z - 0.5) * sin(a2 * 5.0 + rnd.x * 19.0)
+    );
     float rw = rad * (1.0 + wob);
     float r = d / rw;
     // Safety fade at the cell faces (strongly curved or rough surface inside one cell) x per-crater
@@ -235,8 +239,8 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
     edge *= min(rad / fp * 0.45 - 0.54, 1.0) * min(keep, 1.0);
     float we = w * edge;
     float cplx = cplx_ok * step(0.34, rad_u * rad_u);
-    float relief = 0.28 + 0.72 * youth;
     float u2 = fract(rnd.x * 13.7 + rnd.z * 5.3);
+    float relief = (0.28 + 0.72 * youth) * (0.84 + 0.32 * u2);
     float h0 = 0.0;
     if (r < 1.45) {
         vec2 pr = crater_profile(r, cplx);

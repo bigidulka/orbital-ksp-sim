@@ -203,18 +203,21 @@ void main() {
         vec3 grass_col = mix(flora_col, pad_grass, campus_mask * 0.62);
         grass_col *= (1.0 + micro_grain * 0.16 + (scrub_var - 0.5) * 0.08);
 
-        // Barrier-island coastal beach: dry sunlit dune sand + darker wet tide-line shoreline sand!
-        float dry_beach_mask = (1.0 - smoothstep(25.0, 260.0, inland_m)) * smoothstep(-25.0, 15.0, inland_m);
-        wet_shore_mask = (1.0 - smoothstep(-10.0, 58.0, inland_m)) * smoothstep(-35.0, 6.0, inland_m);
-        vec3 dry_sand = vec3(0.50, 0.45, 0.34) * (0.94 + micro_grain * 0.14);
-        vec3 wet_sand = vec3(0.26, 0.23, 0.18) * (0.95 + micro_grain * 0.10);
-        vec3 sand_col = mix(dry_sand, wet_sand, wet_shore_mask * 0.85);
+        // Barrier-island coastal beach: wet tide-line -> bright sunlit dune sand -> subtle sea-oats swale
+        float dry_beach_mask = (1.0 - smoothstep(28.0, 290.0, inland_m)) * smoothstep(-28.0, 14.0, inland_m);
+        wet_shore_mask = (1.0 - smoothstep(-12.0, 62.0, inland_m)) * smoothstep(-36.0, 6.0, inland_m);
+        float dune_ridge = sin(inland_m * 0.085 + macro_var * 5.4) * 0.5 + 0.5;
+        vec3 dry_sand = vec3(0.52, 0.46, 0.35) * (0.91 + 0.12 * dune_ridge + micro_grain * 0.14);
+        vec3 wet_sand = vec3(0.24, 0.22, 0.18) * (0.95 + micro_grain * 0.10);
+        vec3 sand_col = mix(dry_sand, wet_sand, wet_shore_mask * 0.88);
         vec3 land_col = mix(grass_col, sand_col, clamp(dry_beach_mask * (1.0 - campus_mask * 0.85), 0.0, 1.0));
 
-        // Inland hills -> exposed sedimentary mountain rock strata -> alpine snowcaps
-        float rock_mask = clamp(smoothstep(240.0, 920.0, v_height_m) + smoothstep(0.055, 0.23, slope) * 0.85, 0.0, 1.0);
-        float strata = sin(v_height_m * 0.030 + macro_var * 5.0) * 0.075 * aa_strata;
-        vec3 rock_col = vec3(0.27, 0.255, 0.24) * (0.90 + macro_var * 0.24 + strata);
+        // Inland hills -> exposed sedimentary mountain rock strata with ridged scree -> alpine snowcaps
+        float rock_mask = clamp(smoothstep(220.0, 880.0, v_height_m) + smoothstep(0.050, 0.22, slope) * 0.88, 0.0, 1.0);
+        float rock_ridge = 1.0 - abs(vnoise2(v_ksc_en * 0.011 + vec2(3.7, -2.1)) * 2.0 - 1.0);
+        rock_ridge *= rock_ridge;
+        float strata = sin(v_height_m * 0.032 + macro_var * 5.0 + rock_ridge * 1.4) * 0.085 * aa_strata;
+        vec3 rock_col = vec3(0.27, 0.255, 0.24) * (0.86 + macro_var * 0.22 + rock_ridge * 0.16 + strata);
         land_col = mix(land_col, rock_col, rock_mask * 0.88);
 
         float snow_line = 1320.0 + (macro_var - 0.5) * 320.0 + slope * 650.0;
@@ -279,7 +282,7 @@ void main() {
             float b0 = fbm2_bump(v_ksc_en * freq);
             float bx = fbm2_bump((v_ksc_en + vec2(eps, 0.0)) * freq);
             float by = fbm2_bump((v_ksc_en + vec2(0.0, eps)) * freq);
-            float bump_amp = mix(0.22, 0.04, hard_mask) * (0.70 + 0.85 * rock_mask + 0.45 * forest_mask) * mid_w;
+            float bump_amp = mix(0.28, 0.04, hard_mask) * (0.72 + 1.05 * rock_mask + 0.45 * forest_mask) * mid_w;
             vec3 bump_grad = (t_e * (b0 - bx) + t_n * (b0 - by)) * bump_amp;
             land_n = normalize(surf_n + bump_grad);
         }
@@ -357,28 +360,29 @@ void main() {
     }
 
     // --- 5b. Launchpad 39A Night Floodlights (dusk/night sodium + LED pools when real Sun sets) ---
-    // Smoothly ramp on as sun_elev (`ndotl_sphere`) drops below +0.08 so night launches are dramatic & readable!
-    float night_flood = 1.0 - smoothstep(-0.04, 0.08, ndotl_sphere);
+    // Smoothly ramp on as sun_elev (`ndotl_sphere`) drops below +0.10 so dusk->night never pops or crushes black!
+    float night_flood = 1.0 - smoothstep(-0.05, 0.10, ndotl_sphere);
     float dist_ksc_pad = length(v_ksc_en);
-    if (night_flood > 0.005 && dist_ksc_pad < 95.0 && is_water_f < 0.5) {
-        // 4 corner perimeter floodlight masts around Pad 39A apron (+ central core wash)
+    if (night_flood > 0.005 && dist_ksc_pad < 120.0 && is_water_f < 0.5) {
+        // 4 corner perimeter floodlight masts around Pad 39A apron (+ broad bounce wash)
         vec2 m0 = vec2( 34.0,  34.0);
         vec2 m1 = vec2(-34.0,  34.0);
         vec2 m2 = vec2( 34.0, -34.0);
         vec2 m3 = vec2(-34.0, -34.0);
-        float p0 = 1.0 / (1.0 + dot(v_ksc_en - m0, v_ksc_en - m0) / 520.0);
-        float p1 = 1.0 / (1.0 + dot(v_ksc_en - m1, v_ksc_en - m1) / 520.0);
-        float p2 = 1.0 / (1.0 + dot(v_ksc_en - m2, v_ksc_en - m2) / 520.0);
-        float p3 = 1.0 / (1.0 + dot(v_ksc_en - m3, v_ksc_en - m3) / 520.0);
-        float center_pool = exp(-dot(v_ksc_en, v_ksc_en) / 1450.0);
-        float radial_env = 1.0 - smoothstep(52.0, 95.0, dist_ksc_pad);
+        float p0 = 1.0 / (1.0 + dot(v_ksc_en - m0, v_ksc_en - m0) / 680.0);
+        float p1 = 1.0 / (1.0 + dot(v_ksc_en - m1, v_ksc_en - m1) / 680.0);
+        float p2 = 1.0 / (1.0 + dot(v_ksc_en - m2, v_ksc_en - m2) / 680.0);
+        float p3 = 1.0 / (1.0 + dot(v_ksc_en - m3, v_ksc_en - m3) / 680.0);
+        float center_pool = exp(-dot(v_ksc_en, v_ksc_en) / 1950.0);
+        float apron_fill = exp(-dot(v_ksc_en, v_ksc_en) / 5400.0) * 0.22;
+        float radial_env = 1.0 - smoothstep(68.0, 120.0, dist_ksc_pad);
 
-        // Warm high-pressure sodium perimeter pools + crisp warm-white LED pad center wash
-        vec3 sodium_col = vec3(1.18, 0.78, 0.42);
-        vec3 led_col    = vec3(1.12, 0.96, 0.78);
-        vec3 flood_light = (sodium_col * (p0 + p1 + p2 + p3) * 0.42 + led_col * center_pool * 0.88)
+        // Balanced high-pressure sodium perimeter pools + crisp warm-white LED center wash (no glare clipping)
+        vec3 sodium_col = vec3(1.02, 0.72, 0.42);
+        vec3 led_col    = vec3(0.98, 0.88, 0.76);
+        vec3 flood_light = (sodium_col * (p0 + p1 + p2 + p3) * 0.34 + led_col * (center_pool * 0.72 + apron_fill))
                          * night_flood * radial_env * (1.0 - is_water_f);
-        vec3 pad_albedo = mix(albedo, max(albedo, vec3(0.30, 0.29, 0.27)), hard_mask * 0.55);
+        vec3 pad_albedo = mix(albedo, max(albedo, vec3(0.28, 0.27, 0.25)), hard_mask * 0.55);
         lit += pad_albedo * flood_light;
     }
 

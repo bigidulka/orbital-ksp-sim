@@ -127,7 +127,8 @@ float planet_elevation(vec3 p) {
     );
     float base = fbm5(p * 1.85 + warp * 0.42);
     float ridge = ridged3(p * 4.4 + warp * 0.25);
-    float elev = base + 0.24 * (ridge - 0.42) - 0.06;
+    float fine_ridge = ridged3(p * 11.2 - warp * 0.18);
+    float elev = base + 0.24 * (ridge - 0.42) + 0.08 * (fine_ridge - 0.40) - 0.06;
 
     // Shape the KSC equatorial launch site near body-fixed (+1, 0, 0):
     // Coastal Cape Canaveral-style peninsula to the west (+Z in body-fixed = West at lon 0),
@@ -138,12 +139,13 @@ float planet_elevation(vec3 p) {
     // At lon=0: body-fixed -Z is East, +Z is West, +Y is North.
     float east_rad = -p.z;
     float north_rad = p.y;
-    float coast_wave = 0.005 * sin(north_rad * 34.0) + 0.003 * cos(north_rad * 76.0);
+    float coast_wave = 0.005 * sin(north_rad * 34.0) + 0.003 * cos(north_rad * 76.0)
+                     + 0.0018 * snoise(p * 18.0);
     // Shoreline sits ~2.0 km east (east_rad ~ +0.0034 on 600 km body)
     float ksc_target = (0.0034 + coast_wave - east_rad) * 1.75;
     // Inland mountain ridge west/north-west of KSC
     float mtn_band = exp(-pow((east_rad + 0.055) / 0.035, 2.0)) * exp(-pow((north_rad - 0.02) / 0.08, 2.0));
-    ksc_target += mtn_band * (0.28 + 0.16 * ridge);
+    ksc_target += mtn_band * (0.28 + 0.16 * ridge + 0.07 * fine_ridge);
     // Keep launchpad zone cleanly lowland coastal plain
     float pad_flat = exp(-pow(ang / 0.020, 2.0));
     ksc_target = mix(ksc_target, 0.035, pad_flat);

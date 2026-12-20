@@ -1077,8 +1077,9 @@ fn build_cached_entry(body: &BodyDef, spec: BuildSpec) -> CachedQuadtreeEntry {
             }
         }
 
-        // 4. Emit modest downward edge skirts (`0.008 * patch_arc`, capped <= 650 m so horizon never shows giant cliffs!)
-        let skirt_depth_m = (leaf.arc_size_m(body.radius_m) * 0.008).clamp(1.5, 650.0) as f32;
+        // 4. Emit downward edge skirts (`0.015 * patch_arc`, capped <= 1200 m) to seal T-junctions
+        //    across steep crater rims and cliff boundaries between adjacent LOD levels.
+        let skirt_depth_m = (leaf.arc_size_m(body.radius_m) * 0.015).clamp(2.5, 1200.0) as f32;
         emit_indexed_skirts(
             &mut bf_verts,
             &mut indices,

@@ -184,9 +184,13 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
     vec3 u = x / max(d, 1e-5);
     float a1 = dot(u, vec3(0.36, 0.48, 0.80));
     float a2 = dot(u, vec3(-0.80, 0.60, 0.05));
-    // Non-circular rim: low-order angular wobble of the crater radius (2nd + 3rd harmonics) that
-    // grows with age -> slumped, scalloped old rims next to near-perfect fresh bowls
-    float wob = (1.0 + 1.6 * old) * (0.18 * (rnd.x - 0.5) * a1 * a2 + 0.045 * (rnd.y - 0.5) * a1 * (4.0 * a1 * a1 - 3.0));
+    // Non-circular rim: low-order angular wobble (2nd, 3rd & subtle 4th harmonics) that grows
+    // with age -> slumped, scalloped old rims next to crisp, varied fresh bowls.
+    float wob = (1.0 + 1.8 * old) * (
+        0.21 * (rnd.x - 0.5) * a1 * a2
+        + 0.055 * (rnd.y - 0.5) * a1 * (4.0 * a1 * a1 - 3.0)
+        + 0.028 * (rnd.z - 0.5) * sin(a2 * 5.0 + rnd.x * 19.0)
+    );
     float rw = rad * (1.0 + wob);
     float r = d / rw;
     // Safety fade at the cell faces (strongly curved or rough surface inside one cell) x per-crater
@@ -196,8 +200,8 @@ void crater_splat(vec3 q, vec3 cell_f, ivec3 base, uint salt, CraterCtx c, float
     edge *= min(rad / fp * 0.45 - 0.54, 1.0) * min(keep, 1.0);
     float we = w * edge;
     float cplx = cplx_ok * step(0.34, rad_u * rad_u);
-    float relief = 0.46 + 0.66 * youth;
     float u2 = fract(rnd.x * 13.7 + rnd.z * 5.3);
+    float relief = (0.40 + 0.72 * youth) * (0.84 + 0.32 * u2);
     float h0 = 0.0;
     if (r < 1.45) {
         vec2 pr = crater_profile(r, cplx);
@@ -359,17 +363,31 @@ float weather(vec3 q) {
 }
 
 vec3 cloud_deck(vec3 ground, vec3 point, vec3 up, vec3 view, vec3 sun) {
-    if (u_body_style != 0 || u_alt_m < 6500.0) return ground;
-    float day = smoothstep(-0.09,0.24,dot(up,sun));
-    float fade = smoothstep(6500.,16000.,u_alt_m) * smoothstep(0.01,0.19,dot(up,view));
-    vec3 along = point + 2400.0 * (u_bf_from_local*view) / max(dot(up,view),0.18);
-    vec3 offset = (u_bf_from_local*sun) / max(dot(up,sun),0.16);
-    float occ = weather(point + 2400.0*offset);
-    float cover = weather(along);
-    float edge = weather(along + 450.0*offset);
-    vec3 snow = mix(vec3(0.30,0.40,0.56),vec3(1.13,1.10,1.06),clamp(0.50+1.35*(cover-edge)+0.4*cover,0.,1.));
-    vec3 sky = snow*(0.012+day);
-    return mix(ground*(1.0-0.46*occ*fade*day), sky, 0.94*fade*cover);
+    if (u_body_style != 0 || u_alt_m < 2200.0) return ground;
+    float day = smoothstep(-0.10, 0.24, dot(up, sun));
+    float fade = smoothstep(2200.0, 9500.0, u_alt_m) * smoothstep(0.015, 0.22, dot(up, view));
+    vec3 view_bf = u_bf_from_local * view;
+    vec3 sun_bf = u_bf_from_local * sun;
+    float inv_v = 1.0 / max(dot(up, view), 0.18);
+    vec3 offset = sun_bf / max(dot(up, sun), 0.16);
+
+    // Lower cumulus billow deck (~2.0 km) + upper anvil/cirrus relief (~3.1 km)
+    vec3 along_lo = point + 2000.0 * view_bf * inv_v;
+    vec3 along_hi = point + 3100.0 * view_bf * inv_v;
+    float occ = weather(point + 2100.0 * offset);
+    float cov_lo = weather(along_lo);
+    float cov_hi = weather(along_hi + vec3(190.0, -70.0, 140.0)) * 0.72;
+    float edge_lo = weather(along_lo + 480.0 * offset);
+    float cover = clamp(max(cov_lo, cov_hi * 0.85), 0.0, 1.0);
+
+    // Directional slope shading + forward sun silver-lining for volumetric cloud tops
+    float lit_slope = clamp(0.46 + 1.55 * (cov_lo - edge_lo) + 0.36 * cov_hi, 0.0, 1.0);
+    float silver = pow(max(dot(-view, sun), 0.0), 6.0) * (1.0 - cov_lo * 0.55) * 0.42;
+    float twilight = exp(-pow((dot(up, sun) + 0.01) / 0.14, 2.0));
+    vec3 shadow_col = mix(vec3(0.24, 0.33, 0.48), vec3(0.32, 0.28, 0.36), twilight * 0.65);
+    vec3 crown_col = mix(vec3(1.12, 1.09, 1.05), vec3(1.18, 0.78, 0.50), twilight * 0.72);
+    vec3 cloud_col = mix(shadow_col, crown_col, lit_slope) * (0.014 + day) + crown_col * silver * day;
+    return mix(ground * (1.0 - 0.48 * occ * fade * day), cloud_col, 0.92 * fade * cover);
 }
 
 void main() {
@@ -558,21 +576,25 @@ void main() {
     float province = body_noise(bp, 512.0);
     albedo *= mix(1.0, 0.80 + 0.40 * province, mega_aa * 0.85);
 
-    // 32 m macro rock strata / dune undulation (analytically AA-faded)
+    // 32 m macro rock strata / ridged slope fractures / dune undulation (analytically AA-faded)
+    float ridge_mask = smoothstep(0.14, 0.42, slope);
     if (macro_aa > 0.01) {
         float macro_n = body_noise(bp, 32.0);
-        height_sig += (macro_n - 0.5) * 0.68 * macro_aa;
-        albedo *= mix(1.0, 0.88 + 0.24 * macro_n, macro_aa);
+        float macro_ridge = 1.0 - abs(body_noise(bp + vec3(-41.0, 17.0, 29.0), 32.0) * 2.0 - 1.0);
+        macro_ridge *= macro_ridge;
+        height_sig += ((macro_n - 0.5) * 0.68 + (macro_ridge - 0.45) * 0.58 * ridge_mask) * macro_aa;
+        albedo *= mix(1.0, 0.86 + 0.28 * macro_n, macro_aa);
+        albedo *= mix(1.0, 0.82 + 0.34 * macro_ridge, macro_aa * ridge_mask * 0.65);
 
-        // Sedimentary rock strata bands on steep slopes (`slope > 0.35`)
-        float strata_w = smoothstep(0.30, 0.55, slope) * macro_aa;
+        // Sedimentary rock strata bands on steep slopes (`slope > 0.28`)
+        float strata_w = smoothstep(0.26, 0.52, slope) * macro_aa;
         if (strata_w > 0.01) {
             float elev_m = length(v_body_pos_m);
             float strata = sin(elev_m * 0.28 + macro_n * 5.2) * 0.5 + 0.5;
             float strata_fine = sin(elev_m * 1.05 - macro_n * 3.1) * 0.5 + 0.5;
-            float band = strata * 0.65 + strata_fine * 0.35 * (1.0 - smoothstep(0.6, 2.4, foot_m));
-            albedo *= mix(1.0, 0.82 + 0.30 * band, strata_w * 0.72);
-            height_sig += (band - 0.5) * 0.45 * strata_w;
+            float band = strata * 0.62 + strata_fine * 0.38 * (1.0 - smoothstep(0.6, 2.4, foot_m));
+            albedo *= mix(1.0, 0.78 + 0.36 * band, strata_w * 0.78);
+            height_sig += (band - 0.5) * 0.55 * strata_w;
         }
 
         // Wind-rippled dunes on gentle slopes for Ares (style 1) and scorched/dusty plains (Pyros/Cryon)
@@ -587,21 +609,22 @@ void main() {
         }
     }
 
-    // 4 m fine regolith + 1 m gravel / micro-pebble detail
+    // 4 m fine regolith + ridged scree + 1 m gravel / micro-pebble detail
     float fine_grain = 0.5;
     if (fine_aa > 0.01) {
         fine_grain = body_noise(bp, 4.0);
-        height_sig += (fine_grain - 0.5) * 0.42 * fine_aa;
-        albedo *= mix(1.0, 0.94 + 0.12 * fine_grain, fine_aa);
+        float fine_ridge = 1.0 - abs(fine_grain * 2.0 - 1.0);
+        height_sig += ((fine_grain - 0.5) * 0.44 + (fine_ridge - 0.5) * 0.32 * ridge_mask) * fine_aa;
+        albedo *= mix(1.0, 0.92 + 0.16 * mix(fine_grain, fine_ridge, ridge_mask * 0.6), fine_aa);
     }
     if (pebble_aa > 0.01) {
         float pebble = body_noise(bp + vec3(17.3, -9.1, 23.7), 1.0);
-        height_sig += (pebble - 0.5) * 0.22 * pebble_aa;
-        albedo *= mix(1.0, 0.95 + 0.10 * pebble, pebble_aa);
+        height_sig += (pebble - 0.5) * 0.26 * pebble_aa;
+        albedo *= mix(1.0, 0.94 + 0.12 * pebble, pebble_aa);
     }
 
     if (macro_aa > 0.01 || fine_aa > 0.01) {
-        float bump_amp = 0.42 * macro_aa + 0.34 * fine_aa;
+        float bump_amp = (0.46 * macro_aa + 0.38 * fine_aa) * (1.0 + 0.45 * ridge_mask);
         final_n = perturb_normal_from_height(height_sig, geom_n, v_world_pos, bump_amp);
     }
 

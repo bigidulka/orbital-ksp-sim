@@ -962,6 +962,19 @@ fn push_docking_port(verts: &mut Vec<MeshVertex>, r: f32, y_top: f32, depth: f32
         let m = Spot::cyl(a, y_top - depth * 0.40, r * 0.92).frame(0.0);
         push_block(verts, m, Vec3::new(r * 0.13, depth * 0.52, r * 0.085), r * 0.02, dark);
     }
+    // Rendezvous alignment ring & 3 recessed guide beacons (readable on orbital approach)
+    let beacon = rgba_mat([0.28, 0.92, 0.52], MAT_WHITE_PAINT, 0.72);
+    let target = mt(PAINT_BLACK, MAT_WHITE_PAINT);
+    Lathe::start(r * 0.28, y_top - depth * 0.56)
+        .to(r * 0.32, y_top - depth * 0.56, target)
+        .to(r * 0.32, y_top - depth * 0.535, target)
+        .to(r * 0.28, y_top - depth * 0.535, target)
+        .turn(verts, Mat4::IDENTITY, 18);
+    for k in 0..3 {
+        let a = TAU * (k as f32) / 3.0 + PI / 6.0;
+        let p = Vec3::new(a.cos() * r * 0.87, y_top + 0.008, a.sin() * r * 0.87);
+        push_sphere(verts, p, (r * 0.028).max(0.012), 6, 4, beacon);
+    }
 }
 
 /// Round hatch window with a chamfered bezel, in a tangent frame.
@@ -2863,16 +2876,23 @@ fn build_landing_leg(verts: &mut Vec<MeshVertex>, def: &PartDef, rt: f32, rb: f3
 
     // Dished crushable footpad on a ball joint with contact probe
     push_sphere(verts, ankle - Vec3::Y * 0.008, rs * 0.95, 10, 6, steel);
-    let fr = w * 1.65;
+    let fr = w * 1.72;
     Lathe::start(0.0, 0.0)
         .to(fr * 0.72, 0.0, dark)
         .to(fr * 0.96, 0.016, dark)
-        .to(fr, 0.034, alu)
-        .to(fr * 0.95, 0.044, alu)
+        .to(fr, 0.036, alu)
+        .to(fr * 0.95, 0.048, alu)
         .to(fr * 0.48, 0.030, foil)
-        .to(fr * 0.36, 0.062, alu)
-        .to(0.0, 0.066, alu)
+        .to(fr * 0.36, 0.064, alu)
+        .to(0.0, 0.068, alu)
         .turn(verts, at(Vec3::new(reach, -hh, 0.0)), 20);
+    // Lunar-style rim wear band & outer contact-probe sensor rod
+    Lathe::start(fr * 0.94, 0.036)
+        .to(fr * 1.01, 0.036, steel)
+        .to(fr * 1.01, 0.052, steel)
+        .to(fr * 0.94, 0.052, steel)
+        .turn(verts, at(Vec3::new(reach, -hh, 0.0)), 20);
+    push_strut(verts, Vec3::new(reach + fr * 0.62, -hh + 0.03, 0.0), Vec3::new(reach + fr * 0.78, -hh - 0.18, 0.0), (rs * 0.14).max(0.008), steel);
     for k in 0..6 {
         let a = TAU * k as f32 / 6.0;
         let c = Vec3::new(reach, -hh, 0.0);

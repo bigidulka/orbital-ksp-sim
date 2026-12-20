@@ -350,10 +350,10 @@ vec3 agx_default_contrast_approx(vec3 x) {
 // Smoothly rolls off extreme HDR fire/plasma/solar highlights (HDR 6..20) through pale incandescent
 // yellow into pure white instead of clipping into harsh neon yellow/red!
 vec3 agx_punchy_tonemap(vec3 hdr) {
-    // Smooth C-infinity working-space linearization for SDR [0..1] while preserving linear HDR > 1
-    // so space blacks stay rich and VAB/Launchpad daytime midtones remain bright and crisp.
+    // Smooth C-infinity working-space linearization that preserves deep-space black while keeping
+    // night launchpad shadows readable (gentler toe avoids crushing dim lit concrete into black).
     vec3 v = max(hdr, vec3(0.0));
-    vec3 lin = (v * v / (v + vec3(0.48))) * 2.00;
+    vec3 lin = (v * (v + vec3(0.085)) / (v + vec3(0.56))) * 1.96;
 
     // AgX inset matrix (column-major GLSL mat3)
     const mat3 agx_mat = mat3(
@@ -375,10 +375,10 @@ vec3 agx_punchy_tonemap(vec3 hdr) {
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, 0.0, 1.0);
 
-    // Subtle AgX "Punchy" look (calibrated slope, power contrast, and chroma richness)
-    val = pow(clamp(val * 1.07, 0.0, 1.0), vec3(1.24));
+    // Subtle AgX "Punchy" look (slightly gentler contrast power keeps twilight & night pad gradients smooth)
+    val = pow(clamp(val * 1.05, 0.0, 1.0), vec3(1.18));
     float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
-    val = mix(vec3(luma), val, 1.18);
+    val = mix(vec3(luma), val, 1.15);
     return clamp(val, 0.0, 1.0);
 }
 

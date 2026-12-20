@@ -1287,15 +1287,16 @@ pub fn build_flight_scene_with_fx_into(
 
         // Dusk/Night Launchpad 39A stadium floodlights illuminating rocket + concrete pad deck!
         let sun_elev = sun_local.dot(pad_up_l);
-        if sun_elev < 0.10 {
-            let night_factor = ((0.10 - sun_elev) / 0.16).clamp(0.0, 1.0);
+        if sun_elev < 0.12 {
+            let t = ((0.12 - sun_elev) / 0.18).clamp(0.0, 1.0);
+            let night_factor = t * t * (3.0 - 2.0 * t);
             let target = pad_rel_l + pad_up_l * 10.0;
             for (i, &head_pos) in floodlight_heads.iter().enumerate() {
                 geo.spot_pos[i] = head_pos;
                 geo.spot_dir[i] = (target - head_pos).normalize_or(-pad_up_l);
             }
-            // Calibrated cinematic stadium floodlights (crisp sunlit drama on rocket & deck without blowing white!)
-            geo.spot_color = Vec3::new(1.35, 1.28, 1.16) * night_factor;
+            // Balanced warm-stadium floodlights (crisp rocket & deck readability without blowing white)
+            geo.spot_color = Vec3::new(1.12, 1.06, 0.96) * night_factor;
             geo.spot_count = 4;
         }
 
@@ -2214,7 +2215,7 @@ fn local_part_rotation(p: &RuntimePart) -> Mat4 {
     Mat4::from_quat(glam::Quat::from_euler(glam::EulerRot::YXZ, ry, rx, rz))
 }
 
-/// Opposed hinged solar wings. The panels keep their true length as the hinges unfold.
+/// Opposed hinged solar wings. Outer segments lag slightly behind inner hinges as the boom unfolds.
 fn append_solar_wings(out: &mut Vec<MeshVertex>, mount: Mat4, base: f32, extent: f32, open: f32) {
     if open < 0.001 { return; }
     let blue = [0.045, 0.125, 0.33, pack_mat_alpha(MAT_SOLAR_GLASS, 0.08)];
@@ -2226,12 +2227,16 @@ fn append_solar_wings(out: &mut Vec<MeshVertex>, mount: Mat4, base: f32, extent:
         let mut hinge = Vec3::X * sign * (base + arm);
         for i in 0..6 {
             let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
-            let angle = sign * dir * (1.0 - open) * 1.47;
+            let lag = i as f32 * 0.055;
+            let seg_t = ((open - lag) / (1.0 - lag)).clamp(0.0, 1.0);
+            let seg_open = seg_t * seg_t * (3.0 - 2.0 * seg_t);
+            let angle = sign * dir * (1.0 - seg_open) * 1.47;
             let turn = Mat4::from_rotation_z(angle);
             let d = turn.transform_vector3(Vec3::X * sign * (extent / 6.0));
             let panel = mount * Mat4::from_translation(hinge + d * 0.5) * turn;
             let width = extent * 0.315;
             push_box(out, panel, Vec3::new(extent * 0.16, 0.025, width), blue);
+            push_box(out, panel, Vec3::new(extent * 0.16, 0.032, 0.022), frame);
             push_box(out, panel * Mat4::from_translation(Vec3::X * sign * (extent / 12.0)),
                      Vec3::new(0.018, 0.04, width + 0.02), frame);
             hinge += d;
@@ -2329,9 +2334,9 @@ fn append_runtime_part_instanced_with_fx<'a>(
             base_pos
         };
         let leg_fold = if fold > 0.0 {
-            Mat4::from_translation(Vec3::new(-0.14, 0.35, 0.0) * fold)
-                * Mat4::from_rotation_z(0.68 * fold)
-                * Mat4::from_scale(Vec3::ONE.lerp(Vec3::new(0.45, 0.85, 0.72), fold))
+            Mat4::from_translation(Vec3::new(-0.18, 0.42, 0.0) * fold)
+                * Mat4::from_rotation_z(0.82 * fold)
+                * Mat4::from_scale(Vec3::ONE.lerp(Vec3::new(0.76, 0.92, 0.88), fold))
         } else {
             Mat4::IDENTITY
         };
