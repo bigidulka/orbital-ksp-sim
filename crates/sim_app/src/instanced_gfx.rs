@@ -434,6 +434,8 @@ uniform vec3 u_spot_dir[4];
 uniform vec3 u_spot_color;
 uniform int u_spot_count;
 uniform sampler2D u_shadow_map;
+uniform sampler2D u_detail_map;
+uniform float u_has_detail_map;
 
 out vec4 frag_color;
 
@@ -469,6 +471,20 @@ float tri_noise(vec3 p, vec3 bw) {
     float n_y = bw.y > 0.04 ? vnoise2(p.xz) * bw.y : 0.0;
     float n_z = bw.z > 0.04 ? vnoise2(p.xy) * bw.z : 0.0;
     return n_x + n_y + n_z;
+}
+
+// Triplanar sample of the procedural 512x512 RGBA8 PBR detail atlas:
+// xy = tangent-space detail normal [-1, 1], z = roughness micro-variation [-0.5, 0.5], w = seam/rivet AO [0, 1]
+vec4 sample_detail_triplanar(vec3 p, vec3 bw, float scale) {
+    if (u_has_detail_map < 0.5) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    vec3 sp = p * scale;
+    vec4 s = vec4(0.0);
+    if (bw.x > 0.04) s += texture(u_detail_map, sp.zy) * bw.x;
+    if (bw.y > 0.04) s += texture(u_detail_map, sp.xz) * bw.y;
+    if (bw.z > 0.04) s += texture(u_detail_map, sp.xy) * bw.z;
+    return vec4(s.rg * 2.0 - 1.0, s.b - 0.5, s.a);
 }
 
 // Analytic Procedural IBL Environment Reflection along R = reflect(-V, N)
@@ -969,6 +985,7 @@ void main() {
         float bump_v = 0.0;
         float az = atan(v_local_pos.z, v_local_pos.x);
         vec2 face_uv = bw.y > 0.5 ? v_local_pos.xz : (bw.x > 0.5 ? v_local_pos.zy : v_local_pos.xy);
+        vec4 tex_det = sample_detail_triplanar(v_local_pos, bw, 0.55);
 
         if (mat_id == 1) {
             // MAT_WHITE_PAINT: subtle orange-peel grain + rare horizontal tank weld seam (NO brick grid!)
@@ -978,8 +995,10 @@ void main() {
             albedo *= 1.0 + peel * 0.025 - weld * 0.045;
             roughness = clamp(roughness + peel * 0.05 + weld * 0.08, 0.28, 0.62);
             micro_ao = 1.0 - weld * 0.06;
-            bump_u = peel * 0.04;
-            bump_v = -weld * 0.055;
+            micro_ao *= mix(1.0, tex_det.a, 0.25 * detail_lod);
+            roughness = clamp(roughness + tex_det.z * 0.08 * detail_lod, 0.26, 0.65);
+            bump_u = peel * 0.04 + tex_det.x * 0.06 * detail_lod;
+            bump_v = -weld * 0.055 + tex_det.y * 0.06 * detail_lod;
         } else if (mat_id == 2) {
             // MAT_SOFI_FOAM: rich granular spray-foam roughness & albedo noise (ZERO metal seams!)
             float coarse = tri_noise(v_local_pos * 7.5, bw) - 0.5;
@@ -1026,9 +1045,10 @@ void main() {
             float sheet_var = (hash21(vec2(ring_id, floor(az * 1.91))) - 0.5) * 0.06 * detail_lod;
             albedo *= 1.0 + sheet_var + brush_circ * 0.045 - ring_weld * 0.065;
             roughness = clamp(roughness - brush_circ * 0.075 + ring_weld * 0.14 + sheet_var * 0.45, 0.14, 0.48);
-            micro_ao = 1.0 - ring_weld * 0.08;
-            bump_u = brush_circ * 0.055;
-            bump_v = -ring_weld * 0.085 + brush_circ * 0.025;
+            micro_ao = (1.0 - ring_weld * 0.08) * mix(1.0, tex_det.a, 0.20 * detail_lod);
+            roughness = clamp(roughness + tex_det.z * 0.07 * detail_lod, 0.14, 0.48);
+            bump_u = brush_circ * 0.055 + tex_det.x * 0.05 * detail_lod;
+            bump_v = -ring_weld * 0.085 + brush_circ * 0.025 + tex_det.y * 0.05 * detail_lod;
         } else if (mat_id == 4) {
             // MAT_ALUMINUM: machined aerospace panel seams + subtle rivets in v_local_pos
             vec4 det = vec4(0.0);
@@ -1043,9 +1063,10 @@ void main() {
             float bevel = det.w * seam_scale;
             albedo *= 1.0 - seam * 0.065 - rivets * 0.032 + bevel * 0.024 + grain * 0.055;
             roughness = clamp(roughness + seam * 0.12 + rivets * 0.05 - grain * 0.06, 0.18, 0.62);
-            micro_ao = 1.0 - seam * 0.085 - rivets * 0.035;
-            bump_u = grain * 0.07;
-            bump_v = (bevel - seam * 0.42) * 0.085 + rivets * 0.06;
+            micro_ao = (1.0 - seam * 0.085 - rivets * 0.035) * mix(1.0, tex_det.a, 0.45 * seam_scale);
+            roughness = clamp(roughness + tex_det.z * 0.14 * detail_lod, 0.16, 0.64);
+            bump_u = grain * 0.07 + tex_det.x * 0.14 * detail_lod;
+            bump_v = (bevel - seam * 0.42) * 0.085 + rivets * 0.06 + tex_det.y * 0.14 * detail_lod;
         } else if (mat_id == 5) {
             // MAT_NOZZLE_METAL: brazed regenerative cooling tubes (`cells` per revolution, measured on the
             // normal so every bell of an off-axis cluster is fluted around its own axis) + heat patina
@@ -1084,9 +1105,10 @@ void main() {
             float char_grain = (tri_noise(v_local_pos * 22.0, bw) - 0.5) * 0.08 * detail_lod;
             albedo *= 1.0 + tile_var + char_grain - tile_gap * 0.24;
             roughness = clamp(roughness + tile_gap * 0.06 - tile_var * 0.20, 0.78, 0.98);
-            micro_ao = 1.0 - tile_gap * 0.22;
-            bump_u = ((tf.x - 0.5) * tile_gap * 0.12 + char_grain * 0.5);
-            bump_v = ((tf.y - 0.5) * tile_gap * 0.12 + tile_var * 0.25);
+            micro_ao = (1.0 - tile_gap * 0.22) * mix(1.0, tex_det.a, 0.30 * detail_lod);
+            roughness = clamp(roughness + tex_det.z * 0.10 * detail_lod, 0.76, 0.99);
+            bump_u = ((tf.x - 0.5) * tile_gap * 0.12 + char_grain * 0.5) + tex_det.x * 0.10 * detail_lod;
+            bump_v = ((tf.y - 0.5) * tile_gap * 0.12 + tile_var * 0.25) + tex_det.y * 0.10 * detail_lod;
         } else if (mat_id == 7) {
             // MAT_GOLD_FOIL: crumpled Kapton MLI (two octaves of Voronoi facets with sharp creases),
             // or an optically polished gold visor when tagged with `cells == 1`
@@ -1105,8 +1127,9 @@ void main() {
                 roughness = mix(0.38, 0.17 + 0.05 * abs(flutter.x), big_lod);
                 micro_ao = 1.0 - (1.0 - smoothstep(0.0, 0.22, big.z)) * 0.12 * big_lod;
                 foil_scatter = 0.26;
-                bump_u = (big.x * 0.26 + flutter.x * 0.22) * big_lod + small.x * 0.17 * small_lod;
-                bump_v = (big.y * 0.26 + flutter.y * 0.22) * big_lod + small.y * 0.17 * small_lod;
+                roughness = clamp(roughness + tex_det.z * 0.09 * detail_lod, 0.12, 0.44);
+                bump_u = (big.x * 0.26 + flutter.x * 0.22) * big_lod + small.x * 0.17 * small_lod + tex_det.x * 0.08 * detail_lod;
+                bump_v = (big.y * 0.26 + flutter.y * 0.22) * big_lod + small.y * 0.17 * small_lod + tex_det.y * 0.08 * detail_lod;
             }
         } else if (mat_id == 8) {
             // MAT_THERMAL_BLANKET: quilted diamond thermal stitch pattern
@@ -1150,9 +1173,11 @@ void main() {
             float agg = (tri_noise(v_world_pos * 5.5, bw) - 0.5) * detail_lod;
             albedo *= 1.0 + weather * 0.14 + agg * 0.07 - joint * 0.22;
             roughness = clamp(roughness + weather * 0.06 + joint * 0.06, 0.78, 0.98);
-            micro_ao = 1.0 - joint * 0.18;
-            bump_u = agg * 0.08;
-            bump_v = weather * 0.06 - joint * 0.08;
+            vec4 conc_det = sample_detail_triplanar(v_world_pos, bw, 0.28);
+            micro_ao = (1.0 - joint * 0.18) * mix(1.0, conc_det.a, 0.35 * detail_lod);
+            roughness = clamp(roughness + conc_det.z * 0.10 * detail_lod, 0.78, 0.99);
+            bump_u = agg * 0.08 + conc_det.x * 0.11 * detail_lod;
+            bump_v = weather * 0.06 - joint * 0.08 + conc_det.y * 0.11 * detail_lod;
         } else if (mat_id == 11) {
             // MAT_TOWER_STEEL: painted structural steel grain
             float grain = (tri_noise(v_local_pos * 9.0, bw) - 0.5) * detail_lod;
@@ -1651,6 +1676,8 @@ struct InstancedSolidUniforms {
     spot_color: Option<glow::UniformLocation>,
     spot_count: Option<glow::UniformLocation>,
     shadow_map: Option<glow::UniformLocation>,
+    detail_map: Option<glow::UniformLocation>,
+    has_detail_map: Option<glow::UniformLocation>,
 }
 
 struct PlasmaShellUniforms {
@@ -1696,6 +1723,7 @@ pub struct InstancedPartGfx {
     frame_slices: RefCell<Vec<(usize, i32, i32)>>,
     mesh_cache: RefCell<HashMap<String, (u64, GpuPartMesh)>>,
     latest_catalog_rev: Cell<u64>,
+    detail_tex: Option<glow::Texture>,
 }
 
 impl InstancedPartGfx {
@@ -1774,6 +1802,8 @@ impl InstancedPartGfx {
                 spot_color: gl.get_uniform_location(solid_program, "u_spot_color"),
                 spot_count: gl.get_uniform_location(solid_program, "u_spot_count"),
                 shadow_map: gl.get_uniform_location(solid_program, "u_shadow_map"),
+                detail_map: gl.get_uniform_location(solid_program, "u_detail_map"),
+                has_detail_map: gl.get_uniform_location(solid_program, "u_has_detail_map"),
             };
             let plasma_uniforms = PlasmaShellUniforms {
                 view_proj: gl.get_uniform_location(plasma_program, "u_view_proj"),
@@ -1800,6 +1830,7 @@ impl InstancedPartGfx {
                 frame_slices: RefCell::new(Vec::with_capacity(32)),
                 mesh_cache: RefCell::new(HashMap::new()),
                 latest_catalog_rev: Cell::new(0),
+                detail_tex: create_detail_atlas_texture(gl),
             })
         }
     }
@@ -2299,6 +2330,17 @@ impl InstancedPartGfx {
                 gl.uniform_1_i32(Some(loc), 3);
             }
 
+            // Bind procedural 512x512 RGBA8 PBR detail atlas on TEXTURE4
+            let has_detail = self.detail_tex.is_some();
+            gl.active_texture(glow::TEXTURE4);
+            gl.bind_texture(glow::TEXTURE_2D, self.detail_tex);
+            if let Some(loc) = &self.solid_uniforms.detail_map {
+                gl.uniform_1_i32(Some(loc), 4);
+            }
+            if let Some(loc) = &self.solid_uniforms.has_detail_map {
+                gl.uniform_1_f32(Some(loc), if has_detail { 1.0 } else { 0.0 });
+            }
+
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_vbo));
             for &(batch_idx, byte_offset, count) in slices.iter() {
                 let Some(batch) = batches.get(batch_idx) else {
@@ -2318,6 +2360,8 @@ impl InstancedPartGfx {
 
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.active_texture(glow::TEXTURE4);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE3);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
@@ -2471,8 +2515,146 @@ impl InstancedPartGfx {
             gl.delete_program(self.shadow_program);
             gl.delete_program(self.solid_program);
             gl.delete_program(self.plasma_program);
+            if let Some(tex) = self.detail_tex {
+                gl.delete_texture(tex);
+            }
         }
     }
+}
+
+const DETAIL_ATLAS_SIZE: usize = 512;
+
+/// Generate a tileable 512x512 RGBA8 procedural PBR detail atlas:
+/// - R, G: tangent-space detail normal (128 = flat)
+/// - B: roughness micro-variation (128 = neutral)
+/// - A: panel seam / rivet AO (255 = unoccluded)
+pub fn build_detail_atlas_rgba8(size: usize) -> Vec<u8> {
+    let mut out = vec![0u8; size * size * 4];
+    let mut height = vec![0.0_f32; size * size];
+    let mut ao = vec![1.0_f32; size * size];
+    let mut rough = vec![0.5_f32; size * size];
+
+    let hash_tile = |ix: i32, iy: i32, period: i32| -> f32 {
+        let x = ix.rem_euclid(period) as u32;
+        let y = iy.rem_euclid(period) as u32;
+        let mut h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        ((h ^ (h >> 16)) & 0x00ff_ffff) as f32 / 16_777_215.0
+    };
+    let tile_noise = |u: f32, v: f32, period: i32| -> f32 {
+        let px = u * period as f32;
+        let py = v * period as f32;
+        let x0 = px.floor() as i32;
+        let y0 = py.floor() as i32;
+        let fx = px - x0 as f32;
+        let fy = py - y0 as f32;
+        let sx = fx * fx * (3.0 - 2.0 * fx);
+        let sy = fy * fy * (3.0 - 2.0 * fy);
+        let a = hash_tile(x0, y0, period);
+        let b = hash_tile(x0 + 1, y0, period);
+        let c = hash_tile(x0, y0 + 1, period);
+        let d = hash_tile(x0 + 1, y0 + 1, period);
+        let ab = a + (b - a) * sx;
+        let cd = c + (d - c) * sx;
+        ab + (cd - ab) * sy
+    };
+
+    let panels = 4.0_f32;
+    let rivets_per_edge = 8.0_f32;
+    for y in 0..size {
+        let v = y as f32 / size as f32;
+        for x in 0..size {
+            let u = x as f32 / size as f32;
+            let idx = y * size + x;
+
+            let n1 = tile_noise(u, v, 8) - 0.5;
+            let n2 = tile_noise(u, v, 16) - 0.5;
+            let n3 = tile_noise(u, v, 32) - 0.5;
+            let grain = n1 * 0.5 + n2 * 0.3 + n3 * 0.2;
+
+            let pu = (u * panels).fract();
+            let pv = (v * panels).fract();
+            let dx = pu.min(1.0 - pu);
+            let dy = pv.min(1.0 - pv);
+            let seam_w = 0.022_f32;
+            let seam_x = (1.0 - (dx / seam_w).clamp(0.0, 1.0)).powi(2);
+            let seam_y = (1.0 - (dy / seam_w).clamp(0.0, 1.0)).powi(2);
+            let seam = seam_x.max(seam_y);
+
+            let mut rivet = 0.0_f32;
+            if dx > seam_w * 1.1 && dx < seam_w * 3.8 {
+                let ry = (v * panels * rivets_per_edge).fract() - 0.5;
+                let rx = (dx - seam_w * 2.4) / (seam_w * 1.35);
+                let r2 = rx * rx + (ry * 3.2) * (ry * 3.2);
+                if r2 < 1.0 {
+                    rivet = rivet.max(1.0 - r2);
+                }
+            }
+            if dy > seam_w * 1.1 && dy < seam_w * 3.8 {
+                let rx = (u * panels * rivets_per_edge).fract() - 0.5;
+                let ry = (dy - seam_w * 2.4) / (seam_w * 1.35);
+                let r2 = (rx * 3.2) * (rx * 3.2) + ry * ry;
+                if r2 < 1.0 {
+                    rivet = rivet.max(1.0 - r2);
+                }
+            }
+
+            height[idx] = grain * 0.35 - seam * 0.65 - rivet * 0.25;
+            ao[idx] = (1.0 - seam * 0.38 - rivet * 0.18 + grain * 0.06).clamp(0.35, 1.0);
+            rough[idx] = (0.5 + grain * 0.24 + seam * 0.22 + rivet * 0.10).clamp(0.05, 0.95);
+        }
+    }
+
+    let strength = 2.6_f32;
+    for y in 0..size {
+        let ym = (y + size - 1) % size;
+        let yp = (y + 1) % size;
+        for x in 0..size {
+            let xm = (x + size - 1) % size;
+            let xp = (x + 1) % size;
+            let idx = y * size + x;
+            let hx = height[y * size + xp] - height[y * size + xm];
+            let hy = height[yp * size + x] - height[ym * size + x];
+            let nx = (-hx * strength).clamp(-1.0, 1.0);
+            let ny = (-hy * strength).clamp(-1.0, 1.0);
+            let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+            let inv_l = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+            let o = idx * 4;
+            out[o] = ((nx * inv_l * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[o + 1] = ((ny * inv_l * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[o + 2] = (rough[idx].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[o + 3] = (ao[idx].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+unsafe fn create_detail_atlas_texture(gl: &glow::Context) -> Option<glow::Texture> {
+    let tex = gl.create_texture().ok()?;
+    let pixels = build_detail_atlas_rgba8(DETAIL_ATLAS_SIZE);
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MIN_FILTER,
+        glow::LINEAR_MIPMAP_LINEAR as i32,
+    );
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA8 as i32,
+        DETAIL_ATLAS_SIZE as i32,
+        DETAIL_ATLAS_SIZE as i32,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        glow::PixelUnpackData::Slice(Some(&pixels)),
+    );
+    gl.generate_mipmap(glow::TEXTURE_2D);
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    Some(tex)
 }
 
 /// Bind per-instance attribute pointers (`loc 3..=7`) on the currently bound VAO + `instance_vbo`
